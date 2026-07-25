@@ -307,7 +307,7 @@ This pairs with the PSK/name rotation above: revoke or simply don't approve a de
 
 Enter the admin password only over your encrypted tunnel or TLS — a wrong password simply fails to decrypt. Security trade-off: because the encrypted key now lives on every node, anyone who can read a node's disk **and** knows or brute-forces the password could sign — so use a strong admin password (it's protected by PBKDF2 + AES-256-GCM).
 
-Because you're exposing it on a node port, prefer to reach it over the overlay itself, a trusted LAN, or an SSH tunnel — or set `ADMIN_TLS_CERT` / `ADMIN_TLS_KEY` (paths inside the container) to serve HTTPS. The dashboard is only as private as the network you expose port 8088 on. If `ADMIN_PASSWORD` is unset the admin container refuses to start (the client is unaffected).
+Because you're exposing it on a node port, prefer to reach it over the overlay itself, a trusted LAN, or an SSH tunnel — or set `ADMIN_TLS_CERT` / `ADMIN_TLS_KEY` (paths inside the container) to serve HTTPS. The dashboard is only as private as the network you expose port 8088 on. If `ADMIN_PASSWORD` is unset, the first visit to the dashboard shows a create-login page (username + password, entered twice) — until then, whoever reaches port 8088 first claims the panel, so bring it up on a trusted network.
 
 ## Encryption & post-quantum
 
@@ -360,12 +360,14 @@ Also confirm no service unintentionally binds `0.0.0.0` on the host — `network
 
 This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [`LICENSE`](LICENSE) for the full text.
 
-## Donations
-If you found this software helpful please support by buying me a cup of coffee, or a beer, or two/three. These donations fund the iOS app as there is no free way to get an app on the App Store.
+## Support This Project
+If you found this software helpful please support by buying me a cup of coffee, or a beer, or two/three. These gifts fund the iOS app as there is no free way to get an app on the App Store.
 
-YOU DO NOT HAVE TO DONATE TO ENJOY!!! 
+YOU NEVER HAVE TO GIVE ANYTHING TO ENJOY THIS SOFTWARE!!!
 
-Anything is appreciated!  
+Anything is appreciated!
+
+**Please note:** APGO is not a charity or a registered non-profit, and any support you send is a personal gift to the project — not a tax-deductible donation. It cannot be written off on your taxes, and no goods or services are provided in exchange.
 
 CashAPP: $APGOverlay
 
