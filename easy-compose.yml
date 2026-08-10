@@ -10,7 +10,7 @@
 services:
   client:
     image: apgoclient:latest
-    restart: unless-stopped
+    restart: always
     # Host networking is required for reliable NAT hole punching.
     network_mode: host
     cap_add:
@@ -57,7 +57,7 @@ services:
 
   admin:
     image: apgoadmin:latest
-    restart: unless-stopped
+    restart: always
     depends_on:
       - client
     environment:

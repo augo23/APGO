@@ -333,7 +333,7 @@ func applyProvisionSelf(rec SignedProvision) {
 		// Admin-assigned = pinned: conflict self-healing must never hop away
 		// from an address the operator chose deliberately.
 		addrAutoDerived = false
-		if stripMask(addr) == myOverlayIP {
+		if stripMask(addr) == myOverlayIP() {
 			return // already on this address
 		}
 		pendingAddrMu.Lock()
