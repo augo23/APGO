@@ -369,13 +369,25 @@ func (c *relayClientState) loop() {
 	}
 }
 
-// discover finds public relays in the DHT directory.
+// discover finds public relays, from the DHT directory and from the tracker
+// directory (relaydirectory.go).
+//
+// Two transports, because either can be unavailable. The DHT is the richer
+// source but is blocked on some networks and absent entirely from the mobile
+// cores; trackers are reachable almost everywhere a phone is and are already
+// contacted for peer discovery. Results are merged and AddRelay dedupes, so
+// running both costs one extra UDP round trip per ten-minute pass.
 func (c *relayClientState) discover() {
-	if !c.enabled.Load() || gDHT == nil {
+	if !c.enabled.Load() {
 		return
 	}
-	// announcePort 0: we are LOOKING for relays, not advertising as one.
-	for _, ep := range gDHT.lookupPeers(relayDirectoryKey(), 0) {
+	if gDHT != nil {
+		// announcePort 0: we are LOOKING for relays, not advertising as one.
+		for _, ep := range gDHT.lookupPeers(relayDirectoryKey(), 0) {
+			c.AddRelay(ep)
+		}
+	}
+	for _, ep := range relayDirectoryPeers(currentTrackers(), 0) {
 		c.AddRelay(ep)
 	}
 	c.mu.RLock()
