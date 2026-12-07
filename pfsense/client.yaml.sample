@@ -34,9 +34,23 @@ stun_servers:
   - "stun:stun.l.google.com:19302"
   - "stun:stun1.l.google.com:19302"
 
-# Optional HTTPS rendezvous servers for networks that block BitTorrent:
+# Optional HTTPS rendezvous servers for networks that block BitTorrent, and
+# the login the server requires ("user:password", or a bare token):
 # rendezvous_servers:
 #   - "https://rendezvous.example.com"
+# rendezvous_auth: "user:password"
+# or on separate lines:
+# rendezvous_user: "user"
+# rendezvous_password: "password"
+# rendezvous_token: "sometoken"   # instead of user + password
+
+# Discovery switches. At least one of trackers, the DHT and the rendezvous
+# (with a server set) stays on; with all three off the router keeps trackers
+# on. An admin panel can also set these for every node, and its setting wins.
+# trackers_enabled: true
+# rendezvous_enabled: true
+# The DHT is the "dht:" key in the public exit block below (off by default);
+# set it there, once.
 
 # Make this router a full-VPN exit for your other devices? FreeBSD NAT isn't
 # auto-configured (that's Linux-only) — add an Outbound NAT rule for the

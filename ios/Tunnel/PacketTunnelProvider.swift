@@ -110,12 +110,25 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // Three booleans the app needs before it can offer an Approve
             // button: does this network gate devices at all, is THIS device
             // approved, and can we sign (do we hold the sealed admin key yet).
+            // admin_device: this phone holds a certified delegate key, so it
+            // signs approvals (and device certificates) with no password.
+            let adminDevice = OverlaymobileDelegateActive()
             let st: [String: Bool] = [
                 "required": OverlaymobileAdmissionRequired(),
                 "self_approved": OverlaymobileSelfApproved(),
-                "can_sign": OverlaymobileAdminKeyAvailable(),
+                "can_sign": OverlaymobileAdminKeyAvailable() || adminDevice,
+                "admin_device": adminDevice,
             ]
             completionHandler?(try? JSONSerialization.data(withJSONObject: st))
+        case "zt":
+            // Zero-trust status (ios/core ztcore.go ztStatus) as JSON.
+            completionHandler?(OverlaymobileZeroTrustStatus().data(using: .utf8))
+        case "delegatekey":
+            // This phone's admin device public key (created on first ask).
+            // An admin certifies it on the Zero trust page of an admin panel.
+            var err: NSError?
+            let k = OverlaymobileDelegatePublicKey(&err)
+            completionHandler?((err == nil ? k : "").data(using: .utf8))
         default:
             // Structured commands arrive as JSON. Only "approve" so far; the
             // plain-string cases above stay for compatibility with an older app

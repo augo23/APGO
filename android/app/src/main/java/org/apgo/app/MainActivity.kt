@@ -164,11 +164,13 @@ class MainActivity : FragmentActivity() {
                         // Credential travels with the servers, so joining an
                         // authenticated rendezvous stays "scan and go".
                         state.rendezvousAuth = it.rendezvousAuth
+                        state.keepOneDiscoveryOn()
                         if (it.trackers.isNotEmpty()) state.trackers = it.trackers
                         it.cipher?.let { c -> state.cipher = c }
                         state.postQuantum = it.postQuantum
                         state.pqAuth = it.pqAuth
                         state.adminKeyFp = it.adminKeyFp
+                        state.zeroTrust = it.zeroTrust
                     }
                 }
                 if (appLock.isLocked.value) {
@@ -239,6 +241,9 @@ data class JoinInfo(
     // Pin for the network admin key ("sha256:..."). With it the core refuses
     // any other admin key a peer tries to seed. Blank on older admin panels.
     val adminKeyFp: String = "",
+    // Zero-trust network: admission by admin-signed device certificate; the
+    // core applies those rules from the first packet (ztcore.go).
+    val zeroTrust: Boolean = false,
 ) {
     companion object {
         fun parse(s: String): JoinInfo? = try {
@@ -262,7 +267,8 @@ data class JoinInfo(
                         cipher = o.optString("cipher").ifBlank { null },
                         postQuantum = o.optBoolean("post_quantum", true),
                         pqAuth = o.optBoolean("pq_auth", true),
-                        adminKeyFp = o.optString("admin_key_fp"))
+                        adminKeyFp = o.optString("admin_key_fp"),
+                        zeroTrust = o.optBoolean("zero_trust", false) && o.optString("admin_key_fp").isNotBlank())
                 }
             }
         } catch (e: Exception) { null }
@@ -295,9 +301,16 @@ data class UiConfig(
     // (symmetric NAT / CGNAT). On by default, like the core.
     val usePublicRelays: Boolean = true,
     val adminKeyFp: String = "",       // admin key pin from the join QR; "" = unpinned
+    val zeroTrust: Boolean = false,    // zero-trust network (from the join QR)
     // Discover peers through the public BitTorrent DHT too. Off by default,
     // like the desktop client.
     val dht: Boolean = false,
+    // Switch public trackers / the rendezvous servers off without forgetting
+    // them. On by default (as before). At least one of trackers, DHT and
+    // rendezvous stays on: Settings won't switch off the last one, and the
+    // core enforces it too.
+    val trackersEnabled: Boolean = true,
+    val rendezvousEnabled: Boolean = true,
 ) {
     private fun prefix(): String {
         val net = overlayCidr.substringBefore('/')
@@ -332,7 +345,10 @@ data class UiConfig(
             put("rendezvous_servers", JSONArray(rendezvousServers))
             put("rendezvous_auth", rendezvousAuth.trim())
             put("dht", dht)
+            put("trackers_enabled", trackersEnabled)
+            put("rendezvous_enabled", rendezvousEnabled)
             if (adminKeyFp.isNotBlank()) put("admin_key_fp", adminKeyFp.trim())
+            if (zeroTrust) put("zero_trust", true)
             if (trackers.isNotEmpty()) put("trackers", JSONArray(trackers))
             // User-edited list is AUTHORITATIVE (persisted to the managed
             // trackers.txt, same semantics as the desktop tracker manager) —
@@ -399,11 +415,28 @@ class AppState {
     var usePublicExits by mutableStateOf(false)
     var usePublicRelays by mutableStateOf(true)
     var adminKeyFp by mutableStateOf("")
+    var zeroTrust by mutableStateOf(false)
     var dht by mutableStateOf(false)
+    var trackersEnabled by mutableStateOf(true)
+    var rendezvousEnabled by mutableStateOf(true)
 
     fun toUiConfig() = UiConfig(network, psk, friendly, cidr, octet, useExit, exitPeer,
         rendezvous, rendezvousAuth, postQuantum, pqAuth, ipv6, cipher, trackers, trackersEdited,
-        usePublicExits, usePublicRelays, adminKeyFp, dht)
+        usePublicExits, usePublicRelays, adminKeyFp, zeroTrust = zeroTrust, dht = dht,
+        trackersEnabled = trackersEnabled, rendezvousEnabled = rendezvousEnabled)
+
+    /// The rendezvous only counts as a way to find peers when it is on AND has
+    /// an http(s) server (same rule as the core's discovery.go).
+    fun rendezvousActive(): Boolean = rendezvousEnabled && rendezvous.any {
+        val t = it.trim().lowercase(); t.startsWith("https://") || t.startsWith("http://")
+    }
+
+    /// Keep at least one discovery method on: if trackers, the DHT and the
+    /// rendezvous are all off (e.g. the last rendezvous URL was just deleted),
+    /// trackers go back on.
+    fun keepOneDiscoveryOn() {
+        if (!trackersEnabled && !dht && !rendezvousActive()) trackersEnabled = true
+    }
 
     companion object {
         // The core's curated default trackers (keep in sync with
@@ -438,7 +471,10 @@ class AppState {
         put("trackers", JSONArray(trackers))
         put("trackersEdited", trackersEdited)
         put("adminKeyFp", adminKeyFp)
+        put("zeroTrust", zeroTrust)
         put("dht", dht)
+        put("trackersEnabled", trackersEnabled)
+        put("rendezvousEnabled", rendezvousEnabled)
     }
 
     /// Load a network profile into this state (missing keys = defaults).
@@ -463,7 +499,11 @@ class AppState {
             (0 until a.length()).map { a.getString(it) } } ?: emptyList()
         trackersEdited = o.optBoolean("trackersEdited", false)
         adminKeyFp = o.optString("adminKeyFp")
+        zeroTrust = o.optBoolean("zeroTrust", false)
         dht = o.optBoolean("dht", false)
+        trackersEnabled = o.optBoolean("trackersEnabled", true)
+        rendezvousEnabled = o.optBoolean("rendezvousEnabled", true)
+        keepOneDiscoveryOn()
     }
 }
 
@@ -555,6 +595,9 @@ fun MainScreen(
     var admissionRequired by remember { mutableStateOf(false) }
     var selfApproved by remember { mutableStateOf(true) }
     var canSignApprovals by remember { mutableStateOf(false) }
+    // isAdminDevice: this phone holds a delegate key the network's root admin
+    // key certifies (zero trust), so it signs approvals without the password.
+    var isAdminDevice by remember { mutableStateOf(false) }
     // Non-null while the approval dialog is open. The Peer is the target;
     // null-with-dialog-open means "approve this device".
     var approveTarget by remember { mutableStateOf<Peer?>(null) }
@@ -597,7 +640,9 @@ fun MainScreen(
             if (connected) {
                 admissionRequired = try { Overlaymobile.admissionRequired() } catch (e: Throwable) { false }
                 selfApproved = try { Overlaymobile.selfApproved() } catch (e: Throwable) { true }
-                canSignApprovals = try { Overlaymobile.adminKeyAvailable() } catch (e: Throwable) { false }
+                isAdminDevice = try { Overlaymobile.delegateActive() } catch (e: Throwable) { false }
+                canSignApprovals = isAdminDevice ||
+                    try { Overlaymobile.adminKeyAvailable() } catch (e: Throwable) { false }
             } else {
                 admissionRequired = false; selfApproved = true; canSignApprovals = false
             }
@@ -1010,14 +1055,21 @@ fun MainScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
-                            OutlinedTextField(
-                                value = approvePassword,
-                                onValueChange = { approvePassword = it; approveError = null },
-                                label = { Text("Network admin password") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                            if (isAdminDevice) {
+                                // Certified admin device: signs with its own
+                                // key; the app lock already guards the phone.
+                                Text("This phone is a certified admin device and signs with its own key.",
+                                     style = MaterialTheme.typography.bodySmall)
+                            } else {
+                                OutlinedTextField(
+                                    value = approvePassword,
+                                    onValueChange = { approvePassword = it; approveError = null },
+                                    label = { Text("Network admin password") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                             approveError?.let {
                                 Text(it, style = MaterialTheme.typography.bodySmall,
                                      color = MaterialTheme.colorScheme.error)
@@ -1026,7 +1078,7 @@ fun MainScreen(
                     },
                     confirmButton = {
                         TextButton(
-                            enabled = approvePassword.isNotBlank() && !approveBusy,
+                            enabled = (isAdminDevice || approvePassword.isNotBlank()) && !approveBusy,
                             onClick = {
                                 approveBusy = true
                                 approveError = null
@@ -1182,6 +1234,8 @@ fun SettingsScreen(
                 Switch(checked = state.ipv6, onCheckedChange = { state.ipv6 = it })
             }
 
+            ZeroTrustSettings(state)
+
             if (appLock != null) {
                 val lockAvailable = appLock.available()
                 var lockOn by remember { mutableStateOf(appLock.enabled) }
@@ -1212,29 +1266,62 @@ fun SettingsScreen(
             // The credential is ONE stored string ("user:pass" or a bare
             // token) but edited as two fields — a single box meaning two
             // different things depending on a colon is unusable.
+            // The user picks which kind: "user:pass" = HTTP Basic, a bare
+            // value = Bearer token.
+            val storedHasPass = state.rendezvousAuth.contains(":")
+            var rvUsesToken by remember { mutableStateOf(!storedHasPass && state.rendezvousAuth.isNotEmpty()) }
             var rvUser by remember {
-                mutableStateOf(state.rendezvousAuth.substringBefore(":"))
+                mutableStateOf(if (storedHasPass) state.rendezvousAuth.substringBefore(":") else "")
             }
             var rvPass by remember {
-                mutableStateOf(
-                    if (state.rendezvousAuth.contains(":"))
-                        state.rendezvousAuth.substringAfter(":") else ""
-                )
+                mutableStateOf(if (storedHasPass) state.rendezvousAuth.substringAfter(":") else "")
             }
+            var rvToken by remember {
+                mutableStateOf(if (storedHasPass) "" else state.rendezvousAuth)
+            }
+            val rvProblem = rendezvousCredential(rvUsesToken, rvUser, rvPass, rvToken).second
             fun commitRvAuth() {
-                val u = rvUser.trim(); val p = rvPass.trim()
-                state.rendezvousAuth = if (p.isEmpty()) u else "$u:$p"
+                val (value, problem) = rendezvousCredential(rvUsesToken, rvUser, rvPass, rvToken)
+                if (problem == null) state.rendezvousAuth = value   // half filled: keep the saved one
             }
+            // Discovery switches. A switch can't be turned off while it is the
+            // last way to find the other devices; the rendezvous only counts
+            // once it has a server URL.
+            val rvActive = state.rendezvousActive()
             HorizontalDivider()
+            Text("Discovery", style = MaterialTheme.typography.titleSmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Public trackers")
+                    Text("Find peers through public BitTorrent trackers",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = state.trackersEnabled,
+                    enabled = !(state.trackersEnabled && !state.dht && !rvActive),
+                    onCheckedChange = { state.trackersEnabled = it })
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("DHT")
-                    Text("Also find peers through the public BitTorrent DHT",
+                    Text("Find peers through the public BitTorrent DHT",
                         style = MaterialTheme.typography.bodySmall)
                 }
-                Switch(checked = state.dht, onCheckedChange = { state.dht = it })
+                Switch(checked = state.dht,
+                    enabled = !(state.dht && !state.trackersEnabled && !rvActive),
+                    onCheckedChange = { state.dht = it })
             }
-            Text("Helps when trackers are blocked or slow; uses a little more data and battery. Reconnect to apply.",
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Rendezvous server")
+                    Text("Find peers through the HTTPS servers below",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = state.rendezvousEnabled,
+                    enabled = !(rvActive && !state.trackersEnabled && !state.dht),
+                    onCheckedChange = { state.rendezvousEnabled = it })
+            }
+            Text((if (state.rendezvousEnabled && !rvActive) "Rendezvous is on but has no server yet — enter one below. " else "") +
+                "At least one must stay on, so the last one can't be switched off. The DHT uses a little more data and battery. Your network admin can set these for every device from an admin panel; their setting wins. Reconnect to apply.",
                 style = MaterialTheme.typography.bodySmall)
             HorizontalDivider()
             Text("Rendezvous servers", style = MaterialTheme.typography.titleSmall)
@@ -1244,25 +1331,50 @@ fun SettingsScreen(
                     rendezvousText = it
                     state.rendezvous = it.lines().map { l -> l.trim() }
                         .filter { l -> l.isNotEmpty() }.distinct()
+                    // Deleting the last URL of a rendezvous-only setup would
+                    // leave nothing on: trackers switch back on, visibly.
+                    state.keepOneDiscoveryOn()
                 },
                 label = { Text("One HTTPS URL per line") },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp),
             )
-            OutlinedTextField(
-                value = rvUser,
-                onValueChange = { rvUser = it; commitRvAuth() },
-                label = { Text("Username or token (optional)") },
-                singleLine = true, modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = rvPass,
-                onValueChange = { rvPass = it; commitRvAuth() },
-                label = { Text("Password (blank if using a token)") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text("Used instead of (or alongside) trackers where BitTorrent is blocked. Credentials are only needed if your server requires them — enter a username AND password, or just a token in the first box.",
+            Text("Sign in with", style = MaterialTheme.typography.bodyMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !rvUsesToken, onClick = { rvUsesToken = false; commitRvAuth() },
+                    label = { Text("Username & password") })
+                FilterChip(selected = rvUsesToken, onClick = { rvUsesToken = true; commitRvAuth() },
+                    label = { Text("Token") })
+            }
+            if (rvUsesToken) {
+                OutlinedTextField(
+                    value = rvToken,
+                    onValueChange = { rvToken = it; commitRvAuth() },
+                    label = { Text("Token") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                OutlinedTextField(
+                    value = rvUser,
+                    onValueChange = { rvUser = it; commitRvAuth() },
+                    label = { Text("Username") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = rvPass,
+                    onValueChange = { rvPass = it; commitRvAuth() },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (rvProblem != null) {
+                Text("$rvProblem Until it's fixed, the saved sign-in is kept.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            Text("Used instead of (or alongside) trackers where BitTorrent is blocked. Leave the sign-in blank if your server is open.",
                 style = MaterialTheme.typography.bodySmall)
 
             // Trackers editor — same list and semantics as the desktop app's
@@ -1324,4 +1436,80 @@ fun SettingsScreen(
             }
         }
     }
+}
+
+/** The one credential string the core takes from the sign-in boxes:
+ *  "user:pass" = HTTP Basic, a bare value = Bearer token, "" = none. The
+ *  second value is a problem to show (and the first must not be saved) when
+ *  the boxes are half filled. */
+fun rendezvousCredential(usesToken: Boolean, user: String, pass: String, token: String): Pair<String, String?> {
+    if (usesToken) {
+        val t = token.trim()
+        return if (t.contains(":")) "" to "A token can't contain \":\" (it would be read as username:password)." else t to null
+    }
+    val u = user.trim()
+    return when {
+        u.isEmpty() && pass.isEmpty() -> "" to null
+        u.isEmpty() || pass.isEmpty() -> "" to "Enter both the username and the password, or choose Token."
+        u.contains(":") -> "" to "A username can't contain \":\"."
+        else -> "$u:$pass" to null
+    }
+}
+
+// Zero trust (ztcore.go / ztmobile.go in the core): whether this profile is on
+// a zero-trust network, this device's certificate, and its admin device key —
+// the key an admin certifies to let this phone approve devices without the
+// network admin password.
+@Composable
+fun ZeroTrustSettings(state: AppState) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var status by remember { mutableStateOf<JSONObject?>(null) }
+    var delegateKey by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        status = withContext(Dispatchers.IO) {
+            try { JSONObject(Overlaymobile.zeroTrustStatus()) } catch (e: Throwable) { null }
+        }
+    }
+    OutlinedTextField(
+        value = state.adminKeyFp,
+        onValueChange = { state.adminKeyFp = it.trim() },
+        label = { Text("Admin key fingerprint (sha256:\u2026)") },
+        supportingText = { Text("Pins the network's admin key. Filled in by the join QR; required for zero trust.") },
+        singleLine = true,
+        isError = state.adminKeyFp.isNotBlank() && !Regex("^sha256:[A-Za-z0-9_-]{43}$").matches(state.adminKeyFp),
+        modifier = Modifier.fillMaxWidth()
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Zero-trust network")
+            Text("Devices are admitted only with a short-lived certificate signed by an admin; this phone never trusts an admin key a peer offers. Set by a zero-trust join QR. Reconnect to apply.",
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(checked = state.zeroTrust, enabled = state.adminKeyFp.isNotBlank() || state.zeroTrust,
+            onCheckedChange = { state.zeroTrust = it })
+    }
+    status?.let { st ->
+        val cert = st.optJSONObject("self_cert")
+        val line = when {
+            st.optBoolean("active") && cert != null && cert.optBoolean("valid") ->
+                "Certificate valid for ${cert.optLong("expires_in") / 3600} h (${cert.optString("overlay_ip")})"
+            st.optBoolean("active") -> "Zero trust is enforced and this device has NO valid certificate \u2014 ask an admin to approve it."
+            st.optBoolean("warn_only") -> "Zero trust announced; enforced soon."
+            else -> null
+        }
+        line?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    }
+    val isAdmin = try { Overlaymobile.delegateActive() } catch (e: Throwable) { false }
+    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+        try {
+            delegateKey = Overlaymobile.delegatePublicKey()
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("APGO admin device key", delegateKey))
+            note = "Admin device key copied. Paste it on the Zero trust page of an admin panel that holds the root admin key."
+        } catch (e: Throwable) {
+            note = "Connect first: the key is kept with this network's state. (${e.message})"
+        }
+    }) { Text(if (isAdmin) "Admin device: certified \u2713 (copy key)" else "Make this phone an admin device (copy key)") }
+    note?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 }

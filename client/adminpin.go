@@ -106,6 +106,17 @@ func applyAdminKeyPin(fromConfig string) {
 	if e := os.Getenv("ADMIN_KEY_FP"); strings.TrimSpace(e) != "" {
 		v = e
 	}
+	// A trust directory overrides both: the config is user-writable, and on a
+	// desktop so is what the launcher copies out of it (zttrust.go).
+	if pin, inForce := initZTTrustDir(); inForce {
+		v = pin
+		if v == adminKeyPinInvalid {
+			adminPinMu.Lock()
+			adminPin = adminKeyPinInvalid
+			adminPinMu.Unlock()
+			return
+		}
+	}
 	if strings.TrimSpace(v) == "" {
 		adminPinMu.Lock()
 		adminPin = "" // a restarted core (mobile) must not keep a previous network's pin
@@ -140,6 +151,9 @@ func adminKeyPinned() string {
 
 // adminTOFUAllowed reports whether an UNPINNED node may adopt a seeded key.
 func adminTOFUAllowed() bool {
+	if ztRequired() {
+		return false // zero trust: the admin key comes from enrollment, never a peer
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_TOFU"))) {
 	case "0", "false", "no", "off":
 		return false

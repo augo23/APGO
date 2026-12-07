@@ -26,14 +26,13 @@ import (
 // that peer's static public key when no announced mapping is known yet.
 var overlayCIDR string
 
-// gNetworkName / gPSKString / gRendezvous hold the join details (set in main())
+// gNetworkName / gPSKString hold the join details (set in main())
 // so the admin panel can build a "join QR" over the local control socket. The
 // PSK is only exposed on the localhost/unix control socket, gated by the admin
 // login on the dashboard side.
 var (
 	gNetworkName string
 	gPSKString   string
-	gRendezvous  []string
 	// gCipherName is the canonical transport-cipher name ("chacha"/"aesgcm"),
 	// included in join info so a scanned QR configures matching crypto.
 	gCipherName string
@@ -195,6 +194,12 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	// key and rotated network configs go only to ADMITTED peers.
 	peerAdmitted := mayReceiveAdminSecrets(s.peerStatic)
 	send(buildAdminSeed())
+	// Zero-trust records first (delegations before what delegates signed);
+	// an unadmitted peer gets only its own certificate (ztcore.go).
+	peerKey := s.peerStatic
+	for _, f := range ztFramesFor(&peerKey) {
+		send(f)
+	}
 	if peerAdmitted {
 		send(buildSealedKeyFrame())
 	}
@@ -276,8 +281,9 @@ func stripMask(cidr string) string {
 func (t *SessionTable) Snapshot() []SessionInfo {
 	type raw struct {
 		info SessionInfo
-		addr *net.UDPAddr
-		key  [32]byte
+		addr   *net.UDPAddr
+		key    [32]byte
+		routed bool // an overlay IP routes here: this route carries traffic
 	}
 
 	t.mu.RLock()
@@ -300,6 +306,9 @@ func (t *SessionTable) Snapshot() []SessionInfo {
 		raws = append(raws, raw{info: info, addr: s.addr, key: s.peerStatic})
 	}
 	t.mu.RUnlock()
+	for i := range raws {
+		raws[i].routed = ipLearning.RoutesVia(raws[i].addr)
+	}
 
 	// Collapse same-key entries: multiple sessions to one device are ROUTES
 	// (LAN primary + WAN standby kept warm for roaming failover) — one
@@ -321,6 +330,9 @@ func (t *SessionTable) Snapshot() []SessionInfo {
 		switch {
 		case a.info.Established != b.info.Established:
 			better = a.info.Established
+		case a.routed != b.routed:
+			// The route traffic actually takes (ip_learning, routeprobe.go).
+			better = a.routed
 		case isPrivateUDPAddr(a.addr) != isPrivateUDPAddr(b.addr):
 			better = isPrivateUDPAddr(a.addr)
 		default:
@@ -1071,10 +1083,14 @@ func startControlServer(socketPath string) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			// Pin for the network admin key (adminpin.go).
 			"admin_key_fp": trustedAdminKeyFP(),
+			"zero_trust":         ztRequired(),
 			"network_name":       gNetworkName,
 			"psk":                gPSKString,
 			"overlay_cidr":       overlayCIDR,
-			"rendezvous_servers": gRendezvous,
+			"rendezvous_servers": joinRendezvousServers(),
+			// The credential travels with the servers, or a scanned device
+			// would be refused by an authenticated rendezvous server.
+			"rendezvous_auth": joinRendezvousCredential(),
 			// Top trackers so a scanned phone uses this network's discovery
 			// (incl. any private tracker), capped to keep the QR scannable.
 			"trackers": topN(currentTrackers(), 8),

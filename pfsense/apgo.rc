@@ -40,6 +40,8 @@ APPROVALS_FILE=${apgo_dir}/approvals.json \
 NETCONFIG_FILE=${apgo_dir}/netconfig.json \
 TRACKERS_FILE=${apgo_dir}/trackers.txt \
 POLICY_FILE=${apgo_dir}/policy.json \
+NODE_CONFIG_FILE=${apgo_dir}/nodeconfig.json \
+NODE_SETTINGS_FILE=${apgo_dir}/node-settings.json \
 ${apgo_bin}"
 
 apgo_precmd()

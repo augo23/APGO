@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,6 +123,24 @@ type ClientConfig struct {
 	// RENDEZVOUS_AUTH (or RENDEZVOUS_TOKEN / RENDEZVOUS_USER+RENDEZVOUS_PASSWORD).
 	// Blank = send no credential (open server).
 	RendezvousAuth string `yaml:"rendezvous_auth"`
+	// The same credential on separate lines, for files that are easier to
+	// read that way: rendezvous_user + rendezvous_password (HTTP Basic), or
+	// rendezvous_token. Either form wins over rendezvous_auth; the
+	// environment still wins over the file.
+	RendezvousUser     string `yaml:"rendezvous_user"`
+	RendezvousPassword string `yaml:"rendezvous_password"`
+	RendezvousToken    string `yaml:"rendezvous_token"`
+	// RendezvousEnabled switches the rendezvous servers above on or off
+	// without forgetting them. Default ON (absent = on, as before). Env:
+	// RENDEZVOUS_ENABLED (1/0).
+	RendezvousEnabled *bool `yaml:"rendezvous_enabled"`
+	// TrackersEnabled switches public-tracker announces on or off without
+	// forgetting the tracker list. Default ON. Env: TRACKERS_ENABLED (1/0).
+	//
+	// At least one of trackers, the DHT and an enabled rendezvous server is
+	// always on: a configuration that turns all three off keeps trackers on
+	// and says so in the log (discovery.go).
+	TrackersEnabled *bool `yaml:"trackers_enabled"`
 
 	// --- Distributed discovery (dht.go) -------------------------------------
 	// DHT enables mainline-BitTorrent-DHT (Kademlia) peer discovery on the
@@ -210,6 +229,11 @@ type ClientConfig struct {
 	// A seeded admin key that doesn't match is refused. ADMIN_KEY_FP
 	// overrides it. See adminpin.go.
 	AdminKeyFP string `yaml:"admin_key_fp"`
+	// ZeroTrust makes this node apply zero-trust rules from its first packet
+	// (no trust-on-first-use, admission by device certificate only), before
+	// it has heard the network's signed mode switch. Set by joining with a
+	// zero-trust join QR; ZERO_TRUST=1 also sets it. See ztcore.go.
+	ZeroTrust bool `yaml:"zero_trust"`
 	// PortPrediction enables symmetric-NAT hole punching: this node probes
 	// its NAT's port-allocation pattern and advertises a spread of predicted
 	// ports in connect signaling. Off by default (it emits a small burst of
@@ -241,7 +265,8 @@ type ClientConfig struct {
 	// global IPv6 endpoints (no NAT on v6, which fixes CGNAT/hotspot). ON by
 	// default. The overlay itself stays IPv4 regardless. Set false to force the
 	// transport to IPv4 only. Also settable via the IPV6 environment variable.
-	IPv6            bool     `yaml:"ipv6"`
+	// A pointer so an ABSENT key means "on": only an explicit false disables it.
+	IPv6            *bool    `yaml:"ipv6"`
 	TrackEncryption bool     `yaml:"track_encryption"`
 	StaticPeers     []string `yaml:"static_peers"`
 	// TrackerMode controls how this node participates in the tracker swarm.
@@ -618,7 +643,7 @@ func loadConfig() (*ClientConfig, error) {
 	// present in the file, so these defaults survive decode. NOTE: pq_auth changes
 	// the handshake wire format — every node must run a build that has it (any
 	// recent build does), so keep the whole fleet on the same version.
-	cfg := ClientConfig{PostQuantum: true, PQAuth: true, IPv6: true}
+	cfg := ClientConfig{PostQuantum: true, PQAuth: true} // IPv6: nil = on (ipv6FromConfig)
 	if f, err := os.Open(p); err == nil {
 		defer f.Close()
 		if err := yaml.NewDecoder(f).Decode(&cfg); err != nil {
@@ -742,6 +767,11 @@ func loadConfig() (*ClientConfig, error) {
 			}
 		}
 	}
+	if a, err := splitRendezvousAuth(cfg.RendezvousUser, cfg.RendezvousPassword, cfg.RendezvousToken); err != nil {
+		log.Printf("config: %v — ignoring the split rendezvous sign-in", err)
+	} else if a != "" {
+		cfg.RendezvousAuth = a
+	}
 	// Rendezvous credential. RENDEZVOUS_AUTH takes the combined form
 	// ("user:pass" or a bare token); the split forms exist because Kubernetes
 	// Secrets / OpenBao usually project each field separately.
@@ -755,6 +785,15 @@ func loadConfig() (*ClientConfig, error) {
 		if p := os.Getenv("RENDEZVOUS_PASSWORD"); p != "" {
 			cfg.RendezvousAuth = u + ":" + p
 		}
+	}
+	// Discovery switches (discovery.go). Same 1/0 spelling as DHT.
+	if v := strings.TrimSpace(os.Getenv("RENDEZVOUS_ENABLED")); v != "" {
+		b := envTrue(v)
+		cfg.RendezvousEnabled = &b
+	}
+	if v := strings.TrimSpace(os.Getenv("TRACKERS_ENABLED")); v != "" {
+		b := envTrue(v)
+		cfg.TrackersEnabled = &b
 	}
 	if env := strings.TrimSpace(os.Getenv("EXTRA_CANDIDATES")); env != "" {
 		cfg.ExtraCandidates = nil
@@ -1324,6 +1363,21 @@ func natSummary() map[string]any {
 // IPv6). ON by default; set by config/env before the socket is opened.
 var ipv6Enabled = true
 
+// ipv6FromConfig resolves the IPv6 transport switch from the config key and the
+// IPV6 env var. ON unless something explicitly disables it: an absent key, an
+// empty env var or an unrecognised value all leave it on. The env var, when it
+// is a recognised value, wins over the file.
+func ipv6FromConfig(cfg *bool, env string) bool {
+	on := cfg == nil || *cfg
+	switch strings.ToLower(strings.TrimSpace(env)) {
+	case "0", "false", "no", "off", "disabled":
+		on = false
+	case "1", "true", "yes", "on", "enabled":
+		on = true
+	}
+	return on
+}
+
 // probeNAT queries up to 3 STUN servers on conn and infers the NAT mapping
 // behaviour. Must run on the overlay socket so the observed mapping is the
 // one peers will actually hit.
@@ -1766,6 +1820,9 @@ func punchCandidates(peerOverlayIP, candidateList string, kp keypair, psk []byte
 			continue
 		}
 		addKnownPeer(c)
+		// The peer is punching back right now: a backoff from earlier,
+		// uncoordinated failures must not swallow this attempt (LiftBackoff).
+		GlobalSessions.LiftBackoff(addr)
 		go connectToPeer(c, kp, psk)
 	}
 }
@@ -2829,7 +2886,24 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 	if len(body) < 2 && !(len(body) == 1 && (body[0] == 'E' || body[0] == 'U')) {
 		return
 	}
+	// Zero trust: an unadmitted peer may only send signed records and the
+	// post-quantum negotiation (ztcore.go).
+	if ztActive() {
+		var peer [32]byte
+		s := GlobalSessions.GetByAddr(raddr)
+		if s != nil {
+			peer = s.peerStatic
+		}
+		if !ztControlAllowed(body[0], peer, s != nil) {
+			return
+		}
+	}
 	switch body[0] {
+	case ztFrame:
+		// Zero-trust record: delegation, device certificate, mode, or access
+		// rules — verified against the admin key, newest wins, re-flooded.
+		handleZTGossip(body[1:])
+		return
 	case 'P':
 		// Peer seeds the network admin public key (trust-on-first-use). Adopted
 		// only if we don't already trust one.
@@ -2837,6 +2911,10 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 		return
 	case 'Q':
 		// Peer seeds the password-encrypted admin key blob (superseded by epoch).
+		// Never under zero trust, even before it is enforced.
+		if ztRequired() {
+			return
+		}
 		if storeSealedAdminKey(body[1:], true) {
 			log.Printf("[adminkey] sealed admin key received from peer %s", adminSourceLabel(raddr))
 		}
@@ -4084,25 +4162,13 @@ func main() {
 	// Join details, exposed on the local control socket so an authenticated admin
 	// panel can render a "join QR" for phones. Never leaves the localhost socket.
 	gNetworkName = cfg.NetworkName
+	setCurrentNetwork(cfg.NetworkName)
 	gPSKString = cfg.PSK
-	// Admin-panel overrides (persisted node settings) win over file/env, the
-	// same way the IPv6 toggle and exit pin do — otherwise a container admin
-	// could set a rendezvous server in the panel and watch it be ignored.
-	if ns := loadNodeSettings(); ns.RendezvousServers != nil {
-		cfg.RendezvousServers = *ns.RendezvousServers
-	}
-	if ns := loadNodeSettings(); ns.RendezvousAuth != nil {
-		cfg.RendezvousAuth = *ns.RendezvousAuth
-	}
-	gRendezvous = cfg.RendezvousServers
-	gRendezvousCred = strings.TrimSpace(cfg.RendezvousAuth)
-	if gRendezvousCred != "" {
-		style := "bearer token"
-		if strings.Contains(gRendezvousCred, ":") {
-			style = "username/password"
-		}
-		log.Printf("[config] rendezvous credential configured (%s)", style)
-	}
+	// Discovery (trackers, DHT, rendezvous): file + env are the base layer;
+	// the panel's node settings and admin-signed records are merged over it
+	// in discovery.go, once the node key is known (see recomputeDiscovery
+	// below).
+	setDiscoveryBase(cfg)
 	// Tracker management (admin UI add/remove): the managed file, when present, is
 	// authoritative over the config list.
 	gConfigTrackers = cfg.Trackers
@@ -4125,12 +4191,13 @@ func main() {
 		log.Printf("[handshake] quantum-resistant PSK authentication ENABLED (XXpsk0) — all nodes must match")
 	}
 	applyIPBindingConfig(cfg.IPBinding)
+	if cfg.ZeroTrust || envTruthy(os.Getenv("ZERO_TRUST")) {
+		ztLocalRequired.Store(true)
+		log.Printf("[zt] zero-trust rules required by local configuration")
+	}
 	applyAdminKeyPin(cfg.AdminKeyFP)
 	// Dual-stack IPv6 transport (on by default). Must be set BEFORE udpListener.
-	ipv6Enabled = cfg.IPv6
-	if v := os.Getenv("IPV6"); v != "" {
-		ipv6Enabled = v == "1" || v == "true" || v == "yes"
-	}
+	ipv6Enabled = ipv6FromConfig(cfg.IPv6, os.Getenv("IPV6"))
 	// A panel-set persisted override (NODE_SETTINGS_FILE) is authoritative and
 	// wins over config/env, so a toggle in any admin panel survives restarts.
 	applyNodeSettings()
@@ -4165,17 +4232,24 @@ func main() {
 	// Load the trusted admin public key, then any persisted network-wide
 	// revocations (re-verified against that key) before traffic starts.
 	loadAdminPublicKey()
-	if rf := os.Getenv("REVOCATIONS_FILE"); rf != "" {
-		revocations.load(rf)
-	}
-	if pf := os.Getenv("PROVISIONS_FILE"); pf != "" {
-		provisions.load(pf)
-	}
 	// Admission approvals persist alongside revocations; default to the state dir
 	// so admission control survives restarts even without explicit config.
 	approvalsFile := os.Getenv("APPROVALS_FILE")
 	if approvalsFile == "" {
 		approvalsFile = "/state/approvals.json"
+	}
+	// Zero-trust records (delegations, device certificates, mode, access
+	// rules): right after the admin key, and BEFORE the other signed stores,
+	// because any of those may be signed by a delegate (ztcore.go).
+	if os.Getenv("ZT_STATE_FILE") == "" && ztTrustDir() == "" {
+		_ = os.Setenv("ZT_STATE_FILE", filepath.Join(filepath.Dir(approvalsFile), "zt-state.json"))
+	}
+	loadZTState()
+	if rf := os.Getenv("REVOCATIONS_FILE"); rf != "" {
+		revocations.load(rf)
+	}
+	if pf := os.Getenv("PROVISIONS_FILE"); pf != "" {
+		provisions.load(pf)
 	}
 	approvals.load(approvalsFile)
 	// Adopt a previously-received sealed (password-encrypted) admin key so any
@@ -4206,6 +4280,11 @@ func main() {
 	// Now that our static key is known, apply any persisted per-node PQ policy
 	// that targets this node.
 	recomputeSelfPolicy()
+	// ...and settle discovery: config/env, this node's panel settings and any
+	// persisted admin-signed record (for this node or the whole network),
+	// BEFORE the first announce, so a node told to stop using public trackers
+	// does not announce to them once on every restart.
+	recomputeDiscovery()
 
 	// Apply any persisted admin-assigned overlay address / friendly name for this
 	// node before the TUN address is chosen.
@@ -4317,6 +4396,7 @@ func main() {
 	}
 	initExit(cfg)
 	go exitSelectionLoop()
+	go routeProbeLoop()
 	// Measures every service owner and its copies, and expires stale ones
 	// (replicas.go). Idle when there are none.
 	go replicaProbeLoop()
@@ -4405,7 +4485,24 @@ func main() {
 					return
 				}
 			}
+			// While this session is failing, keep a copy: recvPacket decrypts in
+			// place and a failed open wipes the buffer, and the second chance
+			// below needs the original frame.
+			var spare []byte
+			if typ == PktData && GlobalSessions.SuspectDesync(s) {
+				spare = append([]byte(nil), body...)
+			}
 			pt, err := recvPacket(s, body)
+			viaPeerRoute := false
+			if err != nil && spare != nil {
+				// A multi-homed peer (two uplinks) sends from either public
+				// address under ONE session: try its other sessions before
+				// calling this a failure (DecryptViaPeerRoute).
+				if alt, apt := GlobalSessions.DecryptViaPeerRoute(raddr, s, spare); alt != nil {
+					s, pt, err = alt, apt, nil
+					viaPeerRoute = true
+				}
+			}
 			if err != nil {
 				// A failed decrypt is usually garbage, forgery, or a replay,
 				// so a single failure must never evict the session (a third
@@ -4419,8 +4516,13 @@ func main() {
 				GlobalSessions.NoteDecryptFailure(raddr)
 				return
 			}
-			// Successful decrypt is also liveness; refresh idle timer.
-			GlobalSessions.TouchLastSeen(raddr)
+			// Successful decrypt is also liveness; refresh idle timer. Not for
+			// a frame opened by another of the peer's sessions: that one was
+			// refreshed already, and touching the address's own (failing)
+			// session would make a superseded session look alive.
+			if !viaPeerRoute {
+				GlobalSessions.TouchLastSeen(raddr)
+			}
 			statRxData.Add(1)
 			noteNodeBytes(len(pt))
 			// Per-peer accounting. Counted only AFTER the frame authenticates, so
@@ -4556,6 +4658,12 @@ func main() {
 							statRxDropExitPolicy.Add(1)
 							return
 						}
+						// Zero trust: this node's certificate must allow exit
+						// duty, and the access rules the peer's internet use.
+						if !ztExitForwardAllowed(s.peerStatic, pt) {
+							statRxDropExitPolicy.Add(1)
+							return
+						}
 						// Meter it. This is the outbound half of exit traffic:
 						// a client's packet heading for the internet on our
 						// link and our IP. Over budget, it is dropped here --
@@ -4607,6 +4715,12 @@ func main() {
 			// a reply from the service address the application dialled
 			// (replicas.go). The source check above already ran against the
 			// copy's own address, which is what the packet carries on the wire.
+			// Zero trust: the access rules (or a reply to a connection we
+			// opened) must allow it (ztacl.go).
+			if !ztIngressAllowed(s.peerStatic, pt) {
+				statRxDropAdmit.Add(1)
+				return
+			}
 			replicaRewriteIn(pt)
 			statRxDelivered.Add(1)
 			if _, err := tunIF.Write(pt); err != nil {
@@ -4736,6 +4850,9 @@ func main() {
 			if dst != "" && isOverlayIPRevoked(dst) {
 				continue
 			}
+			// Zero trust: remember the flow so its replies are let back in
+			// without an access rule for them (ztacl.go).
+			ztNoteEgress(ip)
 
 			// Exit metering, RETURN direction: we are an exit node and this
 			// packet came off the TUN from the internet, addressed to one of
@@ -5200,6 +5317,7 @@ func main() {
 				gossipPolicy()
 				gossipNodeConfigs()
 				gossipNetShares()
+				gossipZT()
 			}
 		}
 	}()
@@ -5233,7 +5351,7 @@ func main() {
 	// announce to any HTTP(S) rendezvous servers (works where BitTorrent is
 	// blocked).
 	announceAndConnect(loadTrackerList(cfg), infoHash, peerID, port, pub, kp, psk, passive)
-	announceRendezvous(cfg.RendezvousServers, infoHash, peerID, pub, kp, psk)
+	announceRendezvous(activeRendezvousServers(), infoHash, peerID, pub, kp, psk)
 
 	// --- Serverless discovery + public relay --------------------------------
 	//
@@ -5395,7 +5513,7 @@ func main() {
 			}
 
 			announceAndConnect(subset, infoHash, peerID, port, pubNow, kp, psk, passive)
-			announceRendezvous(cfg.RendezvousServers, infoHash, peerID, pubNow, kp, psk)
+			announceRendezvous(activeRendezvousServers(), infoHash, peerID, pubNow, kp, psk)
 
 			mu.Lock()
 			if fullAnnounce {

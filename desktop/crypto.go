@@ -75,6 +75,8 @@ type SignedApproval struct {
 	Seq    int64  `json:"seq"`
 	Ts     int64  `json:"ts"`
 	Sig    string `json:"sig"`
+	// Net: the tag of the network it is for (approvalbind.go); "" = unbound.
+	Net string `json:"net,omitempty"`
 }
 
 func canonicalApproval(action, pubB64 string, seq, ts int64) string {
@@ -212,6 +214,10 @@ type SignedNodeConfig struct {
 	IPv6          *bool  `json:"ipv6,omitempty"`
 	RefreshRoutes *int64 `json:"refresh_routes,omitempty"`
 
+	// Version-4 field (OVLYNODECFG4), as in client/nodeconfig.go: switches the
+	// rendezvous server off without forgetting it. Nil = unchanged.
+	RendezvousOn *bool `json:"rendezvous_on,omitempty"`
+
 	Epoch int64  `json:"epoch"`
 	Ts    int64  `json:"ts"`
 	Sig   string `json:"sig"`
@@ -259,6 +265,22 @@ func canonicalNodeConfig(c SignedNodeConfig) string {
 	// record keeps its exact signed string. It is a separately built, well
 	// formed string. Stripping the v2 fields from a v2 record (or adding them
 	// to a v1 one) changes the version and breaks the signature.
+	if c.RendezvousOn != nil {
+		// Version 4: everything v3 signs, plus RendezvousOn. Only used when
+		// the v4 field is present, so earlier records keep their exact string;
+		// a node too old to know v4 cannot verify such a record and ignores it.
+		return strings.Join([]string{"OVLYNODECFG4",
+			c.PubKey, b(c.DHT), b(c.UseRelays), b(c.PublicRelay), b(c.ExitNode),
+			trackers, b(c.TrackersOn), str(c.Rendezvous), str(c.RendezvousAuth),
+			str(c.Socks5Listen), str(c.Socks5User), str(c.Socks5Pass), b(c.Socks5OverlayOnly),
+			i(c.RelayUp), i(c.RelayDown), i(c.RelayQuota),
+			i(c.ExitUp), i(c.ExitDown), i(c.ExitQuota),
+			b(c.PublicExit), i(c.PublicExitUp), i(c.PublicExitDown), i(c.PublicExitQuota), i(c.PublicExitMaxClients),
+			b(c.IPv6), i(c.RefreshRoutes),
+			b(c.RendezvousOn),
+			fmt.Sprintf("%d", c.Epoch), fmt.Sprintf("%d", c.Ts),
+		}, "|")
+	}
 	if c.IPv6 != nil || c.RefreshRoutes != nil {
 		// Version 3: everything v2 signs, plus the v3 fields. Only used when a
 		// v3 field is present, so v1/v2 records keep their exact signed string.

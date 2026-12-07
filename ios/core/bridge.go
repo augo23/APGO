@@ -41,15 +41,25 @@ type mobileConfig struct {
 	// DHT turns on discovery through the public BitTorrent DHT, in addition to
 	// trackers and rendezvous. Pointer so an absent field keeps it OFF, the
 	// same default as the desktop client.
-	DHT         *bool    `json:"dht"`
-	STUNServers []string `json:"stun_servers"`
-	AdminPubKey string   `json:"admin_public_key"`
+	DHT *bool `json:"dht"`
+	// TrackersEnabled / RendezvousEnabled switch public trackers and the
+	// rendezvous servers off without forgetting them. Pointers so an absent
+	// field (an older app build) keeps both ON, as before. The core keeps at
+	// least one discovery method on whatever they say (discovery.go).
+	TrackersEnabled   *bool    `json:"trackers_enabled"`
+	RendezvousEnabled *bool    `json:"rendezvous_enabled"`
+	STUNServers       []string `json:"stun_servers"`
+	AdminPubKey       string   `json:"admin_public_key"`
 	// AdminKeyFP pins the network admin key ("sha256:..."), carried in the
 	// join QR. With it, a peer can't seed a different admin key (adminpin.go).
 	AdminKeyFP string `json:"admin_key_fp"`
-	KeyPath    string `json:"key_path"`  // writable path for the node key
-	UseExit    bool   `json:"use_exit"`  // route ALL traffic via an exit (full VPN)
-	ExitPeer   string `json:"exit_peer"` // pin ONE exit (overlay IP / name / key); "" = fastest; "public" = public exits only
+	// ZeroTrust applies zero-trust rules from the first packet (no
+	// trust-on-first-use; admission by device certificate). Carried in a
+	// zero-trust join QR. See ztcore.go.
+	ZeroTrust bool   `json:"zero_trust"`
+	KeyPath   string `json:"key_path"`  // writable path for the node key
+	UseExit   bool   `json:"use_exit"`  // route ALL traffic via an exit (full VPN)
+	ExitPeer  string `json:"exit_peer"` // pin ONE exit (overlay IP / name / key); "" = fastest; "public" = public exits only
 	// UsePublicExits: fall back to public exit nodes (other APGO users
 	// sharing their connection) when no exit on this network is reachable.
 	UsePublicExits bool `json:"use_public_exits"`
@@ -166,17 +176,35 @@ func Start(tunFD int, configJSON string) error {
 	} else {
 		_ = os.Unsetenv("ADMIN_KEY_FP")
 	}
+	if mc.ZeroTrust {
+		_ = os.Setenv("ZERO_TRUST", "1")
+	} else {
+		_ = os.Unsetenv("ZERO_TRUST")
+	}
 	// Persist admin-assigned provisions (IP/name) next to the node key so an
 	// assigned overlay IP is adopted on the next reconnect, and seeded admin keys
 	// survive restarts.
+	//
+	// Admin-signed state goes in THIS network's own subdirectory (netstate.go):
+	// the directory is shared by every profile, and a previous network's admin
+	// key and signed records must not carry over into this one.
 	if dir := filepath.Dir(cfg.NodePrivateKey); dir != "" {
-		_ = os.Setenv("PROVISIONS_FILE", filepath.Join(dir, "provisions.json"))
-		_ = os.Setenv("ADMIN_PUBKEY_FILE", filepath.Join(dir, "admin-pubkey"))
+		ndir, err := networkStateDir(dir, mc.NetworkName, mc.PSK)
+		if err != nil {
+			return err
+		}
+		_ = os.Setenv("PROVISIONS_FILE", filepath.Join(ndir, "provisions.json"))
+		_ = os.Setenv("ADMIN_PUBKEY_FILE", filepath.Join(ndir, "admin-pubkey"))
 		// Admission approvals, network-config rotation, and managed trackers.
-		_ = os.Setenv("APPROVALS_FILE", filepath.Join(dir, "approvals.json"))
-		_ = os.Setenv("NETCONFIG_FILE", filepath.Join(dir, "netconfig.json"))
+		_ = os.Setenv("APPROVALS_FILE", filepath.Join(ndir, "approvals.json"))
+		_ = os.Setenv("NETCONFIG_FILE", filepath.Join(ndir, "netconfig.json"))
 		_ = os.Setenv("TRACKERS_FILE", filepath.Join(dir, "trackers.txt"))
-		_ = os.Setenv("POLICY_FILE", filepath.Join(dir, "policy.json"))
+		_ = os.Setenv("POLICY_FILE", filepath.Join(ndir, "policy.json"))
+		// Admin-signed node config (discovery settings applied network-wide).
+		_ = os.Setenv("NODE_CONFIG_FILE", filepath.Join(ndir, "nodeconfig.json"))
+		// Zero-trust records and this device's admin delegate key (ztmobile.go).
+		_ = os.Setenv("ZT_STATE_FILE", filepath.Join(ndir, "zt-state.json"))
+		_ = os.Setenv("ZT_DELEGATE_KEY_FILE", filepath.Join(ndir, "delegate.key"))
 		// The DHT keeps its routing table here so a reconnect rejoins the
 		// swarm at once instead of re-bootstrapping from the public routers.
 		_ = os.Setenv("DHT_STATE_FILE", filepath.Join(dir, "dht.dat"))
@@ -339,7 +367,7 @@ func ApproveDevice(password, pubKeyB64, action string) error {
 	if pubKeyB64 == "" {
 		return errors.New("no device key given")
 	}
-	if password == "" {
+	if password == "" && !delegateActive() {
 		return errors.New("network admin password required")
 	}
 	if action != "approve" && action != "deny" {
@@ -352,7 +380,50 @@ func ApproveDevice(password, pubKeyB64, action string) error {
 	if err != nil {
 		return err
 	}
-	return applyAndGossipApproval(rec)
+	if err := applyAndGossipApproval(rec); err != nil {
+		return err
+	}
+	// Under zero trust an approval admits nobody by itself: issue the
+	// device certificate too (its assigned or key-derived address, no tags).
+	if action == "approve" && ztRequired() {
+		return issueDeviceCert(password, pubKeyB64, "", "", "", false)
+	}
+	return nil
+}
+
+// --- zero trust (ztcore.go, ztmobile.go) -------------------------------------
+
+// ZeroTrustStatus returns the zero-trust state as JSON: whether it is on, this
+// device's certificate and its expiry, the access rules, delegations and the
+// certificates this device holds.
+func ZeroTrustStatus() string {
+	b, err := json.Marshal(ztStatus())
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}
+
+// DelegatePublicKey returns this device's admin delegate public key (base64),
+// creating the key on first use. An admin holding the root key certifies it
+// ("Add admin device" in the desktop or container panel) to make this phone
+// an admin device that signs without the admin password.
+func DelegatePublicKey() (string, error) {
+	_, raw, err := loadDelegateKey(true)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// DelegateActive reports whether this device is a certified admin device.
+func DelegateActive() bool { return delegateActive() }
+
+// IssueDeviceCert issues (or renews) a zero-trust device certificate. ip ""
+// uses the device's assigned or key-derived address; tags is comma-separated.
+// password is only needed when this device is not a certified admin device.
+func IssueDeviceCert(password, pubKeyB64, ip, tags string, exit bool) error {
+	return issueDeviceCert(password, pubKeyB64, ip, "", tags, exit)
 }
 
 // PendingAddress returns a new overlay address an admin has assigned this device
@@ -396,6 +467,8 @@ func toClientConfig(mc mobileConfig) *ClientConfig {
 		RendezvousServers: mc.RendezvousServers,
 		RendezvousAuth:    strings.TrimSpace(mc.RendezvousAuth),
 		DHT:               mc.DHT != nil && *mc.DHT,
+		TrackersEnabled:   mc.TrackersEnabled,
+		RendezvousEnabled: mc.RendezvousEnabled,
 		Cipher:            mc.Cipher,
 		KeepaliveSeconds:  mc.KeepaliveSeconds,
 		// Quantum-safe by default: absent flags mean ON.
@@ -450,12 +523,14 @@ func maybeWipeState(dir, nonce string) {
 		"admin-key-sealed.json",
 		"netconfig.json",
 		"policy.json",
+		"nodeconfig.json",
 		"revocations.json",
 		"trackers.txt",
 		"node-settings.json",
 	} {
 		_ = os.Remove(filepath.Join(dir, f))
 	}
+	removeNetworkStateDirs(dir)
 	_ = os.MkdirAll(dir, 0o700)
 	_ = os.WriteFile(marker, []byte(nonce), 0o600)
 }

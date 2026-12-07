@@ -21,6 +21,10 @@ struct OverlayConfig: Codable, Equatable {
     // The core refuses any other admin key a peer seeds. Optional so configs
     // saved by older builds still decode; nil = unpinned (legacy TOFU).
     var adminKeyFP: String? = nil
+    // Zero-trust network (ios/core ztcore.go): never trust an offered admin
+    // key, and expect a device certificate. Only meaningful with adminKeyFP.
+    // Optional so older saved configs decode; nil = off.
+    var zeroTrust: Bool? = nil
     var cipher: String = ""               // transport cipher; "" = core default, set by join QR
     var ipv6: Bool = true                 // dual-stack transport (direct v6, no NAT), on by default
     var overlayIP: String = "10.22.55.30" // this node's overlay address
@@ -48,6 +52,12 @@ struct OverlayConfig: Codable, Equatable {
     // Discover peers through the public BitTorrent DHT as well as trackers and
     // rendezvous. Optional so older saved configs decode; nil = off.
     var dht: Bool? = nil
+    // Switch public trackers / the rendezvous servers off without forgetting
+    // them. Optional so older saved configs decode; nil = ON (as before).
+    // At least one of trackers, DHT and rendezvous stays on: Settings won't
+    // let the last one be switched off, and the core enforces it as well.
+    var trackersEnabled: Bool? = nil
+    var rendezvousEnabled: Bool? = nil
     var mtu: Int = 1280
 
     /// The core's curated default trackers (keep in sync with
@@ -233,6 +243,43 @@ struct OverlayConfig: Codable, Equatable {
         return "\(parts[0]).\(parts[1]).\(parts[2])."
     }
 
+    /// True when `servers` holds at least one http(s) URL: a rendezvous
+    /// switched on with no server finds nothing, so it doesn't count as a way
+    /// to find peers (same rule as the core's discovery.go).
+    /// The one string the core takes from the sign-in boxes: "user:pass" =
+    /// HTTP Basic, a bare value = Bearer token, "" = none. `problem` is set
+    /// (and `value` must not be saved) when the boxes are half filled.
+    static func rendezvousCredential(usesToken: Bool, user: String, pass: String, token: String) -> (value: String, problem: String?) {
+        if usesToken {
+            let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.contains(":") { return ("", "A token can't contain \":\" (it would be read as username:password).") }
+            return (t, nil)
+        }
+        let u = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        if u.isEmpty && pass.isEmpty { return ("", nil) }
+        if u.isEmpty || pass.isEmpty { return ("", "Enter both the username and the password, or choose Token.") }
+        if u.contains(":") { return ("", "A username can't contain \":\".") }
+        return ("\(u):\(pass)", nil)
+    }
+
+    static func hasRendezvousServer(_ servers: [String]) -> Bool {
+        servers.contains { s in
+            let t = s.trimmingCharacters(in: .whitespaces).lowercased()
+            return t.hasPrefix("https://") || t.hasPrefix("http://")
+        }
+    }
+
+    /// Keep at least one discovery method on: if trackers, the DHT and the
+    /// rendezvous are all off (or the rendezvous has no server), trackers go
+    /// back on. Returns true when it had to.
+    @discardableResult
+    mutating func keepOneDiscoveryOn() -> Bool {
+        let rv = (rendezvousEnabled ?? true) && Self.hasRendezvousServer(rendezvousServers)
+        if (trackersEnabled ?? true) || (dht ?? false) || rv { return false }
+        trackersEnabled = true
+        return true
+    }
+
     /// Recompute overlayIP from the subnet prefix and a last-octet string.
     mutating func applyLastOctet(_ octet: String) {
         overlayIP = subnetPrefix() + (octet.isEmpty ? "0" : octet)
@@ -263,10 +310,13 @@ struct OverlayConfig: Codable, Equatable {
             "rendezvous_servers": rendezvousServers,
             "rendezvous_auth": (rendezvousAuth ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             "dht": dht ?? false,
+            "trackers_enabled": trackersEnabled ?? true,
+            "rendezvous_enabled": rendezvousEnabled ?? true,
             "tun": ["mtu": mtu]
         ]
         if let fp = adminKeyFP?.trimmingCharacters(in: .whitespacesAndNewlines), !fp.isEmpty {
             dict["admin_key_fp"] = fp
+            if zeroTrust == true { dict["zero_trust"] = true }
         }
         // In-app diagnostics. Sent ONLY when switched on, so an untouched
         // install gets exactly the previous behavior (stderr only) and never

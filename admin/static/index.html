@@ -200,6 +200,7 @@
     </div>
     <div class="spacer"></div>
     <a class="logout" href="/qr" style="margin-right:8px">Join QR</a>
+    <a class="logout" href="/zero-trust" style="margin-right:8px">Zero trust</a>
     <a class="logout" href="/network" style="margin-right:8px">Settings</a>
     <a class="logout support" href="https://www.apgoverlay.com/support.html"
        target="_blank" rel="noopener noreferrer" style="margin-right:8px"
@@ -469,10 +470,29 @@
         <span class="lc" id="cfgSeedNote">&mdash;</span>
       </div>
 
-      <label for="cfgRv">Rendezvous server <span class="lc">&mdash; one only; blank = none</span></label>
+      <label class="cfgrow">
+        <input type="checkbox" id="cfgRvOn">
+        <span><strong>Use the rendezvous server</strong>
+        <em id="cfgRvNote">Finds peers through your own HTTPS discovery server &mdash; works on
+        networks that block BitTorrent. Switching it off keeps the address below.</em></span>
+      </label>
+      <label for="cfgRv">Rendezvous server <span class="lc">&mdash; one only; blank = the node's own</span></label>
       <input id="cfgRv" type="text" spellcheck="false" autocapitalize="off" placeholder="https://rv.example.com">
-      <label for="cfgRvAuth">Rendezvous credentials <span class="lc">&mdash; user:pass, a bare token, or blank</span></label>
-      <input id="cfgRvAuth" type="text" spellcheck="false" autocapitalize="off" autocomplete="off">
+      <label for="cfgRvKind">Rendezvous sign-in <span class="lc">&mdash; blank boxes = the node's own</span></label>
+      <select id="cfgRvKind" onchange="cfgRvShowKind()">
+        <option value="basic">Username and password</option>
+        <option value="token">Token</option>
+      </select>
+      <div id="cfgRvBasic">
+        <label for="cfgRvUser">Rendezvous username</label>
+        <input id="cfgRvUser" type="text" spellcheck="false" autocapitalize="off" autocomplete="off">
+        <label for="cfgRvPass">Rendezvous password</label>
+        <input id="cfgRvPass" type="password" spellcheck="false" autocapitalize="off" autocomplete="new-password">
+      </div>
+      <div id="cfgRvTokenRow" style="display:none">
+        <label for="cfgRvToken">Rendezvous token</label>
+        <input id="cfgRvToken" type="password" spellcheck="false" autocapitalize="off" autocomplete="off">
+      </div>
 
       <label for="cfgScope">Apply to</label>
       <select id="cfgScope">
@@ -1843,7 +1863,7 @@ async function openCfgModal(pubkey, label){
      last node's name and IP under the correct heading. Wrong data that looks
      right is worse than a blank form, and this one was one Apply away from
      writing another node's address onto this one. */
-  for(const id of ["cfgName","cfgIp","cfgRv","cfgRvAuth","cfgRelayList",
+  for(const id of ["cfgName","cfgIp","cfgRv","cfgRvUser","cfgRvPass","cfgRvToken","cfgRelayList",
                    "cfgSocksListen","cfgSocksUser","cfgSocksPass",
                    "cfgRelayUp","cfgRelayDown","cfgRelayQuota",
                    "cfgExitUp","cfgExitDown","cfgExitQuota",
@@ -1857,6 +1877,8 @@ async function openCfgModal(pubkey, label){
     document.getElementById(id).checked = false;
   }
   document.getElementById("cfgTrackersOn").checked = true;
+  document.getElementById("cfgRvOn").checked = true;
+  cfgRvOnWas = null;
   cfgPubExitWas = false;
   document.getElementById("cfgPubExitLive").textContent = "";
   cfgRenderAccess();
@@ -1928,6 +1950,8 @@ async function openCfgModal(pubkey, label){
     document.getElementById("cfgRelayList").value  = (d.trackers||[]).join("\n");
     document.getElementById("cfgTrackersOn").checked = d.trackers_on !== false;
     document.getElementById("cfgRv").value      = d.rendezvous || "";
+    document.getElementById("cfgRvOn").checked  = d.rendezvous_on !== false;
+    cfgRvOnWas = d.has_rendezvous_on ? (d.rendezvous_on !== false) : null;
     document.getElementById("cfgSocksListen").value = d.socks5_listen || "";
     document.getElementById("cfgSocksUser").value   = d.socks5_user || "";
     document.getElementById("cfgSocks").checked     = !!d.socks5_listen;
@@ -1937,7 +1961,12 @@ async function openCfgModal(pubkey, label){
        whether one is set, and treat a blank field as "leave unchanged". */
     document.getElementById("cfgSocksPass").placeholder =
       d.socks5_has_pass ? "set — leave blank to keep" : "blank = none";
-    document.getElementById("cfgRvAuth").value  = d.rendezvous_auth || "";
+    { const a = d.rendezvous_auth || "", tok = a !== "" && !a.includes(":"), [u, pw] = rvSplit(a);
+      document.getElementById("cfgRvKind").value  = tok ? "token" : "basic";
+      document.getElementById("cfgRvUser").value  = tok ? "" : u;
+      document.getElementById("cfgRvPass").value  = tok ? "" : pw;
+      document.getElementById("cfgRvToken").value = tok ? a : "";
+      cfgRvShowKind(); }
 
     /* Say where the values came from. Without this, a node inheriting the
        network-wide default looks identical to one configured individually,
@@ -1953,7 +1982,7 @@ async function openCfgModal(pubkey, label){
       "not what the node is running. Applying now would overwrite its settings. (" + e + ")";
   }
   cfgSyncLimits();
-  cfgSyncTrackerGate();
+  cfgSyncDiscoveryGate();
   cfgSyncSocks();
   document.getElementById("cfgModal").classList.add("show");
 }
@@ -1986,6 +2015,8 @@ async function applyCfg(){
 /* The signed part of Apply. Returns null on success or the server's refusal,
    which the password dialog shows (so a mistyped password can be retried). */
 let cfgIpv6Was = null;
+/* The rendezvous switch as loaded: null = no record sets it. */
+let cfgRvOnWas = null;
 
 /* Refresh routes. Signed and delivered exactly like Apply -- it IS an Apply,
    carrying the sheet's current settings plus a one-shot refresh request. It has
@@ -2010,6 +2041,27 @@ async function refreshCfgRoutes(){
   } finally { btn.disabled = false; }
 }
 
+/* The rendezvous credential travels as one string ("user:pass" = HTTP Basic,
+   a bare value = Bearer token); the forms ask which kind and show its boxes. */
+function rvSplit(s){ s = s || ""; const i = s.indexOf(":");
+  return i < 0 ? [s, ""] : [s.slice(0, i), s.slice(i + 1)]; }
+/* rvJoin returns the credential string, or an error message (as {err}). */
+function rvJoin(kind, user, pass, token){
+  user = (user || "").trim(); pass = pass || ""; token = (token || "").trim();
+  if(kind === "token"){
+    if(token.includes(":")) return {err: "Rendezvous: a token can't contain \":\" (it would be read as username:password)."};
+    return token;
+  }
+  if(!user && !pass) return "";
+  if(!user || !pass) return {err: "Rendezvous: enter both the username and the password, or choose Token."};
+  if(user.includes(":")) return {err: "Rendezvous: a username can't contain \":\"."};
+  return user + ":" + pass;
+}
+function cfgRvShowKind(){
+  const tok = document.getElementById("cfgRvKind").value === "token";
+  document.getElementById("cfgRvBasic").style.display = tok ? "none" : "";
+  document.getElementById("cfgRvTokenRow").style.display = tok ? "" : "none";
+}
 async function applyCfgSigned(pass, pxOn, pxMax, opts){
   opts = opts || {};
   try{
@@ -2042,6 +2094,9 @@ async function applyCfgSigned(pass, pxOn, pxMax, opts){
     const relays = document.getElementById("cfgRelayList").value
       .split(/[\r\n,]+/).map(x=>x.trim()).filter(Boolean);
     const wide = document.getElementById("cfgScope").value === "network";
+    const rvAuth = rvJoin(document.getElementById("cfgRvKind").value, document.getElementById("cfgRvUser").value,
+                          document.getElementById("cfgRvPass").value, document.getElementById("cfgRvToken").value);
+    if(typeof rvAuth !== "string") return rvAuth.err;
     const body = {
       pubkey: wide ? "" : cfgTarget.pubkey,
       dht:               document.getElementById("cfgDht").checked,
@@ -2051,7 +2106,7 @@ async function applyCfgSigned(pass, pxOn, pxMax, opts){
       trackers:          relays,
       trackers_on:       document.getElementById("cfgTrackersOn").checked,
       rendezvous:        document.getElementById("cfgRv").value.trim(),
-      rendezvous_auth:   document.getElementById("cfgRvAuth").value.trim(),
+      rendezvous_auth:   rvAuth,
       socks5_listen:      socksListenValue(),
       socks5_user:        document.getElementById("cfgSocksUser").value.trim(),
       socks5_overlay_only: document.getElementById("cfgSocksOverlayOnly").checked,
@@ -2072,6 +2127,12 @@ async function applyCfgSigned(pass, pxOn, pxMax, opts){
     }
     const v6 = document.getElementById("cfgIpv6").checked;
     if(cfgIpv6Was === null ? v6 : v6 !== cfgIpv6Was) body.ipv6 = v6;
+    /* Rendezvous on/off, like IPv6: sent when a record already carries it or
+       it is being switched off. It makes the record a v4 one, which nodes
+       older than this build cannot verify (they ignore the whole record), so
+       a panel that never touches it must not add it. */
+    const rvOn = document.getElementById("cfgRvOn").checked;
+    if(cfgRvOnWas !== null || !rvOn) body.rendezvous_on = rvOn;
     if(opts.refresh) body.refresh_routes = true;
     const sp = document.getElementById("cfgSocksPass").value;
     if(sp !== "") body.socks5_pass = sp;   // blank means "leave unchanged"
@@ -2082,6 +2143,7 @@ async function applyCfgSigned(pass, pxOn, pxMax, opts){
     if(!r.ok) return (await r.text()) || "Failed.";
     cfgPubExitWas = cfgPubExitWas || pxOn;
     if("ipv6" in body) cfgIpv6Was = body.ipv6;
+    if("rendezvous_on" in body) cfgRvOnWas = body.rendezvous_on;
     return null;
   }catch(e){ return "request failed: " + e; }
 }
@@ -2108,28 +2170,52 @@ function sessionByPubkey(pk){
   return (lastSessions||[]).find(x => x.pubkey === pk) || null;
 }
 
-/* The tracker switch may only be turned OFF when something else can still find
-   peers -- the DHT, or a rendezvous server. Disabling every discovery method at
-   once leaves a node that cannot rejoin its own network and cannot be told to,
-   because the instruction would have to reach it over the network it just left.
-   Enforced in the UI as a disabled control with the reason shown, rather than
-   as a refusal after the fact. */
-function cfgSyncTrackerGate(){
-  const dht = document.getElementById("cfgDht").checked;
-  const rv  = document.getElementById("cfgRv").value.trim() !== "";
-  const box = document.getElementById("cfgTrackersOn");
-  const note = document.getElementById("cfgTrackersNote");
-  const alt = dht || rv;
-  if(!alt){
-    box.checked = true;
-    box.disabled = true;
-    note.textContent = "Trackers are the only way this node can currently find peers. " +
-      "Turn on the DHT or set a rendezvous server before switching them off.";
+/* At least one way to find peers must stay on: trackers, the DHT, or a
+   rendezvous server that is switched on AND has an address. A node with every
+   discovery method off cannot rejoin its own network and cannot be told to,
+   because the instruction would have to reach it over the network it just
+   left. Whichever method is the last one on is the one that cannot be switched
+   off; the control is disabled with the reason shown, rather than refused
+   after the fact. (The signer and the node enforce the same rule.) */
+function cfgSyncDiscoveryGate(){
+  const dhtBox = document.getElementById("cfgDht");
+  const trBox  = document.getElementById("cfgTrackersOn");
+  const rvBox  = document.getElementById("cfgRvOn");
+  const rvUrl  = document.getElementById("cfgRv").value.trim() !== "";
+  const trNote = document.getElementById("cfgTrackersNote");
+  const rvNote = document.getElementById("cfgRvNote");
+  /* Nothing on (an old record, or the address just cleared): trackers come
+     back on, exactly as the node itself would do. */
+  if(!dhtBox.checked && !trBox.checked && !(rvBox.checked && rvUrl)) trBox.checked = true;
+  const dht = dhtBox.checked, tr = trBox.checked, rv = rvBox.checked && rvUrl;
+  const n = (dht ? 1 : 0) + (tr ? 1 : 0) + (rv ? 1 : 0);
+  dhtBox.disabled = dht && n === 1;
+  trBox.disabled  = tr && n === 1;
+  rvBox.disabled  = rv && n === 1;
+  if(tr && n === 1){
+    trNote.textContent = "Trackers are the only way this node can currently find peers. " +
+      "Turn on the DHT or the rendezvous server before switching them off.";
   } else {
-    box.disabled = false;
-    note.textContent = "Finds peers through public BitTorrent trackers. " +
+    trNote.textContent = "Finds peers through public BitTorrent trackers. " +
       (dht ? "The DHT" : "The rendezvous server") + " can do this instead — " +
       "the list below is kept either way.";
+  }
+  if(rv && n === 1){
+    rvNote.textContent = "The rendezvous server is the only way this node can currently find peers. " +
+      "Turn on trackers or the DHT before switching it off.";
+  } else if(rvBox.checked && !rvUrl){
+    rvNote.textContent = "On, using the node's own server if it has one. Enter an address to " +
+      "set one here — it is required before trackers and the DHT can both be switched off.";
+  } else {
+    rvNote.textContent = "Finds peers through your own HTTPS discovery server — works on " +
+      "networks that block BitTorrent. Switching it off keeps the address below.";
+  }
+  if(dht && n === 1){
+    document.getElementById("cfgMsg").textContent =
+      "The DHT is the only way this node can currently find peers, so it cannot be switched off " +
+      "until trackers or the rendezvous server are on.";
+  } else if(document.getElementById("cfgMsg").textContent.startsWith("The DHT is the only way")){
+    document.getElementById("cfgMsg").textContent = "";
   }
 }
 
@@ -2172,12 +2258,14 @@ document.getElementById("cfgSeed").addEventListener("click", cfgSeedFromSelf);
 document.getElementById("cfgPublicRelay").addEventListener("change", cfgSyncLimits);
 document.getElementById("cfgExit").addEventListener("change", cfgSyncLimits);
 document.getElementById("cfgPubExit").addEventListener("change", cfgSyncPubExit);
-document.getElementById("cfgDht").addEventListener("change", cfgSyncTrackerGate);
+document.getElementById("cfgDht").addEventListener("change", cfgSyncDiscoveryGate);
+document.getElementById("cfgTrackersOn").addEventListener("change", cfgSyncDiscoveryGate);
+document.getElementById("cfgRvOn").addEventListener("change", cfgSyncDiscoveryGate);
 document.getElementById("cfgDht").addEventListener("change", cfgSyncPubExit);
 document.getElementById("cfgSocks").addEventListener("change", cfgSyncSocks);
 document.getElementById("cfgSocksListen").addEventListener("input", cfgSyncSocks);
 document.getElementById("cfgSocksUser").addEventListener("input", cfgSyncSocks);
-document.getElementById("cfgRv").addEventListener("input", cfgSyncTrackerGate);
+document.getElementById("cfgRv").addEventListener("input", cfgSyncDiscoveryGate);
 async function cfgAdmission(action){
   if(!cfgTarget) return;
   const pk = cfgTarget.pubkey, label = cfgTarget.label;

@@ -1,0 +1,47 @@
+package main
+
+// ztglue.go adapts the shared zero-trust signer (ztsign.go) to the desktop app.
+
+import (
+	"net/http"
+	"path/filepath"
+)
+
+// A desktop's delegate key is ENCRYPTED with a passphrase chosen for this
+// device: ~/.apgo is readable by any program running as the user, and a
+// desktop is not always on, so there is no unattended renewal to serve.
+const delegateKeyEncrypted = true
+
+func delegateKeyFile() string {
+	if testDelegateKeyFile != "" {
+		return testDelegateKeyFile
+	}
+	return filepath.Join(appDir(), "delegate-key.json")
+}
+
+// testDelegateKeyFile redirects the delegate key in tests.
+var testDelegateKeyFile string
+
+func ztCtl(method, path string, body []byte) (int, []byte, error) { return ctlDo(method, path, body) }
+
+func ztBackLink() string { return "/" }
+
+// ctlOn calls the control API of the client on sock.
+func ctlOn(sock, method, path string, body []byte) (int, []byte, error) {
+	return ctlDoOn(sock, method, path, body)
+}
+
+func mainCtlSocket() string { return controlSocket() }
+
+// registerZT adds the zero-trust page and API.
+func registerZT(mux *http.ServeMux) {
+	mux.HandleFunc("/zero-trust", requirePage(handleZTPage))
+	mux.HandleFunc("/api/zt-admin", apiAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			handleZTStatus(w, r)
+			return
+		}
+		handleZTAction(w, r)
+	}))
+	startZTRenewer() // idle here: the desktop's key is encrypted
+}

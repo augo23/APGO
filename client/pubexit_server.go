@@ -235,6 +235,9 @@ func (s *pxServer) SetEnabled(on bool) error {
 	if s.enabled.Load() {
 		return nil
 	}
+	if ztRequired() {
+		return fmt.Errorf("this network is in zero-trust mode, which does not allow serving strangers as a public exit")
+	}
 	if why := publicExitPrereqs(); why != "" {
 		return fmt.Errorf("%s", why)
 	}
@@ -377,7 +380,7 @@ func handlePubExitPacket(data []byte, raddr *net.UDPAddr) {
 }
 
 func (s *pxServer) handleHandshake(data []byte, raddr *net.UDPAddr) {
-	if !s.enabled.Load() {
+	if !s.enabled.Load() || ztRequired() {
 		// Deny only a correctly sized hello: never answer junk.
 		if data[1] == pxHello && len(data) == pxHelloSize {
 			s.deny(raddr, pxDenyDisabled)

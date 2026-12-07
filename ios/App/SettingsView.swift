@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// SettingsView holds everything that isn't day-to-day connection control:
 /// the network identity (name / PSK / device name), this node's overlay
@@ -15,11 +16,16 @@ struct SettingsView: View {
     /// toggle flipped while connected captures nothing until the next manual
     /// reconnect — and an empty log is indistinguishable from a broken one.
     var onLogLevelChange: (() -> Void)? = nil
+    /// The live tunnel, for zero-trust status and the admin device key.
+    var tunnel: TunnelManager? = nil
     @Environment(\.dismiss) private var dismiss
     /// App lock (Face ID / Touch ID) — injected from APGOApp.
     @EnvironmentObject private var appLock: AppLock
 
     @State private var showScanner = false
+    @State private var ztLine: String?
+    @State private var ztAdminDevice = false
+    @State private var ztNote: String?
     @State private var scanError: String?
     @State private var confirmDelete = false
 
@@ -43,6 +49,8 @@ struct SettingsView: View {
     @State private var rendezvousText = ""
     @State private var rendezvousUser = ""
     @State private var rendezvousPass = ""
+    @State private var rendezvousToken = ""
+    @State private var rendezvousUsesToken = false
 
     var body: some View {
         NavigationStack {
@@ -102,6 +110,43 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 
+                Section("Zero trust") {
+                    TextField("Admin key fingerprint (sha256:\u{2026})", text: Binding(
+                        get: { config.adminKeyFP ?? "" },
+                        set: { v in
+                            let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                            config.adminKeyFP = t.isEmpty ? nil : t
+                            if t.isEmpty { config.zeroTrust = nil }
+                        }))
+                        .font(.footnote.monospaced())
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Toggle("Zero-trust network", isOn: Binding(
+                        get: { config.zeroTrust ?? false },
+                        set: { config.zeroTrust = $0 ? true : nil }))
+                        .disabled(config.adminKeyFP == nil)
+                    Text("Devices are admitted only with a short-lived certificate signed by an admin, and this device never trusts an admin key a peer offers. Set by a zero-trust join QR; needs the admin key fingerprint. Reconnect to apply.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if let l = ztLine {
+                        Text(l).font(.footnote)
+                    }
+                    Button(ztAdminDevice ? "Admin device: certified \u{2713} (copy key)" : "Make this phone an admin device (copy key)") {
+                        Task {
+                            let k = (await tunnel?.fetchText("delegatekey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            if k.isEmpty {
+                                ztNote = "Connect first: the key is kept with this network's state."
+                            } else {
+                                UIPasteboard.general.string = k
+                                ztNote = "Admin device key copied. Paste it on the Zero trust page of an admin panel that holds the root admin key."
+                            }
+                        }
+                    }
+                    if let n = ztNote {
+                        Text(n).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .task { await refreshZT() }
+
                 Section("Transport") {
                     Toggle("IPv6 dual-stack", isOn: $config.ipv6)
                     Text("Connects directly over IPv6 where available (no NAT) — fixes hotspot/CGNAT reachability. The overlay stays IPv4. Reconnect to apply.")
@@ -109,10 +154,19 @@ struct SettingsView: View {
                 }
 
                 Section("Discovery") {
+                    Toggle("Public trackers", isOn: Binding(
+                        get: { trackersOn },
+                        set: { config.trackersEnabled = $0 }))
+                        .disabled(trackersOn && !dhtOn && !rendezvousActive)
                     Toggle("DHT", isOn: Binding(
-                        get: { config.dht ?? false },
+                        get: { dhtOn },
                         set: { config.dht = $0 }))
-                    Text("Also find peers through the public BitTorrent DHT, alongside trackers and rendezvous. Helps when trackers are blocked or slow; uses a little more data and battery. Reconnect to apply.")
+                        .disabled(dhtOn && !trackersOn && !rendezvousActive)
+                    Toggle("Rendezvous server", isOn: Binding(
+                        get: { rendezvousOn },
+                        set: { config.rendezvousEnabled = $0 }))
+                        .disabled(rendezvousActive && !trackersOn && !dhtOn)
+                    Text(discoveryNote)
                         .font(.footnote).foregroundStyle(.secondary)
                     TextEditor(text: $rendezvousText)
                         .font(.footnote.monospaced())
@@ -120,11 +174,27 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
-                    TextField("Rendezvous username or token (optional)", text: $rendezvousUser)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    SecureField("Rendezvous password (optional)", text: $rendezvousPass)
-                    Text("Rendezvous servers: one https:// URL per line. They find peers over plain HTTPS on networks that block BitTorrent. Leave the password empty to send the first field as a bearer token. Reconnect to apply.")
+                    Picker("Sign in with", selection: $rendezvousUsesToken) {
+                        Text("Username & password").tag(false)
+                        Text("Token").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    if rendezvousUsesToken {
+                        SecureField("Rendezvous token", text: $rendezvousToken)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    } else {
+                        TextField("Rendezvous username", text: $rendezvousUser)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        SecureField("Rendezvous password", text: $rendezvousPass)
+                    }
+                    if let problem = OverlayConfig.rendezvousCredential(usesToken: rendezvousUsesToken, user: rendezvousUser,
+                                                                         pass: rendezvousPass, token: rendezvousToken).problem {
+                        Text(problem + " Until it's fixed, the saved sign-in is kept.")
+                            .font(.footnote).foregroundStyle(.red)
+                    }
+                    Text("Rendezvous servers: one https:// URL per line. They find peers over plain HTTPS on networks that block BitTorrent. Leave the sign-in blank if the server is open. Reconnect to apply.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 
@@ -221,6 +291,7 @@ struct SettingsView: View {
                     Button("Done") {
                         config.applyLastOctet(octet)
                         commitTrackers(); commitRendezvous()
+                        config.keepOneDiscoveryOn()
                         dismiss()
                     }
                 }
@@ -237,18 +308,32 @@ struct SettingsView: View {
                 trackersText = list.joined(separator: "\n\n")
                 trackersLoadedText = trackersText
                 rendezvousText = config.rendezvousServers.joined(separator: "\n")
-                let cred = config.rendezvousAuth ?? ""
-                if let i = cred.firstIndex(of: ":") {
-                    rendezvousUser = String(cred[..<i])
-                    rendezvousPass = String(cred[cred.index(after: i)...])
-                } else {
-                    rendezvousUser = cred
-                    rendezvousPass = ""
-                }
+                loadRendezvousCredential(config.rendezvousAuth)
                 refreshLogState()
             }
-            .onDisappear { commitTrackers(); commitRendezvous() }   // swipe-down dismiss too
+            .onDisappear {   // swipe-down dismiss too
+                commitTrackers(); commitRendezvous()
+                config.keepOneDiscoveryOn()
+            }
         }
+    }
+
+    // Discovery switches. Read from the live rendezvous editor text, not the
+    // committed list, so clearing the URL box unlocks/locks the switches at
+    // once instead of after Done.
+    private var trackersOn: Bool { config.trackersEnabled ?? true }
+    private var dhtOn: Bool { config.dht ?? false }
+    private var rendezvousOn: Bool { config.rendezvousEnabled ?? true }
+    private var rendezvousActive: Bool {
+        rendezvousOn && OverlayConfig.hasRendezvousServer(
+            rendezvousText.split(whereSeparator: { $0.isNewline || $0 == "," }).map(String.init))
+    }
+    private var discoveryNote: String {
+        var s = "How this device finds the others. At least one must stay on — the last one can't be switched off, and the rendezvous only counts once a server URL is entered below. The DHT uses a little more data and battery. Your network admin can set these for every device from an admin panel; their setting wins. Reconnect to apply."
+        if rendezvousOn && !rendezvousActive {
+            s = "Rendezvous is on but has no server yet — enter one below. " + s
+        }
+        return s
     }
 
     private var logSizeLabel: String {
@@ -259,6 +344,32 @@ struct SettingsView: View {
     /// Re-read the captured size and rebuild the shareable copy. The merge
     /// runs off the main actor: it can be several megabytes, and doing it in
     /// the Picker's setter would hitch the toggle.
+    /// Reads the zero-trust status and whether this phone is a certified
+    /// admin device from the running extension.
+    private func refreshZT() async {
+        guard let tunnel = tunnel else { return }
+        ztAdminDevice = await tunnel.fetchAdmission().adminDevice
+        let raw = await tunnel.fetchText("zt")
+        guard let data = raw.data(using: .utf8),
+              let st = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            ztLine = nil
+            return
+        }
+        let cert = st["self_cert"] as? [String: Any]
+        if st["active"] as? Bool == true {
+            if let c = cert, c["valid"] as? Bool == true {
+                let hours = ((c["expires_in"] as? NSNumber)?.int64Value ?? 0) / 3600
+                ztLine = "Certificate valid for \(hours) h (\(c["overlay_ip"] as? String ?? ""))"
+            } else {
+                ztLine = "Zero trust is enforced and this device has NO valid certificate \u{2014} ask an admin to approve it."
+            }
+        } else if st["warn_only"] as? Bool == true {
+            ztLine = "Zero trust announced; enforced soon."
+        } else {
+            ztLine = nil
+        }
+    }
+
     private func refreshLogState() {
         logBytes = OverlayConfig.logSizeBytes()
         guard logBytes > 0 else {
@@ -280,8 +391,24 @@ struct SettingsView: View {
             .split(whereSeparator: { $0.isNewline || $0 == "," })
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
-        let u = rendezvousUser.trimmingCharacters(in: .whitespaces)
-        config.rendezvousAuth = rendezvousPass.isEmpty ? u : "\(u):\(rendezvousPass)"
+        let cred = OverlayConfig.rendezvousCredential(usesToken: rendezvousUsesToken, user: rendezvousUser,
+                                                      pass: rendezvousPass, token: rendezvousToken)
+        if cred.problem == nil { config.rendezvousAuth = cred.value }   // a half-filled sign-in keeps the saved one
+    }
+
+    /// Show a stored credential in the right boxes: "user:pass" is a username
+    /// and password, anything else a token.
+    private func loadRendezvousCredential(_ stored: String?) {
+        let cred = stored ?? ""
+        if let i = cred.firstIndex(of: ":") {
+            rendezvousUsesToken = false
+            rendezvousUser = String(cred[..<i]); rendezvousPass = String(cred[cred.index(after: i)...])
+            rendezvousToken = ""
+        } else {
+            rendezvousUsesToken = !cred.isEmpty
+            rendezvousUser = ""; rendezvousPass = ""
+            rendezvousToken = cred
+        }
     }
 
     /// Parse the editor text (skip blanks, trim, dedupe) back into the config.
@@ -312,10 +439,7 @@ struct SettingsView: View {
         config.rendezvousServers = jc.rendezvous_servers ?? []
         config.rendezvousAuth = jc.rendezvous_auth
         rendezvousText = config.rendezvousServers.joined(separator: "\n")
-        let cred = jc.rendezvous_auth ?? ""
-        if let i = cred.firstIndex(of: ":") {
-            rendezvousUser = String(cred[..<i]); rendezvousPass = String(cred[cred.index(after: i)...])
-        } else { rendezvousUser = cred; rendezvousPass = "" }
+        loadRendezvousCredential(jc.rendezvous_auth)
         // Adopt this network's trackers (incl. any private tracker); the core
         // still unions in its curated defaults on top.
         if let t = jc.trackers, !t.isEmpty { config.trackers = t }
@@ -325,6 +449,7 @@ struct SettingsView: View {
         config.pqAuth = jc.pq_auth ?? true
         // Pin the network's admin key (absent on QRs from older admin panels).
         if let fp = jc.admin_key_fp, !fp.isEmpty { config.adminKeyFP = fp } else { config.adminKeyFP = nil }
+        config.zeroTrust = (jc.zero_trust == true && config.adminKeyFP != nil) ? true : nil
         config.applyLastOctet(octet)
     }
 }

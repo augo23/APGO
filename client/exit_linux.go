@@ -37,25 +37,9 @@ func setupExitNAT() error {
 	if dev == "" {
 		dev = "ovl0"
 	}
-	// Pick an iptables binary that actually works on THIS kernel. "iptables"
-	// in the container image is the LEGACY (xtables) variant; on a modern
-	// nftables-only host kernel every legacy call fails with "can't
-	// initialize iptables table `nat'" — which silently disabled exit-node
-	// mode on exactly the hosts most people run Kubernetes on. Probe the
-	// candidates with a harmless read and use the first one that can even
-	// SEE the nat table.
-	var ipt string
-	var probeErrs []string
-	for _, cand := range []string{"iptables", "iptables-nft", "iptables-legacy"} {
-		if out, err := exec.Command(cand, "-t", "nat", "-L", "POSTROUTING", "-n").CombinedOutput(); err == nil {
-			ipt = cand
-			break
-		} else {
-			probeErrs = append(probeErrs, fmt.Sprintf("%s: %v (%s)", cand, err, strings.TrimSpace(string(out))))
-		}
-	}
-	if ipt == "" {
-		return fmt.Errorf("no working iptables variant on this kernel — %s", strings.Join(probeErrs, "; "))
+	ipt, err := linuxIptables()
+	if err != nil {
+		return err
 	}
 	// Idempotent: delete-then-add so repeated starts don't stack rules.
 	run := func(args ...string) {
@@ -74,4 +58,22 @@ func setupExitNAT() error {
 	run("-A", "FORWARD", "-d", cidr, "-j", "ACCEPT")
 	log.Printf("[exit] Linux NAT ready — %s masquerading %s (dev %s)", ipt, cidr, dev)
 	return nil
+}
+
+// linuxIptables picks an iptables binary that actually works on THIS kernel.
+// "iptables" in the container image is the LEGACY (xtables) variant; on a
+// modern nftables-only host kernel every legacy call fails with "can't
+// initialize iptables table `nat'" — which silently disabled exit-node mode on
+// exactly the hosts most people run Kubernetes on. Probe the candidates with a
+// harmless read and use the first one that can even SEE the nat table.
+func linuxIptables() (string, error) {
+	var probeErrs []string
+	for _, cand := range []string{"iptables", "iptables-nft", "iptables-legacy"} {
+		out, err := exec.Command(cand, "-t", "nat", "-L", "POSTROUTING", "-n").CombinedOutput()
+		if err == nil {
+			return cand, nil
+		}
+		probeErrs = append(probeErrs, fmt.Sprintf("%s: %v (%s)", cand, err, strings.TrimSpace(string(out))))
+	}
+	return "", fmt.Errorf("no working iptables variant on this kernel — %s", strings.Join(probeErrs, "; "))
 }

@@ -95,7 +95,7 @@ dependencyLocking {
 // smuggling, hostname-verification and DoS issues), so raise every netty
 // module together -- they must stay on one version -- to the patched 4.1 line.
 // netty 4.1.x is API-compatible within the line, so grpc-netty keeps working.
-val nettyVersion = "4.1.137.Final"
+val nettyVersion = "4.1.139.Final"
 configurations.configureEach {
     resolutionStrategy.eachDependency {
         if (requested.group == "io.netty" && requested.name.startsWith("netty-")) {

@@ -19,6 +19,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -47,11 +48,35 @@ var adminPub []byte
 // survives restarts. Empty disables persistence. Set from ADMIN_PUBKEY_FILE.
 var adminPubFile string
 
+// adminPubMirror is a display-only copy of the learned admin key for the
+// desktop app, written when the real one lives in the trust directory. It is
+// never read back.
+var adminPubMirror string
+
 func loadAdminPublicKey() {
 	adminPubFile = os.Getenv("ADMIN_PUBKEY_FILE")
+	adminPubMirror = ""
+	explicit := os.Getenv("ADMIN_PUBLIC_KEY")
+	if d := ztTrustDir(); d != "" {
+		// Trust directory (zttrust.go): the learned key lives there, and an
+		// explicit key comes from there — or from the environment only if it
+		// matches the pin, since a desktop launcher copies it out of the
+		// user-writable config.
+		adminPubMirror = adminPubFile
+		adminPubFile = filepath.Join(d, "admin-pubkey")
+		if v := readTrustFile("admin_public_key"); v != "" {
+			explicit = v
+		} else if explicit != "" {
+			raw, err := base64.StdEncoding.DecodeString(explicit)
+			if err != nil || adminKeyFingerprint(raw) != adminKeyPinned() {
+				log.Printf("[trust] ignoring ADMIN_PUBLIC_KEY from the environment: it does not match the trust directory's pin")
+				explicit = ""
+			}
+		}
+	}
 
 	// Explicit config always wins and is never overridden by a seed.
-	if v := os.Getenv("ADMIN_PUBLIC_KEY"); v != "" {
+	if v := explicit; v != "" {
 		if raw, err := base64.StdEncoding.DecodeString(v); err == nil && setAdminPubBytes(raw) {
 			log.Printf("[revocation] admin public key loaded from env — signed records enabled (fingerprint %s)", adminKeyFingerprint(raw))
 			if pin := adminKeyPinned(); pin != "" && adminKeyFingerprint(raw) != pin {
@@ -96,6 +121,9 @@ func setAdminPub(raw []byte, persist bool) {
 	if persist && adminPubFile != "" {
 		_ = writeFileNoFollow(adminPubFile, []byte(base64.StdEncoding.EncodeToString(raw)), 0o644) // public; the desktop app (running as the user) reads it
 	}
+	if persist && adminPubMirror != "" {
+		_ = writeFileNoFollow(adminPubMirror, []byte(base64.StdEncoding.EncodeToString(raw)), 0o644)
+	}
 }
 
 // adoptSeededAdminPub implements trust-on-first-use: if this node has no admin
@@ -122,6 +150,7 @@ func adoptSeededAdminPub(b64, source string) {
 	if rf := os.Getenv("REVOCATIONS_FILE"); rf != "" {
 		revocations.load(rf) // re-verify any persisted records now that we trust a key
 	}
+	loadZTState()
 }
 
 // buildAdminSeed returns an "OVLYCTL1P<base64 pubkey>" control payload that

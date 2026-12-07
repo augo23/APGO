@@ -777,6 +777,12 @@ func e2eDeliverLocal(frame []byte, raddr *net.UDPAddr, s *session) {
 	// session peer (it flooded because it had no route yet) this is a direct
 	// route; otherwise a relay route, which Learn never lets displace a live
 	// direct one.
+	// Zero trust: the access rules apply to relayed traffic exactly as to
+	// direct traffic, against the SEALING node's certificate (ztacl.go).
+	if !ztIngressAllowed(sender, pt) {
+		statE2EDropPolicy.Add(1)
+		return
+	}
 	ipLearning.Learn(srcIP, raddr)
 	setPeerOverlayIP(sender, srcIP)
 	statE2EOpened.Add(1)

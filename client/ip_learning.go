@@ -222,6 +222,24 @@ func (t *IPLearning) RemapAddr(old, newAddr *net.UDPAddr) {
 	}
 }
 
+// routeProbeLive is the liveness test routeprobe.go applies to a route.
+func routeProbeLive(a *net.UDPAddr) bool { return GlobalSessions.RouteIsLive(a) }
+
+// RoutesVia reports whether any overlay IP currently routes to addr.
+func (t *IPLearning) RoutesVia(addr *net.UDPAddr) bool {
+	if addr == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, e := range t.m {
+		if sameUDPAddr(e.addr, addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *IPLearning) Lookup(ip string) *net.UDPAddr {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

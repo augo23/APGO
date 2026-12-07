@@ -93,6 +93,35 @@ func (t *IPLearning) ForgetAddr(addr *net.UDPAddr) {
 	}
 }
 
+// routeProbeLive is the liveness test routeprobe.go applies to a route: an
+// established session heard from within two keepalives.
+func routeProbeLive(a *net.UDPAddr) bool {
+	s := GlobalSessions.GetByAddr(a)
+	if s == nil || !s.Established() {
+		return false
+	}
+	GlobalSessions.mu.RLock()
+	seen := s.lastSeen
+	GlobalSessions.mu.RUnlock()
+	return time.Since(seen) <= 2*gKeepaliveInterval+2*time.Second
+}
+
+// RoutesVia reports whether any overlay IP currently routes to addr.
+func (t *IPLearning) RoutesVia(addr *net.UDPAddr) bool {
+	if addr == nil {
+		return false
+	}
+	key := addr.String()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, e := range t.m {
+		if e.addr.String() == key {
+			return true
+		}
+	}
+	return false
+}
+
 // OverlayIPFor returns the overlay IP currently mapped to addr, or "" if none
 // is known — or if the mapping is AMBIGUOUS. It is the reverse of Lookup, used
 // by the admin control server to label each session with its overlay address.

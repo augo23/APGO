@@ -122,6 +122,7 @@ func adoptSeededAdminPub(b64, source string) {
 	if rf := os.Getenv("REVOCATIONS_FILE"); rf != "" {
 		revocations.load(rf) // re-verify any persisted records now that we trust a key
 	}
+	loadZTState()
 }
 
 // buildAdminSeed returns an "OVLYCTL1P<base64 pubkey>" control payload that

@@ -15,6 +15,7 @@ CONF=$RUN_DIR/client.yaml
 render_config() {
 	local network_name psk friendly overlay_cidr overlay_address ip_binding
 	local port mtu pq pq_auth ipv6 cipher use_exit exit_peer exit_node rendezvous
+	local rendezvous_auth rendezvous_enabled trackers_enabled dht
 	local use_public_exits public_exit px_up px_down px_quota px_max
 
 	config_load apgo
@@ -40,6 +41,18 @@ render_config() {
 	config_get px_quota main public_exit_quota
 	config_get px_max main public_exit_max_clients
 	config_get rendezvous main rendezvous_servers
+	config_get rendezvous_auth main rendezvous_auth
+	config_get_bool rendezvous_enabled main rendezvous_enabled 1
+	config_get_bool trackers_enabled main trackers_enabled 1
+	config_get_bool dht main dht 0
+	# A public exit is only served by a discoverable public relay.
+	[ "$public_exit" = 1 ] && dht=1
+	# Trackers, the DHT and the rendezvous all off would leave the router
+	# unable to find its network. The client keeps trackers on in that case;
+	# say so here too, where the setting was made.
+	if [ "$trackers_enabled" = 0 ] && [ "$dht" = 0 ] && { [ "$rendezvous_enabled" = 0 ] || [ -z "$rendezvous" ]; }; then
+		echo "apgo: trackers, DHT and rendezvous are all off (or no rendezvous server is set) — trackers stay on" >&2
+	fi
 
 	[ -n "$network_name" ] && [ -n "$psk" ] || {
 		echo "apgo: set network_name and psk in /etc/config/apgo" >&2
@@ -68,9 +81,10 @@ render_config() {
 		[ -n "$exit_peer" ] && echo "exit_peer: \"$exit_peer\""
 		[ "$exit_node" = 1 ] && echo "exit_node: true"
 		[ "$use_public_exits" = 1 ] && echo "use_public_exits: true"
+		[ "$dht" = 1 ] && echo "dht: true"
+		[ "$trackers_enabled" = 0 ] && echo "trackers_enabled: false"
+		[ "$rendezvous_enabled" = 0 ] && echo "rendezvous_enabled: false"
 		if [ "$public_exit" = 1 ]; then
-			# A public exit is only served by a discoverable public relay.
-			echo "dht: true"
 			echo "public_relay: true"
 			echo "public_exit: true"
 			[ -n "$px_up" ] && echo "public_exit_up_limit: \"$px_up\""
@@ -82,6 +96,8 @@ render_config() {
 			echo "rendezvous_servers:"
 			for r in $rendezvous; do echo "  - \"$r\""; done
 		fi
+		# Single-quoted YAML ('' escapes a quote), so any password survives.
+		[ -n "$rendezvous_auth" ] && printf "rendezvous_auth: '%s'\n" "$(printf %s "$rendezvous_auth" | sed "s/'/''/g")"
 		echo "stun_servers:"
 		echo "  - \"stun:stun.l.google.com:19302\""
 		echo "  - \"stun:stun1.l.google.com:19302\""
@@ -107,7 +123,9 @@ start_service() {
 		APPROVALS_FILE="$STATE_DIR/approvals.json" \
 		NETCONFIG_FILE="$STATE_DIR/netconfig.json" \
 		TRACKERS_FILE="$STATE_DIR/trackers.txt" \
-		POLICY_FILE="$STATE_DIR/policy.json"
+		POLICY_FILE="$STATE_DIR/policy.json" \
+		NODE_CONFIG_FILE="$STATE_DIR/nodeconfig.json" \
+		NODE_SETTINGS_FILE="$STATE_DIR/node-settings.json"
 	procd_set_param respawn 300 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1

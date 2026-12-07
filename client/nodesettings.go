@@ -25,8 +25,16 @@ type nodeSettings struct {
 	// discovery server without editing YAML and redeploying. Pointers so
 	// "unset" falls back to config/env. RendezvousAuth is the combined
 	// credential: "user:pass" = HTTP Basic, bare = Bearer, "" = none.
+	//
+	// An EMPTY list or credential here means "not set" and falls back to
+	// config/env (discovery.go); RendezvousOn is how the rendezvous is
+	// switched off without forgetting the server.
 	RendezvousServers *[]string `json:"rendezvous_servers,omitempty"`
 	RendezvousAuth    *string   `json:"rendezvous_auth,omitempty"`
+	RendezvousOn      *bool     `json:"rendezvous_on,omitempty"`
+	// TrackersOn switches public-tracker announces off without forgetting the
+	// list. Nil = config/env (default on).
+	TrackersOn *bool `json:"trackers_on,omitempty"`
 
 	// DHT / public-relay toggles, settable from the admin panel so a
 	// CONTAINER node — which has no desktop Settings window — can be turned
@@ -80,8 +88,10 @@ func saveNodeRelaySettings(dht, useRelays, publicRelay bool, upBps, downBps, quo
 	}
 	// Apply live. Persisting without applying is the failure mode that makes
 	// a panel feel broken: the operator flips a switch, nothing changes, and
-	// only a restart reveals that the setting did save.
-	setDHTEnabled(dht)
+	// only a restart reveals that the setting did save. The DHT goes through
+	// recomputeDiscovery so an admin-signed record still outranks it and the
+	// at-least-one-discovery-method rule still holds.
+	recomputeDiscovery()
 	if gRelayClient != nil {
 		gRelayClient.SetEnabled(useRelays)
 	}
@@ -94,8 +104,9 @@ func saveNodeRelaySettings(dht, useRelays, publicRelay bool, upBps, downBps, quo
 	return nil
 }
 
-// saveNodeRendezvous persists the rendezvous server list + credential.
-func saveNodeRendezvous(servers []string, auth string) error {
+// updateNodeSettings is the read-modify-write every setter shares: load the
+// file, let fn change it, write it back atomically.
+func updateNodeSettings(fn func(*nodeSettings)) error {
 	p := nodeSettingsPath()
 	if p == "" {
 		return os.ErrInvalid
@@ -106,8 +117,7 @@ func saveNodeRendezvous(servers []string, auth string) error {
 	if data, err := os.ReadFile(p); err == nil {
 		_ = json.Unmarshal(data, &s)
 	}
-	s.RendezvousServers = &servers
-	s.RendezvousAuth = &auth
+	fn(&s)
 	out, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -117,6 +127,27 @@ func saveNodeRendezvous(servers []string, auth string) error {
 		return err
 	}
 	return os.Rename(tmp, p)
+}
+
+// saveNodeRendezvous persists the rendezvous server list, credential and
+// on/off switch. A nil argument leaves that field as it is.
+func saveNodeRendezvous(servers *[]string, auth *string, on *bool) error {
+	return updateNodeSettings(func(s *nodeSettings) {
+		if servers != nil {
+			s.RendezvousServers = servers
+		}
+		if auth != nil {
+			s.RendezvousAuth = auth
+		}
+		if on != nil {
+			s.RendezvousOn = on
+		}
+	})
+}
+
+// saveNodeTrackersOn persists the public-tracker switch.
+func saveNodeTrackersOn(on bool) error {
+	return updateNodeSettings(func(s *nodeSettings) { s.TrackersOn = &on })
 }
 
 var nodeSettingsMu sync.Mutex

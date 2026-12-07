@@ -472,10 +472,24 @@ type mConfig struct {
 	// field, two schemes, auto-detected by the client: "user:password" sends
 	// HTTP Basic; anything without a colon is sent as a Bearer token.
 	RendezvousAuth string `yaml:"rendezvous_auth"`
+	// RendezvousEnabled and TrackersEnabled switch those two discovery
+	// methods off without forgetting their servers. Pointers like DHT: nil
+	// leaves the client default (on). The client keeps at least one of
+	// trackers, the DHT and an enabled rendezvous server on whatever the file
+	// says, and an admin-signed network-wide setting outranks all three.
+	RendezvousEnabled *bool `yaml:"rendezvous_enabled,omitempty"`
+	TrackersEnabled   *bool `yaml:"trackers_enabled,omitempty"`
 	// AdminPublicKey is ignored by the client (which reads ADMIN_PUBLIC_KEY
 	// from the environment); the menu-bar app stores it here and passes it in
 	// at Connect so network revocations apply to this Mac.
 	AdminPublicKey string `yaml:"admin_public_key"`
+	// AdminKeyFP pins the network admin key (from the join QR). Kept here so
+	// saving Settings does not drop it from the client's config.
+	AdminKeyFP string `yaml:"admin_key_fp,omitempty"`
+	// ZeroTrust: this computer is on a zero-trust network. The client applies
+	// zero-trust rules from its first packet, and Connect enrolls it in the
+	// root-owned trust directory (trustdir.go).
+	ZeroTrust bool `yaml:"zero_trust,omitempty"`
 }
 
 // applyDefaults fills in everything the client needs beyond the user-entered

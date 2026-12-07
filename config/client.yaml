@@ -90,3 +90,19 @@ announce_only_on_ip_change: false
 tracker_list_file: "/config/trackers.txt"
 controller_url: ""
 min_announce_interval_seconds: 30
+
+# --- Rendezvous server (HTTPS discovery) ----------------------------------
+# Finds peers over plain HTTPS: works where BitTorrent is blocked, and on its
+# own lets you switch trackers and the DHT off. Env: RENDEZVOUS_SERVERS
+# (comma list).
+# rendezvous_servers:
+#   - "https://rv.example.com"
+#
+# Sign-in, for servers that require one: a username and password, OR a token.
+# (If this file is committed anywhere, set these in the environment instead:
+# RENDEZVOUS_USER + RENDEZVOUS_PASSWORD, or RENDEZVOUS_TOKEN. The environment
+# wins over this file.)
+# rendezvous_user: "alice"
+# rendezvous_password: "hunter2"
+# rendezvous_token: "sometoken"          # instead of user + password
+# rendezvous_enabled: true               # env: RENDEZVOUS_ENABLED=1/0

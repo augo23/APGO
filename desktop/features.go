@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"log"
 	"strconv"
 	"net/url"
 	"net/http"
@@ -34,15 +35,22 @@ func handleAdminApprove(w http.ResponseWriter, r *http.Request) {
 	if req.Action != "approve" && req.Action != "deny" {
 		req.Action = "approve"
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No network admin key exists yet. Create one in Settings.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
-	rec, err := signApproval(req.Password, req.PubKey, req.Action)
+	// Bound to the network it is for (approvalbind.go).
+	sock, sockErr := netSocketByID(req.Net)
+	if sockErr != nil {
+		http.Error(w, sockErr.Error(), http.StatusBadRequest)
+		return
+	}
+	netTag := networkTagOn(sock)
+	rec, err := signApprovalBound(req.Password, req.PubKey, req.Action, netTag)
 	if err == errWrongPassword {
 		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
 		return
@@ -54,13 +62,17 @@ func handleAdminApprove(w http.ResponseWriter, r *http.Request) {
 	if pub := adminPublicKeyB64(); pub != "" {
 		pushAdminPubKey(pub)
 	}
-	sock, sockErr := netSocketByID(req.Net)
-	if sockErr != nil {
-		http.Error(w, sockErr.Error(), http.StatusBadRequest)
-		return
-	}
 	recBytes, _ := json.Marshal(rec)
 	proxyCtlOn(w, sock, "POST", "/api/approve-signed", recBytes)
+	// The key is unlocked now: migrate this network's older, unbound
+	// approvals so they can no longer be replayed elsewhere.
+	go resignUnboundApprovals(req.Password, sock, netTag)
+	// Zero trust: an approval admits nobody by itself; certify the device too.
+	if req.Action == "approve" && (req.Net == "" || req.Net == "main") {
+		if msg := ztCertifyApproved(req.Password, req.PubKey); msg != "" {
+			log.Printf("[zt] device %s: %s", req.PubKey, msg)
+		}
+	}
 }
 
 func handleAdminNetwork(w http.ResponseWriter, r *http.Request) {
@@ -124,11 +136,11 @@ func handleAdminPolicy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No network admin key exists yet. Create one in Settings.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
@@ -187,6 +199,37 @@ func readTrackersFile() []string {
 // blank lines, so files in either format parse fine.)
 func writeTrackersFile(list []string) error {
 	return os.WriteFile(trackersPath(), []byte(strings.Join(list, "\n\n")+"\n"), 0o600)
+}
+
+// parseTrackerLines reads a tracker box: one per line, blank lines ignored,
+// duplicates dropped.
+func parseTrackerLines(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(text, "\n") {
+		if s := strings.TrimSpace(line); s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// currentTrackers is the list the Settings box shows: the running client's,
+// else the stored trackers.txt, else the built-in defaults.
+func currentTrackers() []string {
+	if _, b, err := ctlDo("GET", "/api/trackers", nil); err == nil {
+		var m struct {
+			Trackers []string `json:"trackers"`
+		}
+		if json.Unmarshal(b, &m) == nil && len(m.Trackers) > 0 {
+			return m.Trackers
+		}
+	}
+	if list := readTrackersFile(); len(list) > 0 {
+		return list
+	}
+	return defaultDesktopTrackers()
 }
 
 func handleAdminTrackers(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +291,8 @@ func networkPageHTML() string {
 		}
 	}
 	return featurePageShell("Network settings", `
+`+netDiscoveryHTML+`
+  <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
   <h1>Security policy</h1>
   <p class="sub">Toggle the hybrid post-quantum layer (ML-KEM-768) for the WHOLE network with the network admin password. Applies live to every device on every platform — no reconnect. Slightly slower; safe to roll out.</p>
   <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0"><input id="pq" type="checkbox" `+pqChecked+` style="width:auto"> Post-quantum encryption (network-wide)</label>
@@ -264,7 +309,7 @@ func networkPageHTML() string {
   <button type="button" class="primary" onclick="rotate()">Apply rotation…</button>
   <p id="msg" class="msg"></p>
   <p class="sub" style="margin-top:18px"><a href="/settings" style="color:var(--fg)">← Back to Settings</a></p>
-`, `
+`, netDiscoveryJS+`
 function genPsk(){const b=new Uint8Array(32);crypto.getRandomValues(b);document.getElementById('psk').value='base64:'+btoa(String.fromCharCode.apply(null,b));}
 async function applyPolicy(){
  const msg=document.getElementById('pmsg');msg.textContent='';
@@ -312,6 +357,8 @@ func featurePageShell(title, body, script string) string {
   label{display:block;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin:16px 0 6px}
   input{width:100%;padding:11px 12px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;font-size:15px;outline:none}
   input:focus{border-color:var(--accent)}
+  select{width:100%;padding:10px 12px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;font-size:15px;outline:none}
+  select:focus{border-color:var(--accent)}
   .row{display:flex;gap:8px}.row input{flex:1}
   button{cursor:pointer;border:0;border-radius:10px;font-size:14px;font-weight:600}
   .gen{padding:0 16px;background:var(--field);color:var(--fg);border:1px solid var(--line)}
@@ -356,6 +403,10 @@ func handleAdminNodeConfig(w http.ResponseWriter, r *http.Request) {
 		TrackersOn     *bool     `json:"trackers_on"`
 		Rendezvous     *string   `json:"rendezvous"`
 		RendezvousAuth *string   `json:"rendezvous_auth"`
+		// Rendezvous on/off (OVLYNODECFG4). Sent only when it changes or the
+		// stored record already carries it, so panels that never touch it
+		// keep producing records older nodes can verify.
+		RendezvousOn *bool `json:"rendezvous_on"`
 		Socks5Listen      *string `json:"socks5_listen"`
 		Socks5User        *string `json:"socks5_user"`
 		Socks5Pass        *string `json:"socks5_pass"`
@@ -385,11 +436,11 @@ func handleAdminNodeConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No network admin key exists yet. Create one in Settings.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
@@ -411,6 +462,7 @@ func handleAdminNodeConfig(w http.ResponseWriter, r *http.Request) {
 		TrackersOn:     req.TrackersOn,
 		Rendezvous:     req.Rendezvous,
 		RendezvousAuth: req.RendezvousAuth,
+		RendezvousOn:   req.RendezvousOn,
 		Socks5Listen:      req.Socks5Listen,
 		Socks5User:        req.Socks5User,
 		Socks5Pass:        req.Socks5Pass,
@@ -431,6 +483,20 @@ func handleAdminNodeConfig(w http.ResponseWriter, r *http.Request) {
 	if req.RefreshRoutes {
 		now := time.Now().Unix()
 		c.RefreshRoutes = &now
+	}
+	// Carry over every field this change leaves unset from the record the
+	// node holds for the same target (nodeconfigmerge.go). A client that
+	// predates /api/node-config-record answers 404, and the change is signed
+	// on its own, as before.
+	if code, b, err := ctlDo("GET", "/api/node-config-record?pubkey="+url.QueryEscape(c.PubKey), nil); err == nil && code == http.StatusOK {
+		var prev SignedNodeConfig
+		if json.Unmarshal(b, &prev) == nil && prev.PubKey == c.PubKey {
+			c = mergeNodeConfig(prev, c)
+		}
+	}
+	if why := discoveryRuleError(c); why != "" {
+		http.Error(w, why, http.StatusBadRequest)
+		return
 	}
 	if c.PublicExitMaxClients != nil && (*c.PublicExitMaxClients < 1 || *c.PublicExitMaxClients > 1024) {
 		http.Error(w, "public exit: max clients must be between 1 and 1024", http.StatusBadRequest)
@@ -479,6 +545,8 @@ func handleAdminNodeConfigGet(w http.ResponseWriter, r *http.Request) {
 	q := ""
 	if pk := r.URL.Query().Get("pubkey"); pk != "" {
 		q = "?pubkey=" + url.QueryEscape(pk)
+	} else if r.URL.Query().Get("scope") == "network" {
+		q = "?scope=network" // the network-wide record, not this node's
 	}
 	proxyCtl(w, "GET", "/api/node-config"+q, nil)
 }

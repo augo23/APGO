@@ -64,7 +64,7 @@ func newRegistry(ttl time.Duration) *registry {
 		ttl:                    ttl,
 		maxPeers:               200,
 		maxPerSourceVerified:   64,
-		maxPerSourceUnverified: 4,
+		maxPerSourceUnverified: 16,
 		maxNetworks:            50000,
 	}
 }
@@ -193,6 +193,35 @@ func checkEndpoint(ep, source string) (ok, verified bool) {
 	return true, false
 }
 
+// acceptEndpoint decides what to record for an announce: the endpoint (and
+// whether it matched the caller's address), or "" to answer without recording.
+//
+// The address match exists to stop strangers on an OPEN server from planting
+// someone else's address. On a server that requires a login every caller is
+// one of your own nodes, and the match only shuts out real devices whose UDP
+// mapping (from STUN) differs from the address their HTTPS request leaves
+// from: carrier NAT that uses different pools per protocol, multi-WAN routers,
+// a VPN or proxy carrying only web traffic. Those are exactly the devices that
+// need the rendezvous, so with a login any PUBLIC endpoint is recorded,
+// unverified (capped per source like any other unverified announce).
+// Non-public addresses are never recorded: no other node could reach them.
+func acceptEndpoint(ep, source string, authenticated bool) (string, bool) {
+	if ok, verified := checkEndpoint(ep, source); ok {
+		return ep, verified
+	}
+	if !authenticated {
+		return "", false
+	}
+	host, _, err := net.SplitHostPort(ep)
+	if err != nil {
+		return "", false
+	}
+	if ip := net.ParseIP(host); ip != nil && isPublicIP(ip) {
+		return ep, false
+	}
+	return "", false
+}
+
 func isPublicIP(ip net.IP) bool {
 	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
@@ -312,6 +341,9 @@ func main() {
 	}()
 
 	auth := loadAuthConfig()
+	if err := auth.startupCheck(os.Getenv("ALLOW_OPEN")); err != nil {
+		log.Fatal(err)
+	}
 	auth.logStartupState()
 	trustProxy := strings.ToLower(strings.TrimSpace(os.Getenv("TRUST_PROXY_HEADERS")))
 	limiter := newRateLimiter(envFloat("RATE_PER_SECOND", 2), envFloat("RATE_BURST", 30))
@@ -345,12 +377,8 @@ func main() {
 		verified := false
 		if !validEndpoint(req.Endpoint) {
 			req.Endpoint = ""
-		} else if ok, v := checkEndpoint(req.Endpoint, src); !ok {
-			// Someone else's address (or a non-public one): answer the query,
-			// record nothing.
-			req.Endpoint = ""
 		} else {
-			verified = v
+			req.Endpoint, verified = acceptEndpoint(req.Endpoint, src, auth.enabled())
 		}
 		peers := reg.announce(req.Network, req.Endpoint, src, verified)
 		w.Header().Set("Content-Type", "application/json")

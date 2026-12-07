@@ -185,9 +185,39 @@ final class TunnelManager: ObservableObject {
         /// given the password. Arrives by mesh gossip, so it can be false for
         /// the first few seconds after connecting and then become true.
         var canSign: Bool = false
+        /// This phone is a certified admin device (zero trust): it signs
+        /// approvals with its own delegate key, so no password is asked for.
+        var adminDevice: Bool = false
 
         enum CodingKeys: String, CodingKey {
             case required, selfApproved = "self_approved", canSign = "can_sign"
+            case adminDevice = "admin_device"
+        }
+
+        init() {}
+        init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            required = try c.decodeIfPresent(Bool.self, forKey: .required) ?? false
+            selfApproved = try c.decodeIfPresent(Bool.self, forKey: .selfApproved) ?? true
+            canSign = try c.decodeIfPresent(Bool.self, forKey: .canSign) ?? false
+            // Absent from an older extension: not an admin device.
+            adminDevice = try c.decodeIfPresent(Bool.self, forKey: .adminDevice) ?? false
+        }
+    }
+
+    /// A plain-string provider message ("zt", "delegatekey"); "" when the
+    /// tunnel is down or the extension doesn't know the command.
+    func fetchText(_ cmd: String) async -> String {
+        guard status == .connected,
+              let session = manager?.connection as? NETunnelProviderSession else { return "" }
+        return await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+            do {
+                try session.sendProviderMessage(Data(cmd.utf8)) { resp in
+                    cont.resume(returning: resp.flatMap { String(data: $0, encoding: .utf8) } ?? "")
+                }
+            } catch {
+                cont.resume(returning: "")
+            }
         }
     }
 

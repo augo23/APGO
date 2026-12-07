@@ -59,3 +59,18 @@ func prepareSysDirScript() string {
 			"set +e; ",
 		d, bin, dst, tmp, q(clientBinary()), q(logPath()), q(pidPath()), os.Getuid(), os.Getgid())
 }
+
+// trustDirScript returns a root shell fragment that creates the trust
+// directory (root-owned, not writable by anyone else) and writes the admin-key
+// pin into it if it has none. pin has already been validated against pinRE, so
+// it contains nothing the shell could interpret.
+func trustDirScript(pin string) string {
+	t := q(trustDirPath())
+	f := q(filepath.Join(trustDirPath(), "admin_key_fp"))
+	tmp := q(filepath.Join(trustDirPath(), "admin_key_fp.new"))
+	return fmt.Sprintf(
+		"if [ -L %[1]s ] || { [ -e %[1]s ] && [ ! -d %[1]s ]; }; then rm -f %[1]s; fi; "+
+			"mkdir -p %[1]s && chown root:wheel %[1]s && chmod 755 %[1]s; "+
+			"if [ ! -s %[2]s ]; then rm -f %[3]s; printf '%%s\\n' %[4]s > %[3]s && chown root:wheel %[3]s && chmod 644 %[3]s && mv -f %[3]s %[2]s; fi; ",
+		t, f, tmp, q(pin))
+}

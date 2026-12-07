@@ -360,6 +360,7 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView(config: $config,
                              octet: $octet,
+                             tunnel: tunnel,
                              onDelete: deleteCurrentNetwork,
                              onLogLevelChange: {
                                  // Same reason as the Full-VPN and transport
@@ -386,10 +387,15 @@ struct ContentView: View {
                         }
 
                         Section {
-                            SecureField("Network admin password", text: $approvePassword)
-                                .textContentType(.password)
-                                .submitLabel(.go)
-                                .onSubmit { Task { await submitApproval() } }
+                            if admission.adminDevice {
+                                // Certified admin device: signs with its own key.
+                                Label("Signed by this admin device", systemImage: "checkmark.seal")
+                            } else {
+                                SecureField("Network admin password", text: $approvePassword)
+                                    .textContentType(.password)
+                                    .submitLabel(.go)
+                                    .onSubmit { Task { await submitApproval() } }
+                            }
                             if let e = approveError {
                                 Text(e).font(.caption).foregroundStyle(.red)
                             }
@@ -403,7 +409,7 @@ struct ContentView: View {
                         }
                         ToolbarItem(placement: .confirmationAction) {
                             Button("Approve") { Task { await submitApproval() } }
-                                .disabled(approvePassword.isEmpty || approveBusy)
+                                .disabled((approvePassword.isEmpty && !admission.adminDevice) || approveBusy)
                         }
                     }
                 }
