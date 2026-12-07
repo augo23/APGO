@@ -153,6 +153,11 @@ type session struct {
 	peerStatic [32]byte
 	createdAt  time.Time
 	initiator  bool
+
+	// Round-trip time over THIS address (routeprobe.go), in nanoseconds, and
+	// when it was measured (UnixNano). Zero = never measured.
+	rttNs atomic.Int64
+	rttAt atomic.Int64
 }
 
 // replayCheck returns true if a data packet with this nonce should be
@@ -328,6 +333,10 @@ func (t *SessionTable) evictStale() {
 	}
 	var lost []*net.UDPAddr
 	var lostKeys [][32]byte
+	// One session can sit under several addresses (a multi-homed peer's
+	// uplinks, see DecryptViaPeerRoute): drop every key, but report and
+	// re-punch it once.
+	reported := map[*session]bool{}
 	for addr, s := range t.byAddr {
 		// Established sessions go stale FAST (no inbound for ~3 keepalive
 		// intervals = dead/one-way path); half-open handshake state keeps the
@@ -338,6 +347,10 @@ func (t *SessionTable) evictStale() {
 		}
 		if now.Sub(s.lastSeen) > limit {
 			delete(t.byAddr, addr)
+			if reported[s] {
+				continue
+			}
+			reported[s] = true
 			if s.established && s.addr != nil {
 				lost = append(lost, s.addr)
 				lostKeys = append(lostKeys, s.peerStatic)
@@ -513,6 +526,31 @@ func (t *SessionTable) RecordSuccess(addr *net.UDPAddr) {
 // ResetBackoff clears every retry back-off (keeping the "has ever worked"
 // memory), so the next punch round dials every peer immediately. Used by
 // Refresh routes.
+// LiftBackoff ends addr's current backoff window, keeping its failure count
+// (so a failed attempt still backs off as before).
+//
+// For a COORDINATED punch: the peer has just asked us, over a live relay path,
+// to punch now, and is punching back at the same moment. That is the one time
+// a handshake to an endpoint we have never reached can succeed — a
+// port-restricted NAT on each side only admits the other once both have sent.
+// Honouring the backoff here meant that after a restart cost a node its
+// session, five early failures (often before its own NAT probe had finished)
+// parked every peer endpoint for 15 minutes. The node then logged "punching"
+// on every request but sent nothing, its NAT dropped everything the peer sent,
+// and the pair stayed relayed indefinitely. Requests are already throttled
+// per peer (shouldTryConnect, shouldHandleConnect), so this cannot become a
+// handshake storm.
+func (t *SessionTable) LiftBackoff(addr *net.UDPAddr) {
+	if t == nil || addr == nil {
+		return
+	}
+	t.mu.Lock()
+	if b := t.peerBackoff[addr.String()]; b != nil && time.Now().Before(b.until) {
+		b.until = time.Now()
+	}
+	t.mu.Unlock()
+}
+
 func (t *SessionTable) ResetBackoff() {
 	t.mu.Lock()
 	now := time.Now()
@@ -641,6 +679,10 @@ func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
 		ipLearning.RemapAddr(oldAddr, addr)
 	}
 	log.Printf("[session] %s is now the primary route for this peer (%d backup route(s) kept for roaming failover)", key, len(others))
+	// The newest handshake is not necessarily the best path: an address can
+	// lead through a far-away forwarder. Measure every route now; the fastest
+	// takes over once the measurements are in (routeprobe.go).
+	go routeProbePeer(s.peerStatic)
 }
 
 // isPrivateUDPAddr reports whether a terminates on a directly-attached network
@@ -893,6 +935,140 @@ func (t *SessionTable) NoteDecryptFailure(addr *net.UDPAddr) {
 	if cb != nil {
 		go cb(addr)
 	}
+}
+
+// SuspectDesync reports whether the session has failed to decrypt since its
+// last valid frame. The receive path only keeps a spare copy of a frame (for
+// DecryptViaPeerRoute) while this is true: recvPacket decrypts in place and a
+// failed AEAD open wipes the buffer, and copying every frame on a healthy
+// tunnel would be pure overhead.
+func (t *SessionTable) SuspectDesync(s *session) bool {
+	if t == nil || s == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return s.decryptFails > 0
+}
+
+// DecryptViaPeerRoute is the second chance for a data frame that failed to
+// decrypt under the session at its source address: try the SAME peer's other
+// established sessions (same static key). It returns the session that opened
+// the frame and the plaintext, or nil.
+//
+// MULTI-HOMED PEERS (2026-11-23, zx3t). Sessions are keyed by address, and a
+// peer keys its sessions by OUR address. When the peer has two uplinks (dual-
+// WAN router, cellular failover) we hold a session at each of its public
+// addresses, but it sees both handshakes come from our one address, so it
+// keeps only the newest. Its frames then leave through either uplink, all
+// under that one session. Every frame arriving at the OTHER address failed to
+// decrypt ("cipher: message authentication failed"), counted as key desync,
+// tore the session down and re-handshook, which superseded the other side's
+// session in turn. The loop never settled: sessions always looked
+// established while no data got through, until the peer's client was
+// restarted.
+//
+// So: if another session of this peer opens the frame, the frame is the
+// peer's and is delivered. And when the session at this address has been
+// silent since the one that opened it came up (or for desyncQuietPeriod), the
+// peer has replaced it: this address is pointed at the live session, so
+// replies here use the keys the peer actually holds and both uplinks keep
+// working. Nothing is torn down and nothing re-handshakes, which is what
+// breaks the loop. A session that is still decrypting traffic of its own is
+// left alone (a genuine second route, e.g. LAN + WAN), so healthy multi-route
+// peers are unaffected: this only ever runs after a decrypt has failed.
+//
+// Only the single UDP read goroutine calls this, like RoamData, so the trial
+// decrypts need no lock on the recv state; the table re-point is locked.
+func (t *SessionTable) DecryptViaPeerRoute(raddr *net.UDPAddr, failed *session, body []byte) (*session, []byte) {
+	if t == nil || failed == nil || raddr == nil {
+		return nil, nil
+	}
+	var zero [32]byte
+	t.mu.RLock()
+	peer := failed.peerStatic
+	if peer == zero {
+		t.mu.RUnlock()
+		return nil, nil
+	}
+	var alts []*session
+	for _, o := range t.byAddr {
+		if o == failed || !o.established || o.recv == nil || o.peerStatic != peer {
+			continue
+		}
+		dup := false
+		for _, a := range alts {
+			if a == o {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			alts = append(alts, o)
+		}
+	}
+	t.mu.RUnlock()
+
+	for _, a := range alts {
+		// recvPacket decrypts in place, and a failed open wipes the buffer:
+		// every trial gets its own copy so the next one still has the frame.
+		buf := append([]byte(nil), body...)
+		pt, err := recvPacket(a, buf)
+		if err != nil {
+			continue
+		}
+		key := raddr.String()
+		t.mu.Lock()
+		a.lastSeen = time.Now()
+		a.decryptFails = 0
+		superseded := failed.lastSeen.Before(a.createdAt) ||
+			time.Since(failed.lastSeen) >= desyncQuietPeriod()
+		repointed := false
+		if superseded {
+			if cur := t.byAddr[key]; cur == failed {
+				t.byAddr[key] = a
+				repointed = true
+			}
+		}
+		t.mu.Unlock()
+		if repointed {
+			logPeerRouteMerge(key, a.addr)
+		}
+		return a, pt
+	}
+	return nil, nil
+}
+
+// logPeerRouteMerge reports a superseded session being retired in favour of
+// the peer's live one, once per address pair per 10 minutes: a peer that
+// alternates uplinks would otherwise log it at packet rate.
+var (
+	routeMergeMu   sync.Mutex
+	routeMergeLast = map[string]time.Time{}
+)
+
+func logPeerRouteMerge(at string, live *net.UDPAddr) {
+	liveS := "?"
+	if live != nil {
+		liveS = live.String()
+	}
+	k := at + ">" + liveS
+	routeMergeMu.Lock()
+	if last, ok := routeMergeLast[k]; ok && time.Since(last) < 10*time.Minute {
+		routeMergeMu.Unlock()
+		return
+	}
+	routeMergeLast[k] = time.Now()
+	if len(routeMergeLast) > 256 {
+		cutoff := time.Now().Add(-30 * time.Minute)
+		for kk, ts := range routeMergeLast {
+			if ts.Before(cutoff) {
+				delete(routeMergeLast, kk)
+			}
+		}
+	}
+	routeMergeMu.Unlock()
+	log.Printf("[session] %s: this peer's frames here open under its session at %s — it replaced the one for this address (two uplinks?); both addresses now use the live session", at, liveS)
 }
 
 // logDecryptError logs a failed decrypt, damped to a few lines per peer per

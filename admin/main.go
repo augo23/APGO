@@ -108,6 +108,7 @@ func main() {
 	// exit-node duty, and the bandwidth budget for each.
 	mux.HandleFunc("/api/node-config", requireAuthAPI(handleAPINodeConfig))
 	mux.HandleFunc("/api/node-config-get", requireAuthAPI(handleAPINodeConfigGet))
+	mux.HandleFunc("/api/discovery-network", requireAuthAPI(handleDiscoveryNetwork))
 	mux.HandleFunc("/api/networks", requireAuthAPI(handleAPINetworks))
 	mux.HandleFunc("/api/network-add", requireAuthAPI(handleAPINetworkAdd))
 	mux.HandleFunc("/api/network-remove", requireAuthAPI(handleAPINetworkRemove))
@@ -117,6 +118,7 @@ func main() {
 	mux.HandleFunc("/api/net-sessions", requireAuthAPI(handleAPINetSessions))
 	mux.HandleFunc("/api/share", requireAuthAPI(handleAPIShare))
 	mux.HandleFunc("/network-setup", handleNetworkSetup)
+	registerZT(mux)
 	mux.HandleFunc("/", handleIndex)
 
 	// If we hold the admin key locally, distribute the encrypted blob to our
@@ -581,6 +583,15 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
+		// Bind another network's key file to this network (adminkeybind.go).
+		if bp := r.FormValue("bind_password"); bp != "" {
+			if err := bindForeignAdminKey(bp); err != nil {
+				fmt.Fprint(w, adminKeyPage(err.Error()))
+				return
+			}
+			fmt.Fprint(w, adminKeyPage("Admin key bound to this network and distributed to every node."))
+			return
+		}
 		// Change password if a usable signing key is present; otherwise create one.
 		if r.FormValue("new_password") != "" || adminKeyAvailable() {
 			if r.FormValue("new_password") != r.FormValue("confirm_password") {
@@ -629,6 +640,12 @@ func adminKeyPage(msg string) string {
 		if networkHasAdminKey() {
 			// A public key is trusted but the encrypted signing key isn't here.
 			note = `<p class="msg">This node trusts an admin key but the encrypted signing key hasn't reached it. If the network already has one, it should sync within a few keepalive cycles once connected. If this is a fresh network (or a leftover key from a previous one), create a new key below — it will replace the trusted one.</p>`
+		}
+		if foreignAdminKeyFile() {
+			// adminkeybind.go: a key file from a different network is here.
+			note += `<p class="msg">The admin key file on this machine belongs to a different network, so it is not used here. Creating a key below moves it aside (it is kept). To use it on this network instead, enter its password:</p>
+  <label>Password of the existing admin key</label><input name="bind_password" type="password">
+  <button type="submit">Use the existing key on this network</button>`
 		}
 		inner = `<p class="sub">No network admin key here yet. Create one to enable signed, network-wide revocations, approvals, and IP/name changes — the encrypted key is distributed to every node so you can manage from anywhere with the <b>network admin password</b>. This is separate from your dashboard login.</p>
   <label>Set the network admin password (min 12 characters)</label><input name="password" type="password" autofocus>
@@ -853,12 +870,12 @@ func handleAPIRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if adminKeyAvailable() {
+	if canSignAdmin() {
 		if req.PubKey == "" {
 			http.Error(w, "peer public key required", http.StatusBadRequest)
 			return
 		}
-		if req.Password == "" {
+		if req.Password == "" && passwordNeeded(false) {
 			http.Error(w, "admin password required", http.StatusUnauthorized)
 			return
 		}
@@ -917,11 +934,11 @@ func handleAPIProvision(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request (peer public key required)", http.StatusBadRequest)
 		return
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No admin key exists on this network yet. Create one on the Admin key page.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}

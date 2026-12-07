@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -46,15 +47,22 @@ func handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 	if req.Action != "approve" && req.Action != "deny" {
 		req.Action = "approve"
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No admin key exists yet. Create one on the Admin key page.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
-	rec, err := signApproval(req.Password, req.PubKey, req.Action)
+	// Bound to the network it is for (approvalbind.go).
+	sock, sockErr := netSocketByID(req.Net)
+	if sockErr != nil {
+		http.Error(w, sockErr.Error(), http.StatusBadRequest)
+		return
+	}
+	netTag := networkTagOn(sock)
+	rec, err := signApprovalBound(req.Password, req.PubKey, req.Action, netTag)
 	if err == errWrongPassword {
 		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
 		return
@@ -66,13 +74,16 @@ func handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 	if akf, ok := currentAdminKeyFile(); ok {
 		distributeSealedKey(akf)
 	}
-	sock, sockErr := netSocketByID(req.Net)
-	if sockErr != nil {
-		http.Error(w, sockErr.Error(), http.StatusBadRequest)
-		return
-	}
 	recBytes, _ := json.Marshal(rec)
 	code, resp, err := ctlPostOn(sock, "/api/approve-signed", recBytes)
+	// The key is unlocked now: migrate this network's older, unbound
+	// approvals so they can no longer be replayed elsewhere.
+	go resignUnboundApprovals(req.Password, sock, netTag)
+	if err == nil && code == http.StatusOK && req.Action == "approve" && (req.Net == "" || req.Net == "main") {
+		if msg := ztCertifyApproved(req.Password, req.PubKey); msg != "" {
+			log.Printf("[zt] device %s: %s", req.PubKey, msg)
+		}
+	}
 	proxyJSON(w, code, resp, err)
 }
 
@@ -224,11 +235,11 @@ func handleAPIPolicy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No admin key exists yet. Create one on the Admin key page.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
@@ -289,6 +300,23 @@ func networkPage(current string, pq, ipv6 bool) string {
 		ipv6Checked = "checked"
 	}
 	return pageShell("Settings", `
+  <style>
+    .tabs{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;border-bottom:1px solid var(--line);margin:0 0 18px}
+    .tabs::-webkit-scrollbar{display:none}
+    .tab{flex:none;background:none;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);font:inherit;font-size:14px;font-weight:600;padding:9px 12px;cursor:pointer;white-space:nowrap}
+    .tab:hover{color:var(--fg)}
+    .tab[aria-selected=true]{color:var(--fg);border-bottom-color:var(--accent)}
+    h2.sec{font-size:16px;margin:26px 0 4px;padding-top:18px;border-top:1px solid var(--line)}
+    textarea{box-sizing:border-box}
+  </style>
+  <div class="tabs" role="tablist" aria-label="Settings sections">
+    <button type="button" class="tab" role="tab" id="tab-device" aria-controls="pane-device" aria-selected="true">This device</button>
+    <button type="button" class="tab" role="tab" id="tab-discovery" aria-controls="pane-discovery" aria-selected="false" tabindex="-1">Discovery &amp; relays</button>
+    <button type="button" class="tab" role="tab" id="tab-sharing" aria-controls="pane-sharing" aria-selected="false" tabindex="-1">Sharing</button>
+    <button type="button" class="tab" role="tab" id="tab-network" aria-controls="pane-network" aria-selected="false" tabindex="-1">Network</button>
+    <button type="button" class="tab" role="tab" id="tab-admin" aria-controls="pane-admin" aria-selected="false" tabindex="-1">Admin &amp; login</button>
+  </div>
+  <section role="tabpanel" id="pane-device" aria-labelledby="tab-device">
   <h1>This device</h1>
   <p class="sub">Rename this device or move it to a different overlay address. Applies as an admin-signed provision — every node on the mesh learns the change within seconds. (This replaces the old "Edit this device" button on the dashboard.)</p>
   <label>Device name</label>
@@ -300,19 +328,6 @@ func networkPage(current string, pq, ipv6 bool) string {
 
   <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
 
-  <h1>Rendezvous discovery</h1>
-  <p class="sub">HTTP(S) discovery servers for networks that block BitTorrent — an alternative to trackers. One URL per line. If your server requires a credential, fill in the username and password (HTTP Basic), or put a token in the username box alone (Bearer). Both are included in this network's Join QR, so phones scanning it get working discovery with no typing. Applies to THIS node on its next restart.</p>
-  <label>Server URLs</label>
-  <textarea id="rvServers" rows="3" spellcheck="false" placeholder="https://rv.example.com"></textarea>
-  <label>Username or token (optional)</label>
-  <input id="rvUser" type="text" spellcheck="false" autocapitalize="off">
-  <label>Password (blank if using a token)</label>
-  <input id="rvPass" type="password" autocomplete="off">
-  <button type="button" class="primary" onclick="saveRendezvous()">Save rendezvous settings</button>
-  <p id="rmsg" class="msg"></p>
-
-  <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
-
   <h1>Transport</h1>
   <p class="sub">IPv6 dual-stack transport. Where a node has a routable IPv6 address (many home ISPs and phone hotspots), peers connect directly over v6 with no NAT — this is what fixes CGNAT/hotspot reachability. The overlay itself stays IPv4. Per-node setting; applies to THIS node on its next restart.</p>
   <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
@@ -320,19 +335,61 @@ func networkPage(current string, pq, ipv6 bool) string {
   </label>
   <p id="imsg" class="msg"></p>
 
-  <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
+  </section>
+  <section role="tabpanel" id="pane-discovery" aria-labelledby="tab-discovery" hidden>
 
   <h1>Discovery &amp; relays</h1>
   <p class="sub">How this node finds its peers, and whether it helps other members reach each
   other. Per-node setting, applied and persisted immediately; the transport changes take effect
   on this node's next restart.</p>
   <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
-    <input id="dcDht" type="checkbox" style="width:auto"> Find peers through the BitTorrent DHT
+    <input id="dcTrackers" type="checkbox" style="width:auto" onchange="localGate()"> Announce to public BitTorrent trackers
+  </label>
+  <p class="sub" style="margin:4px 0 14px 24px" id="dcTrackersNote">The default way to find peers.
+  Switch it off to stop publishing this node's address to public trackers once the DHT or a
+  rendezvous server is doing the job &mdash; the tracker list is kept either way.</p>
+  <div style="margin:-6px 0 14px 24px">
+    <label for="trk">Trackers <span class="lc">&mdash; one per line</span></label>
+    <textarea id="trk" rows="6" spellcheck="false" placeholder="udp://tracker.example.org:6969/announce" style="width:100%;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:11px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;outline:none"></textarea>
+  </div>
+
+  <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
+    <input id="dcDht" type="checkbox" style="width:auto" onchange="localGate()"> Find peers through the BitTorrent DHT
   </label>
   <p class="sub" style="margin:4px 0 14px 24px">A second discovery path, independent of the
   tracker list &mdash; useful when trackers are blocked, rate-limited or down. It carries endpoint
   addresses only; joining still requires this network's pre-shared key.</p>
 
+
+  <h2 class="sec">Rendezvous server</h2>
+  <p class="sub">HTTP(S) discovery servers for networks that block BitTorrent — an alternative to trackers. One URL per line. If your server requires a credential, fill in the username and password (HTTP Basic), or put a token in the username box alone (Bearer). Both are included in this network's Join QR, so phones scanning it get working discovery with no typing. Leave the list blank to use the server this node was deployed with (RENDEZVOUS_SERVERS), if any.</p>
+  <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
+    <input id="rvOn" type="checkbox" style="width:auto" onchange="localGate()"> Use rendezvous servers
+  </label>
+  <p id="rvNote" class="sub" style="margin:4px 0 8px 24px"></p>
+  <label>Server URLs</label>
+  <textarea id="rvServers" rows="3" spellcheck="false" placeholder="https://rv.example.com" oninput="localGate()"></textarea>
+  <label for="rvKind">Sign in with</label>
+  <select id="rvKind" onchange="rvShowKind()">
+    <option value="basic">Username and password</option>
+    <option value="token">Token</option>
+  </select>
+  <div id="rvBasic">
+    <label for="rvUser">Username</label>
+    <input id="rvUser" type="text" spellcheck="false" autocapitalize="off">
+    <label for="rvPass">Password (blank keeps the saved password)</label>
+    <input id="rvPass" type="password" autocomplete="new-password">
+  </div>
+  <div id="rvTokenRow" style="display:none">
+    <label for="rvToken">Token (blank keeps the saved token)</label>
+    <input id="rvToken" type="password" autocomplete="off" spellcheck="false">
+  </div>
+  <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
+    <input id="rvClear" type="checkbox" style="width:auto"> Forget the credential saved here
+  </label>
+
+
+  <h2 class="sec">Relays</h2>
   <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
     <input id="dcUseRelays" type="checkbox" style="width:auto"> Use public relays when a direct path fails
   </label>
@@ -354,10 +411,13 @@ func networkPage(current string, pq, ipv6 bool) string {
     <label for="dcQuota">Period quota <span class="lc">&mdash; e.g. 200GB</span></label>
     <input id="dcQuota" type="text" spellcheck="false" autocapitalize="off" placeholder="200GB">
   </div>
-  <button type="button" class="primary" onclick="saveDiscovery()">Save discovery settings</button>
-  <p id="dcmsg" class="msg"></p>
 
-  <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
+  <button type="button" class="primary" onclick="saveAllDiscovery()">Save discovery &amp; relay settings</button>
+  <p id="rmsg" class="msg"></p>
+  <p id="dcmsg" class="msg"></p>
+  <p id="tmsg" class="msg"></p>
+  </section>
+  <section role="tabpanel" id="pane-sharing" aria-labelledby="tab-sharing" hidden>
 
   <h1>Exit node</h1>
   <p class="sub"><strong>Internal exit node</strong> is set per device from the dashboard (click a
@@ -369,7 +429,7 @@ func networkPage(current string, pq, ipv6 bool) string {
   send internet traffic out through this server, and it will appear to come from this server's IP
   address. They can reach <strong>public internet addresses only</strong>: this server, its LAN,
   your overlay network and private ranges are blocked, and outgoing mail (port 25) is refused.
-  Each user is limited to 10&nbsp;Mbps. Needs the DHT and &ldquo;Be a public relay&rdquo; above
+  Each user is limited to 10&nbsp;Mbps. Needs the DHT and &ldquo;Be a public relay&rdquo; on the Discovery &amp; relays tab
   (saved and running) first.</p>
   <p id="pxGate" class="warn" style="margin-left:24px"></p>
   <div id="pxLimits" style="display:none;margin-left:24px">
@@ -408,6 +468,10 @@ func networkPage(current string, pq, ipv6 bool) string {
   <button type="button" class="primary" onclick="saveSocks()">Save proxy settings…</button>
   <p id="skmsg" class="msg"></p>
 
+  </section>
+  <section role="tabpanel" id="pane-network" aria-labelledby="tab-network" hidden>
+
+`+netDiscoveryHTML+`
   <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
 
   <h1>Security policy</h1>
@@ -436,7 +500,8 @@ func networkPage(current string, pq, ipv6 bool) string {
   <button type="button" class="primary" onclick="rotate()">Apply rotation…</button>
   <p id="msg" class="msg"></p>
 
-  <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
+  </section>
+  <section role="tabpanel" id="pane-admin" aria-labelledby="tab-admin" hidden>
 
   <h1>Dashboard login</h1>
   <p class="sub">Change the username/password for THIS node's dashboard (separate from the network admin password).</p>
@@ -454,8 +519,63 @@ func networkPage(current string, pq, ipv6 bool) string {
   <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
   <h1>More settings</h1>
   <p class="sub"><a href="/adminkey">Network admin key &amp; password →</a></p>
-  <p class="sub"><a href="/trackers">Trackers →</a></p>
-`, `
+  </section>
+`, netDiscoveryJS+`
+// Tabs: show/hide panes; the open tab is kept in the URL hash.
+(function(){
+  const tabs=[...document.querySelectorAll('[role=tab]')];
+  function show(id, focus){
+    tabs.forEach(t=>{
+      const on=t.id===id;
+      t.setAttribute('aria-selected', on?'true':'false');
+      t.tabIndex=on?0:-1;
+      document.getElementById(t.getAttribute('aria-controls')).hidden=!on;
+      if(on&&focus) t.focus();
+    });
+    try{ history.replaceState(null,'','#'+id.replace('tab-','')); }catch(e){}
+  }
+  tabs.forEach((t,i)=>{
+    t.addEventListener('click',()=>show(t.id));
+    t.addEventListener('keydown',e=>{
+      const n=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0;
+      if(n){ show(tabs[(i+n+tabs.length)%tabs.length].id,true); e.preventDefault(); }
+    });
+  });
+  const h=(location.hash||'').slice(1);
+  if(h&&document.getElementById('tab-'+h)) show('tab-'+h);
+})();
+// Tracker list (Discovery & relays tab).
+let trkLoaded='';
+(async()=>{
+  try{
+    const r=await fetch('/api/trackers',{headers:{'X-Requested-With':'overlay-admin'}});
+    if(!r.ok) return;
+    const j=await r.json();
+    trkLoaded=(j.trackers||[]).join('\n');
+    document.getElementById('trk').value=trkLoaded;
+  }catch(e){}
+})();
+async function saveTrackers(){
+  const msg=document.getElementById('tmsg');
+  const list=document.getElementById('trk').value.split('\n').map(s=>s.trim()).filter(s=>s);
+  if(list.join('\n')===trkLoaded){ msg.textContent=''; return; }
+  if(!list.length){ msg.textContent='Tracker list not saved: it can\'t be empty (switch trackers off instead).'; msg.style.color='#e6b400'; return; }
+  try{
+    const r=await fetch('/api/trackers',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'overlay-admin'},
+      body:JSON.stringify({trackers:list})});
+    const t=await r.text(); let j={}; try{ j=JSON.parse(t); }catch(e){}
+    if(r.ok){ trkLoaded=(j.trackers||list).join('\n'); document.getElementById('trk').value=trkLoaded;
+      msg.textContent='Tracker list saved — applies within a minute.'; msg.style.color='#38c172'; }
+    else{ msg.textContent='Tracker list: failed: '+t.trim(); msg.style.color='#e6b400'; }
+  }catch(e){ msg.textContent='Tracker list: request failed — is the client running?'; msg.style.color='#e6b400'; }
+}
+// One Save for the whole tab. Rendezvous goes first so a newly entered server
+// counts before trackers or the DHT are switched off.
+async function saveAllDiscovery(){
+  await saveRendezvous();
+  await saveDiscovery();
+  await saveTrackers();
+}
 // "This device" — prefill from the client, apply via the same admin-signed
 // provision API the per-peer Edit buttons use.
 let selfInfo = {pubkey:"", ip:"", name:""};
@@ -471,6 +591,8 @@ let selfInfo = {pubkey:"", ip:"", name:""};
     if(ip) ip.placeholder = selfInfo.ip || 'e.g. 42';
   } catch(e) {}
 })();
+// Last-known live discovery state from the node (rendezvous-config GET).
+let rvState = {};
 // Rendezvous discovery — load current config, then save via the client's
 // control API. The credential is never echoed back by the server, so the
 // password box starts blank and is only sent when the admin types one.
@@ -479,16 +601,47 @@ let selfInfo = {pubkey:"", ip:"", name:""};
     const r = await fetch('/api/rendezvous-config', {headers:{'X-Requested-With':'overlay-admin'}});
     if(!r.ok) return;
     const j = await r.json();
+    rvState = j;
     const t = document.getElementById('rvServers');
     if(t) t.value = (j.servers||[]).join('\n');
-    const u = document.getElementById('rvUser');
-    if(u) u.value = j.auth_user || '';
-    if(j.auth_set && !j.auth_user){
-      // A bare token is set; show it as configured without revealing it.
-      if(u) u.placeholder = '(token configured — type to replace)';
-    }
+    document.getElementById('rvOn').checked = j.enabled !== false;
+    // The node never returns the credential itself: only the username (for
+    // username/password) and which kind is saved.
+    const isToken = (j.rendezvous_auth_style || '') === 'bearer token';
+    document.getElementById('rvKind').value = isToken ? 'token' : 'basic';
+    document.getElementById('rvUser').value = j.auth_user || '';
+    if(j.auth_set && !isToken) document.getElementById('rvPass').placeholder = '(saved — leave blank to keep it)';
+    if(isToken) document.getElementById('rvToken').placeholder = '(saved — leave blank to keep it)';
+    rvShowKind();
   } catch(e) {}
+  localGate();
 })();
+/* At least one way to find peers stays on: trackers, the DHT, or a rendezvous
+   server that is switched on and has an address. The last one on cannot be
+   switched off here (the node refuses it too). A switch an admin-signed
+   setting decides is outranked, and says so. */
+function localGate(){
+  const tr=document.getElementById('dcTrackers'), dht=document.getElementById('dcDht'), rv=document.getElementById('rvOn');
+  if(!tr || !dht || !rv) return;
+  const url=document.getElementById('rvServers').value.trim()!=='';
+  const n=(tr.checked?1:0)+(dht.checked?1:0)+((rv.checked&&url)?1:0);
+  tr.disabled = tr.checked && n===1;
+  dht.disabled = dht.checked && n===1;
+  rv.disabled = rv.checked && url && n===1;
+  const as = rvState.admin_set || {};
+  const by = ' — set by an admin-signed setting, which wins over this switch (change it under Discovery for every node, or in this node\'s sheet on the dashboard).';
+  document.getElementById('dcTrackersNote').textContent =
+    (tr.checked && n===1) ? 'Trackers are the only way this node can currently find peers — turn on the DHT or a rendezvous server first.'
+    : 'The default way to find peers. Switch it off to stop publishing this node\'s address to public trackers once the DHT or a rendezvous server is doing the job — the tracker list is kept either way.' + (as.trackers_on ? by : '');
+  document.getElementById('rvNote').textContent =
+    (rv.checked && url && n===1) ? 'The rendezvous server is the only way this node can currently find peers — turn on trackers or the DHT first.'
+    : (rvState.forced ? 'Note: '+rvState.forced+'.' : (as.rendezvous_on ? 'Switched'+by : ''));
+}
+function rvShowKind(){
+  const tok = document.getElementById('rvKind').value === 'token';
+  document.getElementById('rvBasic').style.display = tok ? 'none' : '';
+  document.getElementById('rvTokenRow').style.display = tok ? '' : 'none';
+}
 async function saveRendezvous(){
   const msg = document.getElementById('rmsg');
   msg.textContent='Saving…'; msg.style.color='';
@@ -496,18 +649,32 @@ async function saveRendezvous(){
     .split('\n').map(s=>s.trim()).filter(s=>s);
   const body = JSON.stringify({
     servers,
-    user: document.getElementById('rvUser').value.trim(),
-    pass: document.getElementById('rvPass').value,
+    enabled: document.getElementById('rvOn').checked,
+    kind: document.getElementById('rvKind').value,
+    // A token goes in "user" alone; the node ignores "pass" for a token.
+    user: document.getElementById('rvKind').value === 'token'
+      ? document.getElementById('rvToken').value.trim()
+      : document.getElementById('rvUser').value.trim(),
+    pass: document.getElementById('rvKind').value === 'token' ? '' : document.getElementById('rvPass').value,
+    clear_auth: document.getElementById('rvClear').checked,
   });
   try {
     const r = await fetch('/api/rendezvous-config', {method:'POST',
       headers:{'Content-Type':'application/json','X-Requested-With':'overlay-admin'}, body});
     const t = await r.text();
+    let j = {};
+    try { j = JSON.parse(t); } catch(e) {}
     msg.textContent = r.ok
-      ? 'Saved — restart this node to start using the new server list.'
+      ? ('Saved and in use now — rendezvous '+(j.rendezvous_active ? 'on ('+(j.rendezvous_servers||[]).join(', ')+', '+j.rendezvous_auth_style+')' : 'off')+'.')
       : ('Failed: '+t.trim());
     msg.style.color = r.ok ? '#38c172' : '#e6b400';
-    if(r.ok) document.getElementById('rvPass').value='';
+    if(r.ok){
+      rvState = j;
+      document.getElementById('rvPass').value='';
+      document.getElementById('rvToken').value='';
+      document.getElementById('rvClear').checked=false;
+      localGate();
+    }
   } catch(e) {
     msg.textContent='Request failed — is the client running?'; msg.style.color='#e6b400';
   }
@@ -624,9 +791,12 @@ async function loadDiscovery(){
     // Report what the node is ACTUALLY doing right now, not what a record
     // claims it should be — that gap is the whole reason for a live panel.
     document.getElementById('dcDht').checked         = !!(d.dht && d.dht.enabled);
+    document.getElementById('dcTrackers').checked    = !(d.discovery && d.discovery.trackers_on === false);
+    if(d.discovery) rvState = Object.assign({}, rvState, d.discovery);
     document.getElementById('dcUseRelays').checked   = !!(d.relay_client && d.relay_client.enabled);
     document.getElementById('dcPublicRelay').checked = !!(d.public_relay && d.public_relay.enabled);
     dcSync();
+    localGate();
     pxRunning = !!(d.dht && d.dht.enabled) && !!(d.public_relay && d.public_relay.enabled);
     pxSync();
   }catch(e){}
@@ -635,6 +805,7 @@ async function saveDiscovery(){
   const msg=document.getElementById('dcmsg'); msg.textContent='Saving…'; msg.style.color='';
   const body=JSON.stringify({
     dht:               document.getElementById('dcDht').checked,
+    trackers_on:       document.getElementById('dcTrackers').checked,
     use_public_relays: document.getElementById('dcUseRelays').checked,
     public_relay:      document.getElementById('dcPublicRelay').checked,
     up_limit:          document.getElementById('dcUp').value.trim(),
@@ -672,7 +843,7 @@ function pxSync(){
   const gate=document.getElementById('pxGate');
   if(!pxRunning && !box.checked){
     box.disabled=true;
-    gate.textContent='Turn on the DHT and "Be a public relay for others" above, save, and restart this node first.';
+    gate.textContent='Turn on the DHT and "Be a public relay for others" on the Discovery & relays tab, save, and restart this node first.';
   } else { box.disabled=false; gate.textContent=''; }
   document.getElementById('pxLimits').style.display = box.checked ? 'block' : 'none';
 }
@@ -822,6 +993,8 @@ func pageShell(title, body, script string) string {
   label{display:block;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin:16px 0 6px}
   input{width:100%;padding:11px 12px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;font-size:15px;outline:none}
   input:focus{border-color:var(--accent)}
+  select{width:100%;padding:10px 12px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;font-size:15px;outline:none}
+  select:focus{border-color:var(--accent)}
   .row{display:flex;gap:8px}.row input{flex:1}
   button{cursor:pointer;border:0;border-radius:10px;font-size:14px;font-weight:600}
   .gen{padding:0 16px;background:var(--field);color:var(--fg);border:1px solid var(--line)}
@@ -871,6 +1044,10 @@ func handleAPINodeConfig(w http.ResponseWriter, r *http.Request) {
 		TrackersOn     *bool     `json:"trackers_on"`
 		Rendezvous     *string   `json:"rendezvous"`
 		RendezvousAuth *string   `json:"rendezvous_auth"`
+		// Rendezvous on/off (OVLYNODECFG4). Sent only when it changes or the
+		// stored record already carries it, so panels that never touch it
+		// keep producing records older nodes can verify.
+		RendezvousOn *bool `json:"rendezvous_on"`
 		Socks5Listen      *string `json:"socks5_listen"`
 		Socks5User        *string `json:"socks5_user"`
 		Socks5Pass        *string `json:"socks5_pass"`
@@ -900,11 +1077,11 @@ func handleAPINodeConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No admin key exists yet. Create one on the Admin key page.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
@@ -926,6 +1103,7 @@ func handleAPINodeConfig(w http.ResponseWriter, r *http.Request) {
 		TrackersOn:     req.TrackersOn,
 		Rendezvous:     req.Rendezvous,
 		RendezvousAuth: req.RendezvousAuth,
+		RendezvousOn:   req.RendezvousOn,
 		Socks5Listen:      req.Socks5Listen,
 		Socks5User:        req.Socks5User,
 		Socks5Pass:        req.Socks5Pass,
@@ -946,6 +1124,20 @@ func handleAPINodeConfig(w http.ResponseWriter, r *http.Request) {
 	if req.RefreshRoutes {
 		now := time.Now().Unix()
 		c.RefreshRoutes = &now
+	}
+	// Carry over every field this change leaves unset from the record the
+	// node holds for the same target (nodeconfigmerge.go). A client that
+	// predates /api/node-config-record answers 404, and the change is signed
+	// on its own, as before.
+	if code, b, err := ctlGet("/api/node-config-record?pubkey=" + url.QueryEscape(c.PubKey)); err == nil && code == http.StatusOK {
+		var prev SignedNodeConfig
+		if json.Unmarshal(b, &prev) == nil && prev.PubKey == c.PubKey {
+			c = mergeNodeConfig(prev, c)
+		}
+	}
+	if why := discoveryRuleError(c); why != "" {
+		http.Error(w, why, http.StatusBadRequest)
+		return
 	}
 	if c.PublicExitMaxClients != nil && (*c.PublicExitMaxClients < 1 || *c.PublicExitMaxClients > 1024) {
 		http.Error(w, "public exit: max clients must be between 1 and 1024", http.StatusBadRequest)
@@ -995,6 +1187,8 @@ func handleAPINodeConfigGet(w http.ResponseWriter, r *http.Request) {
 	q := ""
 	if pk := r.URL.Query().Get("pubkey"); pk != "" {
 		q = "?pubkey=" + url.QueryEscape(pk)
+	} else if r.URL.Query().Get("scope") == "network" {
+		q = "?scope=network" // the network-wide record, not this node's
 	}
 	code, resp, err := ctlGet("/api/node-config" + q)
 	proxyJSON(w, code, resp, err)

@@ -64,7 +64,7 @@ func decryptSeed(akf adminKeyFile, password string) ([]byte, error) {
 	if akf.Sig == "" {
 		up := akf
 		signSealedBlob(&up, seed)
-		if adminKeyConfigured() {
+		if localAdminKeyIs(up.PublicKey) {
 			if err := saveAdminKeyFile(up); err != nil {
 				log.Printf("[adminkey] could not save signed admin key file: %v", err)
 			}

@@ -16,12 +16,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"strings"
-	"time"
 )
+
+// rendezvousAllowLoopback: see rendezvousguard.go. A phone never runs a
+// rendezvous server, so loopback is refused here.
+const rendezvousAllowLoopback = false
 
 type rendezvousResponse struct {
 	Peers []string `json:"peers"`
@@ -34,15 +38,17 @@ func rendezvousAnnounce(server string, infoHash []byte, peerID, endpoint string)
 		"endpoint": endpoint,
 		"peer_id":  peerID,
 	})
-	req, err := http.NewRequest(http.MethodPost,
-		strings.TrimRight(server, "/")+"/api/rendezvous", bytes.NewReader(reqBody))
+	target, err := rendezvousURL(server)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	applyRendezvousAuth(req)
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := rendezvousHTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +57,7 @@ func rendezvousAnnounce(server string, infoHash []byte, peerID, endpoint string)
 		return nil, fmt.Errorf("rendezvous %s status %d", server, resp.StatusCode)
 	}
 	var r rendezvousResponse
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, rendezvousMaxReply)).Decode(&r); err != nil {
 		return nil, err
 	}
 	return r.Peers, nil
@@ -84,9 +90,6 @@ func announceRendezvous(servers []string, infoHash []byte, peerID, endpoint stri
 	}
 }
 
-// gRendezvousCred is the rendezvous credential from Settings ("" = none).
-var gRendezvousCred string
-
 // applyRendezvousAuth adds the credential: "user:password" as HTTP Basic,
 // anything else as a bearer token. Same rule as the desktop client.
 //
@@ -94,7 +97,7 @@ var gRendezvousCred string
 // the password to anyone on the path. Plain http is allowed only to loopback,
 // private (LAN) and overlay addresses.
 func applyRendezvousAuth(req *http.Request) {
-	cred := strings.TrimSpace(gRendezvousCred)
+	cred := strings.TrimSpace(rendezvousCredential())
 	if cred == "" {
 		return
 	}

@@ -9,8 +9,12 @@ package main
 //	Bearer  — AUTH_TOKENS="s3cret,another"          client: "s3cret"
 //	Basic   — AUTH_USERS="alice:pw1,bob:pw2"        client: "alice:pw1"
 //
-// Either may be set; both may be set. If NEITHER is set the server runs open
-// (unchanged behaviour for existing deployments) and says so loudly at startup.
+// Either may be set; both may be set. If NEITHER is set the server REFUSES TO
+// START, unless ALLOW_OPEN=1 says an open server is intended (a private LAN).
+// It used to run open with a warning, and a deployment whose credential
+// failed to arrive -- a missing secret key, an empty value, a typo that left
+// AUTH_USERS as ":" -- then served the public internet with no login while
+// looking healthy. Failing to start is visible; a warning in a log is not.
 //
 // What this does and does not protect: the rendezvous only ever exchanges
 // endpoints, and overlay membership is gated by the Noise handshake + PSK. So
@@ -23,6 +27,7 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -32,6 +37,10 @@ import (
 type authConfig struct {
 	tokens []string          // accepted bearer tokens
 	users  map[string]string // username -> password for Basic
+	// skipped counts AUTH_USERS entries that were not "user:password" with
+	// both parts set. Logged at startup: an entry that silently disappears
+	// is a login that silently does not work.
+	skipped int
 }
 
 func loadAuthConfig() *authConfig {
@@ -46,17 +55,35 @@ func loadAuthConfig() *authConfig {
 		if pair == "" {
 			continue
 		}
-		// SplitN so a password may itself contain ':'.
+		// Cut at the first ':' so a password may itself contain ':'.
 		if u, p, ok := strings.Cut(pair, ":"); ok {
 			if u = strings.TrimSpace(u); u != "" && p != "" {
 				ac.users[u] = p
+				continue
 			}
 		}
+		ac.skipped++
 	}
 	return ac
 }
 
 func (a *authConfig) enabled() bool { return len(a.tokens) > 0 || len(a.users) > 0 }
+
+// startupCheck refuses an open server unless allowOpen (ALLOW_OPEN) is set.
+func (a *authConfig) startupCheck(allowOpen string) error {
+	if a.enabled() {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(allowOpen)) {
+	case "1", "true", "yes", "on":
+		return nil
+	}
+	msg := "refusing to start without a credential: set AUTH_USERS=user:password (or AUTH_TOKENS=token)"
+	if a.skipped > 0 {
+		msg = "refusing to start: AUTH_USERS is set but holds no usable user:password pair (is the username or password empty?)"
+	}
+	return errors.New(msg + " — or ALLOW_OPEN=1 to run an open server on purpose, on a private network only")
+}
 
 // constantTimeMatch compares without leaking length/content via timing.
 func constantTimeMatch(got, want string) bool {
@@ -133,7 +160,10 @@ func (a *authConfig) logStartupState() {
 	case len(a.users) > 0:
 		log.Printf("[auth] enabled — %d user(s) (HTTP Basic)", len(a.users))
 	default:
-		log.Printf("[auth] DISABLED — anyone who knows this URL can announce and " +
+		log.Printf("[auth] DISABLED (ALLOW_OPEN) — anyone who knows this URL can announce and " +
 			"list endpoints. Set AUTH_TOKENS or AUTH_USERS to require a credential.")
+	}
+	if a.skipped > 0 {
+		log.Printf("[auth] ignored %d AUTH_USERS entr(y/ies) that were not user:password with both parts set", a.skipped)
 	}
 }

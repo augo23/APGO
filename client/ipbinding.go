@@ -470,6 +470,15 @@ func (t *ipBindingTable) IsNodeAt(pub [32]byte, ip string) bool {
 // ipBindingVerdictTTL, so a binding's liveness is refreshed at that cadence
 // while its key keeps sending. bind has the same meaning as for owns.
 func (t *ipBindingTable) OwnedBy(pub [32]byte, ip string, bind bool) bool {
+	if ztActive() && inOverlaySubnet(ip) {
+		// Zero trust: the address in the key's device certificate, and only
+		// that one (ztcore.go).
+		ok := ztOwnsIP(pub, ip)
+		if !ok && bind {
+			t.noteRejected(pub, ip)
+		}
+		return ok
+	}
 	k := verdictKey{pub, ip, bind}
 	now := time.Now()
 	t.mu.RLock()
@@ -509,6 +518,14 @@ func (t *ipBindingTable) noteRejected(pub [32]byte, ip string) {
 
 // Forget drops pub's bindings and every cached verdict that involved it or
 // the addresses it held (revocation, key rotation, tests).
+// ForgetVerdicts drops every cached ownership verdict (the rules that
+// produced them changed: a certificate arrived, or zero trust switched).
+func (t *ipBindingTable) ForgetVerdicts() {
+	t.mu.Lock()
+	t.verdicts = map[verdictKey]verdict{}
+	t.mu.Unlock()
+}
+
 func (t *ipBindingTable) Forget(pub [32]byte) {
 	t.tofuMu.Lock()
 	released := map[string]bool{}
@@ -534,6 +551,9 @@ func (t *ipBindingTable) Forget(pub [32]byte) {
 // already tofu-bound) is returned, so a relay lying in the roster cannot
 // redirect traffic to itself.
 func (t *ipBindingTable) OwnerOf(ip string) ([32]byte, bool) {
+	if ztActive() {
+		return ztOwnerOf(ip)
+	}
 	if owners := provisionedOwners(ip); len(owners) > 0 {
 		// Prefer a live one if several (reinstall leftovers).
 		for _, o := range owners {
@@ -609,6 +629,9 @@ func sourceAllowedFrom(pub [32]byte, src string) bool {
 }
 
 func isKnownExit(pub [32]byte) bool {
+	if ztActive() && !ztMayExit(pub) {
+		return false // zero trust: only a certificate makes a node an exit
+	}
 	exitMu.Lock()
 	defer exitMu.Unlock()
 	_, ok := exitCandidates[pub]

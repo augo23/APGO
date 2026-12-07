@@ -76,15 +76,24 @@ some not) all converges.
 
 ## Authentication
 
-Set either (or both) on the server; with neither set it runs **open** and logs
-a warning:
+Set either (or both) on the server. **With neither set it refuses to start**
+(an `AUTH_USERS` with an empty username or password counts as not set). To run
+an open server on purpose, on a private network only, set `ALLOW_OPEN=1`.
 
 | Env | Meaning | Example |
 |---|---|---|
 | `AUTH_TOKENS` | comma-separated bearer tokens | `AUTH_TOKENS="tok1,tok2"` |
 | `AUTH_USERS` | comma-separated `user:password` pairs (HTTP Basic) | `AUTH_USERS="alice:pw1,bob:pw2"` |
 
-Generate a good token with `openssl rand -hex 24`.
+Generate a good token with `openssl rand -hex 24`. Avoid commas in passwords:
+`AUTH_USERS` is a comma-separated list. A colon in a password is fine.
+
+Check a deployment from outside:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' https://rv.example.com/api/auth-check            # 401
+curl -s -o /dev/null -w '%{http_code}\n' -u USER:PASS https://rv.example.com/api/auth-check # 200
+```
 
 Clients configure **one** field that covers both schemes — a value containing a
 colon is sent as HTTP Basic, anything else as a Bearer token:
@@ -93,6 +102,12 @@ colon is sent as HTTP Basic, anything else as a Bearer token:
 - **Container / headless**: `rendezvous_auth` in `client.yaml`, or
   `RENDEZVOUS_AUTH` / `RENDEZVOUS_TOKEN` / `RENDEZVOUS_USER`+`RENDEZVOUS_PASSWORD`
 - **Admin panel** (any platform): Settings → *Rendezvous discovery*
+- **iOS / Android**: Settings → Discovery → *Rendezvous username or token* / *password*
+  (or scan a Join QR, which carries the servers and the credential)
+
+Every app can switch the rendezvous, public trackers and the DHT on or off
+independently; at least one stays on. Admin panels can set this for every
+node at once (Network → *Discovery for every node*).
 - **Mobile**: carried automatically in the **Join QR**, or Settings → *Rendezvous servers*
 
 `/healthz` stays unauthenticated (probes and load balancers have no

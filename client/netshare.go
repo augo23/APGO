@@ -100,7 +100,7 @@ func verifyNetShare(r SignedNetShare) bool {
 	if err != nil {
 		return false
 	}
-	return adminVerify([]byte(canonicalNetShare(r)), sig)
+	return adminVerifyRoot([]byte(canonicalNetShare(r)), sig) // root-only: it moves nodes between networks
 }
 
 // sealPSKTo seals a PSK string to a peer's X25519 static key.

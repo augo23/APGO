@@ -16,29 +16,30 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strings"
-	"time"
 )
+
+// rendezvousAllowLoopback: see rendezvousguard.go. A server or desktop
+// client may run a rendezvous server on the same host.
+const rendezvousAllowLoopback = true
 
 type rendezvousResponse struct {
 	Peers []string `json:"peers"`
 }
 
-// gRendezvousCred is the credential presented to rendezvous servers that
-// require one. ONE field covers both schemes the server accepts:
+// applyRendezvousAuth sets the Authorization header for the configured
+// credential (rendezvousCredential, discovery.go). ONE field covers both
+// schemes the server accepts:
 //
 //	"user:password" (contains a colon) -> HTTP Basic
 //	"sometoken"     (no colon)         -> Bearer
 //
 // Empty = send no Authorization header (open server). See rendezvous/auth.go.
-var gRendezvousCred string
-
-// applyRendezvousAuth sets the Authorization header for the configured
-// credential style. No-op when no credential is configured.
 func applyRendezvousAuth(req *http.Request) {
-	cred := strings.TrimSpace(gRendezvousCred)
+	cred := strings.TrimSpace(rendezvousCredential())
 	if cred == "" {
 		return
 	}
@@ -56,16 +57,18 @@ func rendezvousAnnounce(server string, infoHash []byte, peerID, endpoint string)
 		"endpoint": endpoint,
 		"peer_id":  peerID,
 	})
-	req, err := http.NewRequest(http.MethodPost,
-		strings.TrimRight(server, "/")+"/api/rendezvous", bytes.NewReader(reqBody))
+	target, err := rendezvousURL(server)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, target, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	applyRendezvousAuth(req)
 
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := rendezvousHTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +84,7 @@ func rendezvousAnnounce(server string, infoHash []byte, peerID, endpoint string)
 		return nil, fmt.Errorf("rendezvous %s status %d", server, resp.StatusCode)
 	}
 	var r rendezvousResponse
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, rendezvousMaxReply)).Decode(&r); err != nil {
 		return nil, err
 	}
 	return r.Peers, nil

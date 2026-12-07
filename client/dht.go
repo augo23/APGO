@@ -124,6 +124,10 @@ type dhtState struct {
 	table   *dhtRoutingTable
 	conn    *net.UDPConn
 	enabled atomic.Bool
+	// wake is signalled when the DHT is switched on, so a DHT created
+	// switched off bootstraps the moment an admin turns it on, and one that
+	// was paused announces at once instead of on the next tick.
+	wake chan struct{}
 
 	// txMu guards pending transactions. KRPC correlates a reply to a query
 	// by an opaque transaction id; ours are 2 random bytes plus a counter.
@@ -910,12 +914,13 @@ func (d *dhtState) loadNodes() {
 // announce/refresh loops. key is the blinded lookup key; peers it finds are
 // handed to the normal connect path, so from the rest of the client's point of
 // view the DHT is just another tracker.
-func startDHT(conn *net.UDPConn, key []byte, port int, kp keypair, psk []byte) *dhtState {
+func startDHT(conn *net.UDPConn, key []byte, port int, kp keypair, psk []byte, on bool) *dhtState {
 	d := &dhtState{
 		table: &dhtRoutingTable{},
 		conn:  conn,
 		tx:    map[string]chan map[string]interface{}{},
 		peers: map[string]map[string]time.Time{},
+		wake:  make(chan struct{}, 1),
 	}
 	_, _ = io.ReadFull(crand.Reader, d.selfID[:])
 	_, _ = io.ReadFull(crand.Reader, d.tokCur[:])
@@ -923,13 +928,27 @@ func startDHT(conn *net.UDPConn, key []byte, port int, kp keypair, psk []byte) *
 	d.tokRotate = time.Now()
 	d.table.self = d.selfID
 	d.loadNodes() // may overwrite selfID with the persisted one
-	d.enabled.Store(true)
+	d.enabled.Store(on)
 	gDHT = d
 
-	log.Printf("[dht] starting: node_id=%x key=%x table=%d node(s)",
-		d.selfID[:6], key[:6], d.table.Count())
+	if on {
+		log.Printf("[dht] starting: node_id=%x key=%x table=%d node(s)",
+			d.selfID[:6], key[:6], d.table.Count())
+	} else {
+		// Created but idle: no packet is sent or answered (every path checks
+		// enabled) until setDHTEnabled(true), which wakes the loop below.
+		log.Printf("[dht] disabled by configuration (starts if switched on)")
+	}
 
 	go func() {
+		// Idle until switched on.
+		for !d.enabled.Load() {
+			<-d.wake
+		}
+		if !on {
+			log.Printf("[dht] switched on: node_id=%x key=%x table=%d node(s)",
+				d.selfID[:6], key[:6], d.table.Count())
+		}
 		d.bootstrap()
 		announce := func() {
 			peers := d.lookupPeers(key, port)
@@ -956,6 +975,15 @@ func startDHT(conn *net.UDPConn, key []byte, port int, kp keypair, psk []byte) *
 			select {
 			case <-annT.C:
 				if d.enabled.Load() {
+					announce()
+					d.saveNodes()
+				}
+			case <-d.wake:
+				// Switched back on after a pause: announce now.
+				if d.enabled.Load() {
+					if d.table.Count() == 0 {
+						d.bootstrap()
+					}
 					announce()
 					d.saveNodes()
 				}
@@ -1002,8 +1030,15 @@ func dhtStatusSnapshot(key []byte) dhtStatus {
 // stops all announces and lookups immediately; the routing table is kept so
 // re-enabling is instant.
 func setDHTEnabled(on bool) {
-	if gDHT != nil {
-		gDHT.enabled.Store(on)
+	d := gDHT
+	if d == nil {
+		return // not created yet: startDHT reads the merged setting itself
+	}
+	if was := d.enabled.Swap(on); on && !was {
+		select {
+		case d.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 

@@ -140,6 +140,9 @@ func adminKeyPinned() string {
 
 // adminTOFUAllowed reports whether an UNPINNED node may adopt a seeded key.
 func adminTOFUAllowed() bool {
+	if ztRequired() {
+		return false // zero trust: the admin key comes from enrollment, never a peer
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_TOFU"))) {
 	case "0", "false", "no", "off":
 		return false

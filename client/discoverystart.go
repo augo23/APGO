@@ -78,10 +78,9 @@ func startDiscoveryAndRelay(cfg *ClientConfig, conn *net.UDPConn, port int, kp k
 	//
 	// Neither had any business being on by default on a node that was working
 	// fine without them. Opt in per network once the network wants them.
-	dhtOn := boolOr(cfg.DHT, false)
-	if ns.DHT != nil {
-		dhtOn = *ns.DHT
-	}
+	// The DHT switch is merged with any admin-signed record and kept subject
+	// to the at-least-one-discovery-method rule in discovery.go.
+	dhtOn := discoveryNow().DHTOn
 	useRelays := boolOr(cfg.UseRelays, false)
 	if ns.UseRelays != nil {
 		useRelays = *ns.UseRelays
@@ -103,11 +102,11 @@ func startDiscoveryAndRelay(cfg *ClientConfig, conn *net.UDPConn, port int, kp k
 	}
 	gDHTKey = key
 
-	if !dhtOn {
-		log.Printf("[dht] disabled by configuration")
-	} else {
-		startDHT(conn, key, port, kp, psk)
-	}
+	// Created even when off, idle until switched on: an admin turning the
+	// DHT on (for this node or the whole network) must take effect without a
+	// restart, especially when it is replacing trackers as the way this node
+	// finds its network.
+	startDHT(conn, key, port, kp, psk, dhtOn)
 
 	// --- bandwidth meter, shared by both relay halves
 	up := parseRate(cfg.RelayUpLimit)
@@ -163,7 +162,7 @@ func startDiscoveryAndRelay(cfg *ClientConfig, conn *net.UDPConn, port int, kp k
 			// any relay on exactly the networks where the DHT is blocked.
 			time.Sleep(30 * time.Second)
 			for {
-				dhtReady := gDHT != nil && gDHT.table.Count() >= dhtK
+				dhtReady := gDHT != nil && gDHT.enabled.Load() && gDHT.table.Count() >= dhtK
 				if dhtReady || trackersEnabled() {
 					pr.Advertise(port)
 				}

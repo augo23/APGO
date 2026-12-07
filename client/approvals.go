@@ -30,10 +30,18 @@ type SignedApproval struct {
 	Seq    int64  `json:"seq"`
 	Ts     int64  `json:"ts"`
 	Sig    string `json:"sig"`
+	// Net is the tag of the network the approval was signed for (netbind.go).
+	// Records without it predate network binding (see verifyApprovalFrom).
+	Net string `json:"net,omitempty"`
 }
 
 func canonicalApproval(action, pubB64 string, seq, ts int64) string {
 	return fmt.Sprintf("OVLYAPPROVE1|%s|%s|%d|%d", action, pubB64, seq, ts)
+}
+
+// canonicalApprovalNet is the signed form of a network-bound approval.
+func canonicalApprovalNet(net, action, pubB64 string, seq, ts int64) string {
+	return fmt.Sprintf("OVLYAPPROVE2|%s|%s|%s|%d|%d", net, action, pubB64, seq, ts)
 }
 
 // admissionRequired reports whether admission control is active — i.e. the
@@ -64,7 +72,7 @@ func warnIfSelfUnapproved() {
 }
 
 func admissionRequired() bool {
-	return adminKeySet()
+	return adminKeySet() || ztActive()
 }
 
 // --- data-plane enforcement toggle ----------------------------------------
@@ -148,6 +156,9 @@ func admissionEnvOverride() *bool {
 // have before its first peer connected — which is exactly the empty-store case
 // this logic exists to handle.
 func admissionEnforced() bool {
+	if ztActive() {
+		return true // zero trust: from the first packet, whatever the environment says
+	}
 	if o := admissionEnvOverride(); o != nil {
 		if *o && admissionRequired() && admissionEnforceLogged.CompareAndSwap(false, true) {
 			log.Printf("[admission] ENFORCING (ADMISSION_ENFORCE=1) — unapproved peers cannot pass data")
@@ -197,6 +208,9 @@ var (
 // which path a peer is being blocked on.
 func admissionOK(pub [32]byte, where string) bool {
 	if admitted(pub) {
+		if ztWarnOnly() && pub != gKP.pub && !ztCertValid(pub) {
+			ztNoteUncertified(pub, where)
+		}
 		return true
 	}
 	enforcing := admissionEnforced()
@@ -245,6 +259,9 @@ func admissionOK(pub [32]byte, where string) bool {
 // (admissionRequired() is false), so none of this affects a deployment that
 // never opted in.
 func admitted(pub [32]byte) bool {
+	if ztActive() {
+		return ztAdmitted(pub) // a valid device certificate, nothing less
+	}
 	if !admissionRequired() {
 		return true
 	}
@@ -254,7 +271,19 @@ func admitted(pub [32]byte) bool {
 	return approvals.isApproved(pub)
 }
 
+// verifyApproval checks an approval arriving from the network or the control
+// API. A record bound to another network is refused. An UNBOUND record
+// (from before network binding) is accepted only while this node still holds
+// unbound approvals itself, i.e. until the admin panel has re-signed them,
+// and never under zero trust. After that, an old approval replayed from
+// another network that shares this admin key is refused.
 func verifyApproval(rec SignedApproval) ([32]byte, bool) {
+	return verifyApprovalFrom(rec, false)
+}
+
+// verifyApprovalFrom: fromDisk is true for this node's own approvals file,
+// whose records were verified when they arrived.
+func verifyApprovalFrom(rec SignedApproval, fromDisk bool) ([32]byte, bool) {
 	var pub [32]byte
 	if !adminKeySet() {
 		return pub, false
@@ -270,11 +299,33 @@ func verifyApproval(rec SignedApproval) ([32]byte, bool) {
 	if err != nil {
 		return pub, false
 	}
-	if !adminVerify([]byte(canonicalApproval(rec.Action, rec.PubKey, rec.Seq, rec.Ts)), sig) {
+	var msg string
+	if rec.Net != "" {
+		if !networkTagAccepted(rec.Net) {
+			return pub, false // signed for a different network
+		}
+		msg = canonicalApprovalNet(rec.Net, rec.Action, rec.PubKey, rec.Seq, rec.Ts)
+	} else {
+		if !fromDisk && !unboundApprovalsAccepted() {
+			return pub, false
+		}
+		msg = canonicalApproval(rec.Action, rec.PubKey, rec.Seq, rec.Ts)
+	}
+	if !adminVerify([]byte(msg), sig) {
 		return pub, false
 	}
 	copy(pub[:], raw)
 	return pub, true
+}
+
+// unboundApprovalsAccepted reports whether approvals without a network tag
+// are still taken: not under zero trust, and only while this node holds an
+// unbound approval itself (the network has not been migrated yet).
+func unboundApprovalsAccepted() bool {
+	if ztRequired() {
+		return false
+	}
+	return approvals.hasUnbound() || !approvals.hasBound()
 }
 
 // --- persistent approvals store ------------------------------------------
@@ -315,6 +366,44 @@ func (s *approvalStore) hasAnyApproval() bool {
 		}
 	}
 	return false
+}
+
+// hasUnbound / hasBound report whether any stored record lacks / carries a
+// network tag.
+func (s *approvalStore) hasUnbound() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.recs {
+		if r.Rec != nil && r.Rec.Net == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *approvalStore) hasBound() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.recs {
+		if r.Rec != nil && r.Rec.Net != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// unbound lists the key and action of every stored record without a network
+// tag, for the admin panel to re-sign (GET /api/approvals-unbound).
+func (s *approvalStore) unbound() []map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []map[string]string{}
+	for _, r := range s.recs {
+		if r.Rec != nil && r.Rec.Net == "" {
+			out = append(out, map[string]string{"pubkey": r.Rec.PubKey, "action": r.Rec.Action})
+		}
+	}
+	return out
 }
 
 func (s *approvalStore) put(pub [32]byte, e storedApproval) bool {
@@ -380,7 +469,7 @@ func (s *approvalStore) load(path string) {
 		if e.Rec == nil {
 			continue
 		}
-		pub, ok := verifyApproval(*e.Rec)
+		pub, ok := verifyApprovalFrom(*e.Rec, true)
 		if !ok {
 			continue
 		}
@@ -449,6 +538,9 @@ func gossipApprovals() {
 // selfApproved reports whether THIS node is admitted on the network (used by the
 // mobile UI to show a "waiting for approval" banner).
 func selfApproved() bool {
+	if ztActive() {
+		return ztCertValid(gKP.pub)
+	}
 	if !admissionRequired() {
 		return true
 	}

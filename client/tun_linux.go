@@ -102,6 +102,12 @@ func createAndConfigureTUN(cfg *ClientConfig) error {
 // reAddressTUN changes the overlay interface's IPv4 address live (no restart).
 // oldIP is informational on Linux; all existing v4 addresses are replaced.
 func reAddressTUN(oldIP, newCIDR string) error {
+	// A client sharing the host with another overlay client keeps a /32 and a
+	// source rule (multihome_linux.go); re-addressing it as a plain /24 would
+	// bring back the competing subnet route and leave the old rule behind.
+	if policy, err := reAddressOverlayPolicy(newCIDR); policy {
+		return err
+	}
 	link, err := netlink.LinkByName(tunName)
 	if err != nil {
 		return fmt.Errorf("find link: %w", err)
@@ -118,5 +124,7 @@ func reAddressTUN(oldIP, newCIDR string) error {
 	if err := netlink.AddrAdd(link, naddr); err != nil && err.Error() != "file exists" {
 		return fmt.Errorf("addr add: %w", err)
 	}
+	// A sibling client may have appeared since startup.
+	setupOverlayCoexistence(newCIDR)
 	return nil
 }

@@ -43,11 +43,16 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// The process may have run a different network before this one; drop that
 	// network's admin trust before anything here verifies a record (adminreset.go).
 	resetAdminTrustState()
+	if envTruthy(os.Getenv("ZERO_TRUST")) {
+		// Set by the bridge from the profile (a zero-trust join QR).
+		ztLocalRequired.Store(true)
+	}
 	applyRuntimeConfig(cfg)
 
 	// An admin-signed network name/PSK rotation (compromise recovery) overrides
 	// the config before we derive the info-hash or parse the PSK.
 	applyNetConfigFile(cfg)
+	setCurrentNetwork(cfg.NetworkName)
 
 	overlayCIDR = cfg.OverlayCIDR
 	pqEnabled = cfg.PostQuantum
@@ -67,6 +72,9 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// QR), so a peer can't seed a different one (adminpin.go).
 	applyAdminKeyPin("")
 	loadAdminPublicKey()
+	// Zero-trust records, before the other signed stores: any of those may
+	// be signed by a delegate (ztcore.go).
+	loadZTState()
 
 	if pf := os.Getenv("PROVISIONS_FILE"); pf != "" {
 		provisions.load(pf)
@@ -127,19 +135,30 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// Full-VPN outproxy: pick + track the fastest exit (a phone can't BE an exit).
 	initExit(cfg)
 	go exitSelectionLoop()
+	go routeProbeLoop()
 
 	passive := cfg.TrackerMode == "passive"
 
-	// DHT discovery, off unless the user turns it on in Settings. Keyed by the
-	// PSK-blinded network key, like the desktop default, so outsiders who guess
-	// the network name cannot enumerate members. Set up BEFORE the read loop
-	// below starts, because that loop reads gDHT from its own goroutine.
-	gRendezvousCred = cfg.RendezvousAuth
+	// Discovery: the app's Settings, then any admin-signed record for this
+	// phone or the whole network (discovery.go, nodeconfig.go). Records are
+	// loaded after the admin key and our own key, which verifying and
+	// targeting them need.
 	gDHT = nil
-	if cfg.DHT {
-		startDHT(udpConn, dhtKey(cfg.NetworkName, psk), port, kp, psk, stop)
-	} else {
-		log.Printf("[dht] disabled by configuration")
+	resetNodeConfigs()
+	setDiscoveryBase(cfg)
+	loadNodeConfigs()
+	recomputeDiscovery()
+
+	// DHT discovery, off unless Settings or an admin record turns it on. Keyed
+	// by the PSK-blinded network key, like the desktop default, so outsiders
+	// who guess the network name cannot enumerate members. Always created --
+	// idle, sending nothing, while off -- so a record that turns it on later
+	// takes effect without a reconnect. Set up BEFORE the read loop below
+	// starts, because that loop reads gDHT from its own goroutine.
+	dhtOn := discoveryNow().DHTOn
+	startDHT(udpConn, dhtKey(cfg.NetworkName, psk), port, kp, psk, dhtOn, stop)
+	if !dhtOn {
+		log.Printf("[dht] off (idle until switched on)")
 	}
 
 	// Decrypt path (UDP -> TUN)
@@ -232,6 +251,8 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			if dst != "" && isOverlayIPRevoked(dst) {
 				continue
 			}
+			// Zero trust: remember the flow so its replies come back (ztacl.go).
+			ztNoteEgress(ip)
 
 			// Full-VPN mode: internet-bound packets go to the fastest exit node.
 			if useExit && isInternetDst(dst) {
@@ -454,6 +475,8 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				gossipApprovals()
 				gossipNetConfig()
 				gossipPolicy()
+				gossipNodeConfigs()
+				gossipZT()
 			}
 		}
 	}()
@@ -489,7 +512,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	}()
 
 	announceAndConnect(loadTrackerList(cfg), infoHash, peerID, port, pub, kp, psk, passive)
-	announceRendezvous(cfg.RendezvousServers, infoHash, peerID, pub, kp, psk)
+	announceRendezvous(activeRendezvousServers(), infoHash, peerID, pub, kp, psk)
 	mu.Lock()
 	lastAnnounceTime = time.Now()
 	mu.Unlock()
@@ -563,7 +586,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				mu.Unlock()
 			}
 			announceAndConnect(loadTrackerList(cfg), infoHash, peerID, port, pubNow, kp, psk, passive)
-			announceRendezvous(cfg.RendezvousServers, infoHash, peerID, pubNow, kp, psk)
+			announceRendezvous(activeRendezvousServers(), infoHash, peerID, pubNow, kp, psk)
 			mu.Lock()
 			lastAnnounceTime = time.Now()
 			if pubNow != "" {
@@ -615,7 +638,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			}
 
 			announceAndConnect(subset, infoHash, peerID, port, pubNow, kp, psk, passive)
-			announceRendezvous(cfg.RendezvousServers, infoHash, peerID, pubNow, kp, psk)
+			announceRendezvous(activeRendezvousServers(), infoHash, peerID, pubNow, kp, psk)
 
 			mu.Lock()
 			if fullAnnounce {

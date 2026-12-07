@@ -105,6 +105,14 @@ type SignedNodeConfig struct {
 	IPv6          *bool  `json:"ipv6,omitempty"`
 	RefreshRoutes *int64 `json:"refresh_routes,omitempty"`
 
+	// Version-4 field (OVLYNODECFG4).
+	//
+	// RendezvousOn switches the rendezvous server off without forgetting it,
+	// the way TrackersOn does for trackers. Nil = unchanged (on by default).
+	// A node keeps at least one of trackers, the DHT and an active rendezvous
+	// server on whatever a record says (discovery.go).
+	RendezvousOn *bool `json:"rendezvous_on,omitempty"`
+
 	Epoch int64  `json:"epoch"`
 	Ts    int64  `json:"ts"`
 	Sig   string `json:"sig"`
@@ -158,6 +166,22 @@ func canonicalNodeConfig(c SignedNodeConfig) string {
 	// record keeps its exact signed string. It is a separately built, well
 	// formed string. Stripping the v2 fields from a v2 record (or adding them
 	// to a v1 one) changes the version and breaks the signature.
+	if c.RendezvousOn != nil {
+		// Version 4: everything v3 signs, plus RendezvousOn. Only used when
+		// the v4 field is present, so earlier records keep their exact string;
+		// a node too old to know v4 cannot verify such a record and ignores it.
+		return strings.Join([]string{"OVLYNODECFG4",
+			c.PubKey, b(c.DHT), b(c.UseRelays), b(c.PublicRelay), b(c.ExitNode),
+			trackers, b(c.TrackersOn), str(c.Rendezvous), str(c.RendezvousAuth),
+			str(c.Socks5Listen), str(c.Socks5User), str(c.Socks5Pass), b(c.Socks5OverlayOnly),
+			i(c.RelayUp), i(c.RelayDown), i(c.RelayQuota),
+			i(c.ExitUp), i(c.ExitDown), i(c.ExitQuota),
+			b(c.PublicExit), i(c.PublicExitUp), i(c.PublicExitDown), i(c.PublicExitQuota), i(c.PublicExitMaxClients),
+			b(c.IPv6), i(c.RefreshRoutes),
+			b(c.RendezvousOn),
+			fmt.Sprintf("%d", c.Epoch), fmt.Sprintf("%d", c.Ts),
+		}, "|")
+	}
 	if c.IPv6 != nil || c.RefreshRoutes != nil {
 		// Version 3: everything v2 signs, plus the v3 fields. Only used when a
 		// v3 field is present, so v1/v2 records keep their exact signed string.
@@ -310,11 +334,17 @@ func effectiveNodeConfig(self string) SignedNodeConfig {
 		if mine.TrackersOn != nil {
 			out.TrackersOn = mine.TrackersOn
 		}
-		if mine.Rendezvous != nil {
+		// A blank rendezvous URL or credential is "not set here", so a node's
+		// own record with an empty box still inherits the network-wide server
+		// (discovery.go explains why blank can no longer mean "off").
+		if mine.Rendezvous != nil && strings.TrimSpace(*mine.Rendezvous) != "" {
 			out.Rendezvous = mine.Rendezvous
 		}
-		if mine.RendezvousAuth != nil {
+		if mine.RendezvousAuth != nil && strings.TrimSpace(*mine.RendezvousAuth) != "" {
 			out.RendezvousAuth = mine.RendezvousAuth
+		}
+		if mine.RendezvousOn != nil {
+			out.RendezvousOn = mine.RendezvousOn
 		}
 		if mine.Socks5Listen != nil {
 			out.Socks5Listen = mine.Socks5Listen
@@ -436,6 +466,33 @@ func nodeConfigSnapshot(pubB64 string) map[string]any {
 	} else if pubB64 == selfPubB64() {
 		trackers = currentTrackers()
 	}
+	// The discovery switches get the same treatment: for THIS node with no
+	// record, show what it is running with -- its configured rendezvous server
+	// and credential included -- so the sheet opens prefilled, and an Apply
+	// (to this node or to every node) carries the working values instead of
+	// blanks. The credential is no more exposed than in the Join QR, which
+	// this authenticated dashboard already renders.
+	self := pubB64 == selfPubB64()
+	live := discoveryNow()
+	rendezvous, rendezvousAuth := "", ""
+	if eff.Rendezvous != nil {
+		rendezvous = strings.TrimSpace(*eff.Rendezvous)
+	}
+	if eff.RendezvousAuth != nil {
+		rendezvousAuth = strings.TrimSpace(*eff.RendezvousAuth)
+	}
+	if self && rendezvous == "" && len(live.RendezvousServers) > 0 {
+		rendezvous = live.RendezvousServers[0]
+	}
+	if self && rendezvousAuth == "" {
+		rendezvousAuth = live.RendezvousAuth
+	}
+	trackersOn := eff.TrackersOn == nil || *eff.TrackersOn
+	rendezvousOn := eff.RendezvousOn == nil || *eff.RendezvousOn
+	dhtOn := eff.DHT != nil && *eff.DHT
+	if self {
+		trackersOn, rendezvousOn, dhtOn = live.TrackersOn, live.RendezvousOn, live.DHTOn
+	}
 	deref := func(p *bool) bool { return p != nil && *p }
 	derefS := func(p *string) string {
 		if p == nil {
@@ -454,14 +511,21 @@ func nodeConfigSnapshot(pubB64 string) map[string]any {
 		"has_node_record":   hasOwn,
 		"has_network_wide":  hasWide,
 		"epoch":             eff.Epoch,
-		"dht":               deref(eff.DHT),
+		"dht":               dhtOn,
+		"has_dht":           eff.DHT != nil,
 		"use_public_relays": deref(eff.UseRelays),
 		"public_relay":      deref(eff.PublicRelay),
 		"exit_node":         deref(eff.ExitNode),
 		"trackers":          trackers,
-		"trackers_on":       eff.TrackersOn == nil || *eff.TrackersOn,
-		"rendezvous":        derefS(eff.Rendezvous),
-		"rendezvous_auth":   derefS(eff.RendezvousAuth),
+		"trackers_on":       trackersOn,
+		"rendezvous":        rendezvous,
+		"rendezvous_auth":   rendezvousAuth,
+		"rendezvous_on":     rendezvousOn,
+		// Whether a record SETS rendezvous_on. The panel sends the switch only
+		// when it changes or a record already carries it, so a panel that never
+		// touches it does not turn every record into one older nodes cannot
+		// verify (see OVLYNODECFG4).
+		"has_rendezvous_on": eff.RendezvousOn != nil,
 		"socks5_listen":     derefS(eff.Socks5Listen),
 		"socks5_user":       derefS(eff.Socks5User),
 		// The password is NOT returned. A dashboard that can read it back is a
@@ -522,9 +586,13 @@ func recomputeSelfNodeConfig() {
 func applyNodeConfigLive(c SignedNodeConfig, source string) {
 	var changed []string
 
-	if c.DHT != nil {
-		setDHTEnabled(*c.DHT)
-		changed = append(changed, fmt.Sprintf("dht=%v", *c.DHT))
+	// Discovery (DHT, trackers on/off, rendezvous) is merged with this node's
+	// own settings and config in discovery.go, which also keeps at least one
+	// method on. Nothing here writes it anywhere: the record IS the setting,
+	// persisted in nodeconfig.json and re-read at every recompute.
+	if c.DHT != nil || c.TrackersOn != nil || c.Rendezvous != nil || c.RendezvousAuth != nil || c.RendezvousOn != nil {
+		recomputeDiscovery()
+		changed = append(changed, "discovery: "+discoveryNow().summary())
 	}
 	if c.UseRelays != nil && gRelayClient != nil {
 		gRelayClient.SetEnabled(*c.UseRelays)
@@ -547,25 +615,6 @@ func applyNodeConfigLive(c SignedNodeConfig, source string) {
 			changed = append(changed, fmt.Sprintf("ipv6=%v(applies on restart)", *c.IPv6))
 		} else {
 			changed = append(changed, fmt.Sprintf("ipv6=%v", *c.IPv6))
-		}
-	}
-	if c.TrackersOn != nil {
-		setTrackersEnabled(*c.TrackersOn)
-		changed = append(changed, fmt.Sprintf("trackers_on=%v", *c.TrackersOn))
-	}
-	if c.Rendezvous != nil {
-		auth := ""
-		if c.RendezvousAuth != nil {
-			auth = *c.RendezvousAuth
-		}
-		list := []string{}
-		if strings.TrimSpace(*c.Rendezvous) != "" {
-			list = []string{strings.TrimSpace(*c.Rendezvous)}
-		}
-		if err := saveNodeRendezvous(list, auth); err != nil {
-			log.Printf("[nodecfg] could not save rendezvous settings: %v", err)
-		} else {
-			changed = append(changed, "rendezvous="+*c.Rendezvous)
 		}
 	}
 
@@ -698,4 +747,12 @@ func publicExitLiveFor(pubB64 string) map[string]any {
 	st := publicExitStatus()
 	return map[string]any{"enabled": st.Enabled, "error": st.Error, "prerequisite": st.Prerequisite,
 		"clients": st.Clients}
+}
+
+// storedNodeConfig returns the record stored for pubB64 ("" = network-wide).
+func storedNodeConfig(pubB64 string) (SignedNodeConfig, bool) {
+	nodeCfgMu.Lock()
+	defer nodeCfgMu.Unlock()
+	c, ok := nodeConfigs[pubB64]
+	return c, ok
 }

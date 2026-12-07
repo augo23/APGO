@@ -27,14 +27,13 @@ import (
 // that peer's static public key when no announced mapping is known yet.
 var overlayCIDR string
 
-// gNetworkName / gPSKString / gRendezvous hold the join details (set in main())
+// gNetworkName / gPSKString hold the join details (set in main())
 // so the admin panel can build a "join QR" over the local control socket. The
 // PSK is only exposed on the localhost/unix control socket, gated by the admin
 // login on the dashboard side.
 var (
 	gNetworkName string
 	gPSKString   string
-	gRendezvous  []string
 	// gCipherName is the canonical transport-cipher name ("chacha"/"aesgcm"),
 	// included in join info so a scanned QR configures matching crypto — a
 	// cipher mismatch fails every handshake with only a silent MAC error.
@@ -133,9 +132,14 @@ type SessionInfo struct {
 	// the LAN wire (rule 4). Both reported established=true, relayed=false.
 	//
 	// One of: "lan", "direct", "wan", "relay", "unknown".
-	Path         string `json:"path"`
-	SinceUnix    int64  `json:"since_unix"`     // when the session was created
-	LastSeenUnix int64  `json:"last_seen_unix"` // last inbound activity
+	Path string `json:"path"`
+	// RouteRTTMs is the measured round trip over the route shown (Remote),
+	// when this peer has several routes (routeprobe.go); 0 = not measured.
+	RouteRTTMs int64 `json:"route_rtt_ms,omitempty"`
+	// Routes is how many established routes this peer has (1 when omitted).
+	Routes       int   `json:"routes,omitempty"`
+	SinceUnix    int64 `json:"since_unix"`     // when the session was created
+	LastSeenUnix int64 `json:"last_seen_unix"` // last inbound activity
 
 	// Traffic is the per-peer byte accounting (peerstats.go): lifetime totals
 	// and the current smoothed rate in each direction. Present on every row
@@ -269,6 +273,13 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	// out (netconfig.go).
 	peerAdmitted := mayReceiveAdminSecrets(s.peerStatic)
 	send(buildAdminSeed())
+	// Zero-trust records first: delegations must arrive before the records
+	// their delegates signed, and a new device needs its certificate before
+	// an enforcing peer will carry anything else for it.
+	peerKey := s.peerStatic
+	for _, f := range ztFramesFor(&peerKey) {
+		send(f)
+	}
 	if peerAdmitted {
 		send(buildSealedKeyFrame())
 	}
@@ -372,9 +383,10 @@ func stripMask(cidr string) string {
 // (which takes other locks) is done afterward on copied data.
 func (t *SessionTable) Snapshot() []SessionInfo {
 	type raw struct {
-		info SessionInfo
-		addr *net.UDPAddr
-		key  [32]byte
+		info   SessionInfo
+		addr   *net.UDPAddr
+		key    [32]byte
+		routed bool // an overlay IP routes here: this route carries traffic
 	}
 
 	t.mu.RLock()
@@ -397,6 +409,13 @@ func (t *SessionTable) Snapshot() []SessionInfo {
 		raws = append(raws, raw{info: info, addr: s.addr, key: s.peerStatic})
 	}
 	t.mu.RUnlock()
+	routes := map[[32]byte]int{}
+	for i := range raws {
+		raws[i].routed = ipLearning.RoutesVia(raws[i].addr)
+		if raws[i].key != ([32]byte{}) && raws[i].info.Established {
+			routes[raws[i].key]++
+		}
+	}
 
 	// Collapse same-key entries: multiple sessions to one device are ROUTES
 	// (LAN primary + WAN standby kept warm for roaming failover) — one
@@ -418,6 +437,9 @@ func (t *SessionTable) Snapshot() []SessionInfo {
 		switch {
 		case a.info.Established != b.info.Established:
 			better = a.info.Established
+		case a.routed != b.routed:
+			// The route traffic actually takes (ip_learning, routeprobe.go).
+			better = a.routed
 		case routeClass(a.addr) != routeClass(b.addr):
 			// Ranked by route class rather than a plain private/public test,
 			// so the row shown for a device is its LAN session if it has one,
@@ -446,6 +468,10 @@ func (t *SessionTable) Snapshot() []SessionInfo {
 	out := make([]SessionInfo, 0, len(raws))
 	for _, r := range raws {
 		info := r.info
+		if n := routes[r.key]; n > 1 {
+			info.Routes = n
+			info.RouteRTTMs = t.routeRTTFor(r.addr).Milliseconds()
+		}
 		// Prefer the peer's own announced overlay IP (authoritative, updates on
 		// re-address); then the routing table; then an ADMIN-ASSIGNED address
 		// from a provision (for peers whose keepalives haven't reached us yet but
@@ -1202,12 +1228,17 @@ func startControlServer(socketPath string) {
 			// network HAS an admin key), even if the encrypted blob for signing
 			// hasn't synced here yet.
 			"admin_trusted": adminKeySet(),
+			// Tag admin-signed records carry for this network (netbind.go).
+			"network_tag": currentNetworkTag(),
 			// Fingerprint of the trusted admin key, and the configured pin (if
 			// any). Operators copy the fingerprint into admin_key_fp /
 			// ADMIN_KEY_FP on nodes that don't join by QR.
 			"admin_key_fp":        trustedAdminKeyFP(),
 			"admin_key_pinned":    adminKeyPinned() != "",
 			"admin_key_fp_pinned": adminKeyPinned(),
+			"zero_trust":          ztActive(),
+			"zero_trust_required": ztRequired(),
+			"self_cert_valid":     ztCertValid(gKP.pub),
 			// Admission control: whether the network gates new devices, and whether
 			// THIS node has been approved (used by the mobile "pending" banner).
 			"admission_required": admissionRequired(),
@@ -1442,6 +1473,12 @@ func startControlServer(socketPath string) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "exit_node": amExit})
 	})
 
+	// Approvals still lacking a network tag, for the admin panel to re-sign
+	// (netbind.go): key and action only.
+	mux.HandleFunc("/api/approvals-unbound", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, approvals.unbound())
+	})
+
 	// Admin-signed device approval (admission control): verify, apply, gossip now.
 	mux.HandleFunc("/api/approve-signed", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -1528,8 +1565,8 @@ func startControlServer(socketPath string) {
 	mux.HandleFunc("/api/node-config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			pub := r.URL.Query().Get("pubkey")
-			if pub == "" {
-				pub = selfPubB64() // no target = this node
+			if pub == "" && r.URL.Query().Get("scope") != "network" {
+				pub = selfPubB64() // no target = this node; scope=network = the network-wide record
 			}
 			out := nodeConfigSnapshot(pub)
 			// Live status for THIS node only: a remote node's running state
@@ -1542,6 +1579,7 @@ func startControlServer(socketPath string) {
 					"public_relay": publicRelayStatusSnapshot(),
 					"relay_client": relayClientStatusSnapshot(),
 					"exit":         exitLimitStatus(),
+					"discovery":    discoveryStatus(),
 				}
 			}
 			writeJSON(w, http.StatusOK, out)
@@ -1565,6 +1603,22 @@ func startControlServer(socketPath string) {
 			"ok":     true,
 			"config": nodeConfigSnapshot(c.PubKey),
 		})
+	})
+
+	// /api/node-config-record?pubkey=<key or empty for network-wide> returns
+	// the stored signed record as-is (404 if there is none). An admin panel
+	// reads it before signing a change that touches only SOME fields -- the
+	// network-wide discovery switches, say -- and carries the rest over, so
+	// changing discovery for every node does not also reset every node's
+	// relay, exit and proxy settings. Served only on the local control socket,
+	// like the rest of this API.
+	mux.HandleFunc("/api/node-config-record", func(w http.ResponseWriter, r *http.Request) {
+		c, ok := storedNodeConfig(r.URL.Query().Get("pubkey"))
+		if !ok {
+			http.Error(w, "no record", http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, c)
 	})
 
 	// Generate a fresh random PSK ("base64:<32 bytes>") for the admin UI.
@@ -1622,16 +1676,22 @@ func startControlServer(socketPath string) {
 			// Pin for the network admin key. A device that joins with it
 			// refuses any other admin key a peer tries to seed (adminpin.go);
 			// without it, the first key it hears wins.
-			"admin_key_fp":       trustedAdminKeyFP(),
-			"network_name":       gNetworkName,
-			"psk":                gPSKString,
-			"overlay_cidr":       overlayCIDR,
-			"rendezvous_servers": gRendezvous,
+			"admin_key_fp": trustedAdminKeyFP(),
+			// A device joining a zero-trust network applies its rules from
+			// the first packet (no trust-on-first-use) — ztcore.go.
+			"zero_trust":   ztRequired(),
+			"network_name": gNetworkName,
+			"psk":          gPSKString,
+			"overlay_cidr": overlayCIDR,
+			// The servers this node is USING: none when its rendezvous is
+			// switched off, so a QR from such a node does not point new
+			// devices at a server the network has stopped using.
+			"rendezvous_servers": joinRendezvousServers(),
 			// The rendezvous credential travels with the join details so a
 			// phone that scans the QR can actually USE the server. It is no
 			// more sensitive than the PSK sitting next to it, and this page
 			// is already admin-authenticated.
-			"rendezvous_auth": gRendezvousCred,
+			"rendezvous_auth": joinRendezvousCredential(),
 			// Top trackers so a scanned phone uses this network's discovery
 			// (incl. any private tracker) instead of only its compiled-in
 			// defaults. Capped so the QR stays small enough to scan.
@@ -1848,6 +1908,40 @@ func startControlServer(socketPath string) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "changed": true})
 	})
 
+	// Zero-trust status and record submission (ztcore.go). GET returns the
+	// mode, access rules, certificates and delegations this node holds; POST
+	// {"kind": "delegation"|"cert"|"mode"|"acl", "record": {...}} verifies a
+	// signed record against the admin key, stores it and floods it. Only
+	// signed records are accepted, so this socket grants no authority by
+	// itself.
+	mux.HandleFunc("/api/zt", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, ztStatus())
+		case http.MethodPost:
+			var req struct {
+				Kind   string          `json:"kind"`
+				Record json.RawMessage `json:"record"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || len(req.Record) == 0 {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			kind, ok := ztKindByName(req.Kind)
+			if !ok {
+				http.Error(w, "unknown kind (use delegation, cert, mode or acl)", http.StatusBadRequest)
+				return
+			}
+			if err := submitZTRecord(kind, req.Record); err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)
+		}
+	})
+
 	// Store/serve the password-encrypted admin key blob. The admin panel POSTs it
 	// on create/password-change (distributing it network-wide); any node's admin
 	// panel GETs it to sign with the admin password.
@@ -1933,24 +2027,34 @@ func startControlServer(socketPath string) {
 	// Per-node IPv6 transport toggle. Persists a local override (survives
 	// restarts) and reports whether a restart is needed to apply it (changing
 	// IPv6 re-binds the UDP socket, so it takes effect on the next start).
-	// Rendezvous discovery config (servers + credential). Lets the admin panel
-	// on a CONTAINERIZED node — where there is no desktop Settings window —
-	// point the node at a discovery server without editing YAML and
-	// redeploying. Persisted to node settings; applies on restart.
+	// Rendezvous discovery config (servers, credential, on/off). Lets the admin
+	// panel on a CONTAINERIZED node -- where there is no desktop Settings
+	// window -- point the node at a discovery server, or switch it off,
+	// without editing YAML and redeploying. Persisted to node settings and
+	// applied live (discovery.go).
+	//
+	// GET never returns the credential, only whether one is set, its scheme
+	// and (for username/password) the username.
+	//
+	// POST fields, all optional:
+	//   servers     []string  replaces the list; empty = back to config/env
+	//   enabled     bool      the on/off switch
+	//   user, pass  string    a new credential (see below)
+	//   clear_auth  bool      drop the panel-set credential (back to config/env)
+	//
+	// A blank password KEEPS the current credential when the username is
+	// blank or unchanged. Before this, saving the form without retyping the
+	// password turned "user:pass" into the bare "user" -- which is then sent
+	// as a Bearer token and refused with 401 -- and an empty username box
+	// silently erased a configured token.
 	mux.HandleFunc("/api/rendezvous-config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			// Never echo the credential back — the panel shows whether one is
-			// set, not what it is (same rule as every password field here).
-			writeJSON(w, http.StatusOK, map[string]any{
-				"servers":  gRendezvous,
-				"auth_set": gRendezvousCred != "",
-				"auth_user": func() string {
-					if u, _, ok := strings.Cut(gRendezvousCred, ":"); ok {
-						return u
-					}
-					return ""
-				}(),
-			})
+			st := discoveryStatus()
+			st["servers"] = st["rendezvous_servers"]
+			st["enabled"] = st["rendezvous_on"]
+			st["auth_set"] = st["rendezvous_auth_set"]
+			st["auth_user"] = st["rendezvous_auth_user"]
+			writeJSON(w, http.StatusOK, st)
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -1958,45 +2062,74 @@ func startControlServer(socketPath string) {
 			return
 		}
 		var req struct {
-			Servers []string `json:"servers"`
-			User    string   `json:"user"`
-			Pass    string   `json:"pass"`
+			Servers   *[]string `json:"servers"`
+			Enabled   *bool     `json:"enabled"`
+			User      string    `json:"user"`
+			Pass      string    `json:"pass"`
+			ClearAuth bool      `json:"clear_auth"`
+			// Kind is the sign-in the panel's selector chose: "basic"
+			// (username + password) or "token". "" = an older panel; the
+			// boxes are then read as before.
+			Kind string `json:"kind"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		clean := make([]string, 0, len(req.Servers))
-		for _, s := range req.Servers {
-			s = strings.TrimSpace(s)
-			if s == "" {
-				continue
+		var servers *[]string
+		if req.Servers != nil {
+			clean := []string{}
+			for _, s := range *req.Servers {
+				s = strings.TrimSpace(s)
+				if s == "" {
+					continue
+				}
+				if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+					http.Error(w, "rendezvous URLs must start with http:// or https://", http.StatusBadRequest)
+					return
+				}
+				clean = append(clean, s)
 			}
-			if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
-				http.Error(w, "rendezvous URLs must start with http:// or https://", http.StatusBadRequest)
-				return
-			}
-			clean = append(clean, s)
+			servers = &clean
 		}
-		// Recombine into the single credential string the client uses.
-		auth := ""
-		if u := strings.TrimSpace(req.User); u != "" {
-			if p := strings.TrimSpace(req.Pass); p != "" {
-				auth = u + ":" + p
-			} else {
-				auth = u
-			}
+		if err := checkCredentialKind(req.Kind, rendezvousCredential(), req.User, &req.Pass, req.ClearAuth); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		if err := saveNodeRendezvous(clean, auth); err != nil {
+		auth, err := resolveRendezvousCredential(rendezvousCredential(), req.User, req.Pass, req.ClearAuth)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		// Refuse, rather than accept a save that the rule would undo.
+		proposed := loadNodeSettings()
+		if servers != nil {
+			proposed.RendezvousServers = servers
+		}
+		if auth != nil {
+			proposed.RendezvousAuth = auth
+		}
+		if req.Enabled != nil {
+			proposed.RendezvousOn = req.Enabled
+		}
+		if empty, why := discoveryWouldBeEmpty(proposed); empty {
+			http.Error(w, "not saved: "+why+". Turn on trackers or the DHT first (Discovery & relays).", http.StatusConflict)
+			return
+		}
+		if err := saveNodeRendezvous(servers, auth, req.Enabled); err != nil {
 			http.Error(w, "no persistent settings path configured on this node (set NODE_SETTINGS_FILE)", http.StatusBadRequest)
 			return
 		}
-		// Apply the credential live; the server LIST is read at announce time
-		// from cfg, so a restart is what makes new servers take effect.
-		gRendezvousCred = auth
-		log.Printf("[admin] rendezvous config updated — %d server(s), credential set=%v (restart to apply servers)",
-			len(clean), auth != "")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "servers": clean, "auth_set": auth != ""})
+		recomputeDiscovery()
+		st := discoveryStatus()
+		log.Printf("[admin] rendezvous settings updated — %s", discoveryNow().summary())
+		st["ok"] = true
+		st["servers"] = st["rendezvous_servers"]
+		st["enabled"] = st["rendezvous_on"]
+		st["auth_set"] = st["rendezvous_auth_set"]
+		st["auth_user"] = st["rendezvous_auth_user"]
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	// /api/discovery reports the DHT and both relay halves in one call, and
@@ -2010,6 +2143,7 @@ func startControlServer(socketPath string) {
 				"dht":          dhtStatusSnapshot(gDHTKey),
 				"public_relay": publicRelayStatusSnapshot(),
 				"relay_client": relayClientStatusSnapshot(),
+				"discovery":    discoveryStatus(),
 			})
 			return
 		}
@@ -2021,6 +2155,9 @@ func startControlServer(socketPath string) {
 			DHT         bool `json:"dht"`
 			UseRelays   bool `json:"use_public_relays"`
 			PublicRelay bool `json:"public_relay"`
+			// Public-tracker announces. Optional: a panel that predates the
+			// switch leaves it as it is.
+			TrackersOn *bool `json:"trackers_on"`
 			// Human strings, as typed into the panel: "5MB", "20mbit",
 			// "200GB", "unlimited".
 			UpLimit   string `json:"up_limit"`
@@ -2045,6 +2182,23 @@ func startControlServer(socketPath string) {
 				http.StatusBadRequest)
 			return
 		}
+		// Refuse, rather than accept a save that the at-least-one-discovery-
+		// method rule would undo (discovery.go).
+		proposed := loadNodeSettings()
+		proposed.DHT = &req.DHT
+		if req.TrackersOn != nil {
+			proposed.TrackersOn = req.TrackersOn
+		}
+		if empty, why := discoveryWouldBeEmpty(proposed); empty {
+			http.Error(w, "not saved: "+why+". Keep trackers or the DHT on, or switch on a rendezvous server first.", http.StatusConflict)
+			return
+		}
+		if req.TrackersOn != nil {
+			if err := saveNodeTrackersOn(*req.TrackersOn); err != nil {
+				http.Error(w, "no persistent settings path configured on this node (set NODE_SETTINGS_FILE)", http.StatusBadRequest)
+				return
+			}
+		}
 		if err := saveNodeRelaySettings(req.DHT, req.UseRelays, req.PublicRelay, up, down, quota); err != nil {
 			http.Error(w, "no persistent settings path configured on this node (set NODE_SETTINGS_FILE)", http.StatusBadRequest)
 			return
@@ -2056,6 +2210,7 @@ func startControlServer(socketPath string) {
 			"dht":          dhtStatusSnapshot(gDHTKey),
 			"public_relay": publicRelayStatusSnapshot(),
 			"relay_client": relayClientStatusSnapshot(),
+			"discovery":    discoveryStatus(),
 		})
 	})
 

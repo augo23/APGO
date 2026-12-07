@@ -63,3 +63,116 @@ func TestSettingsPageHasTabsAndNoFullVPN(t *testing.T) {
 		}
 	}
 }
+
+// The tracker and rendezvous switches save as explicit choices, and a save
+// that would leave no way to find the other devices is refused.
+func TestSettingsDiscoverySwitches(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	c := blankConfig()
+	c.NetworkName = "home"
+	c.PSK = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	if err := saveConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	post := func(form url.Values) error {
+		r := httptest.NewRequest("POST", "/settings", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		_, err := saveSettingsForm(r)
+		return err
+	}
+	base := func() url.Values {
+		return url.Values{"network_name": {"home"}, "psk": {c.PSK}, "discovery_switches": {"1"}}
+	}
+
+	// Rendezvous only: trackers and DHT off, a server and credential set.
+	f := base()
+	f.Set("rendezvous_enabled", "on")
+	f.Set("rendezvous", "https://rv.example.net")
+	f.Set("rendezvous_user", "u")
+	f.Set("rendezvous_pass", "p")
+	if err := post(f); err != nil {
+		t.Fatalf("rendezvous-only save refused: %v", err)
+	}
+	got := loadConfig()
+	if got.TrackersEnabled == nil || *got.TrackersEnabled || got.RendezvousEnabled == nil || !*got.RendezvousEnabled {
+		t.Fatalf("switches not saved as explicit choices: trackers=%v rendezvous=%v", got.TrackersEnabled, got.RendezvousEnabled)
+	}
+	if got.DHT == nil || *got.DHT {
+		t.Fatalf("dht should be saved off: %v", got.DHT)
+	}
+
+	// Everything off: refused, and nothing saved.
+	f = base()
+	f.Set("rendezvous", "https://rv.example.net")
+	if err := post(f); err == nil {
+		t.Fatal("save with trackers, DHT and rendezvous all off was accepted")
+	}
+	if got := loadConfig(); got.RendezvousEnabled == nil || !*got.RendezvousEnabled {
+		t.Fatal("a refused save still changed the saved config")
+	}
+
+	// Rendezvous on but no server: also refused.
+	f = base()
+	f.Set("rendezvous_enabled", "on")
+	if err := post(f); err == nil {
+		t.Fatal("rendezvous-only save without a server address was accepted")
+	}
+
+	// Rendezvous off, DHT on: fine.
+	f = base()
+	f.Set("dht", "on")
+	f.Set("rendezvous", "https://rv.example.net")
+	if err := post(f); err != nil {
+		t.Fatalf("DHT-only save refused: %v", err)
+	}
+
+	// A form without the marker (rendered by an older build) leaves the
+	// switches alone instead of reading them as off.
+	f = url.Values{"network_name": {"home"}, "psk": {c.PSK}, "dht": {"on"}}
+	if err := post(f); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfig(); got.RendezvousEnabled == nil || *got.RendezvousEnabled {
+		t.Fatalf("marker-less form changed the rendezvous switch: %v", got.RendezvousEnabled)
+	}
+}
+
+func TestSettingsPageRendersDiscoverySwitches(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	c := blankConfig()
+	page := settingsPage(c)
+	for _, want := range []string{`name="trackers_enabled" id="trackers_enabled" checked`, `name="rendezvous_enabled" id="rendezvous_enabled" checked`, `name="discovery_switches"`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("unset switches should render ticked (client default on); missing %s", want)
+		}
+	}
+	off := false
+	c.TrackersEnabled, c.RendezvousEnabled = &off, &off
+	page = settingsPage(c)
+	if strings.Contains(page, `id="trackers_enabled" checked`) || strings.Contains(page, `id="rendezvous_enabled" checked`) {
+		t.Error("switches saved off still render ticked")
+	}
+}
+
+func TestRendezvousAuthFromForm(t *testing.T) {
+	for _, c := range []struct {
+		kind, user, pass, token, want string
+		bad                           bool
+	}{
+		{"basic", "alice", "pw:x", "", "alice:pw:x", false},
+		{"basic", "", "", "leftover", "", false}, // the hidden token box is ignored
+		{"basic", "alice", "", "", "", true},
+		{"basic", "", "pw", "", "", true},
+		{"basic", "a:b", "pw", "", "", true},
+		{"token", "alice", "pw", "tok", "tok", false}, // the hidden basic boxes are ignored
+		{"token", "", "", "", "", false},
+		{"token", "", "", "a:b", "", true},
+		{"", "tok", "", "", "tok", false}, // a form from before the selector
+		{"", "alice", "pw", "", "alice:pw", false},
+	} {
+		got, err := rendezvousAuthFromForm(c.kind, c.user, c.pass, c.token)
+		if (err != nil) != c.bad || got != c.want {
+			t.Errorf("%+v: got %q err=%v", c, got, err)
+		}
+	}
+}

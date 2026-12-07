@@ -36,4 +36,7 @@ func resetAdminTrustState() {
 	provisions.addrSeq = map[string]int64{}
 	provisions.path = ""
 	provisions.mu.Unlock()
+
+	resetNodeConfigs()
+	resetZTState()
 }

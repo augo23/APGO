@@ -43,7 +43,7 @@ func doConnect() {
 		notify("Connect failed: " + err.Error())
 		return
 	}
-	script := prepareSysDirPS() + writeSysFilePS(connectLauncherPath(), bat) +
+	script := prepareSysDirPS() + trustDirPS(c) + writeSysFilePS(connectLauncherPath(), bat) +
 		"Start-Process -FilePath " + psQuote(system32("cmd.exe")) + " -ArgumentList '/c', ('\"' + " + psQuote(connectLauncherPath()) + " + '\"') -WindowStyle Hidden\n"
 	if bootStartEnabled() {
 		// Migrate a boot task left by an older version (it ran a batch in the
@@ -130,6 +130,10 @@ func clientLaunchBatch(c mConfig) (string, error) {
 	if c.AdminPublicKey != "" {
 		vars = append(vars, [2]string{"ADMIN_PUBLIC_KEY", c.AdminPublicKey})
 	}
+	// Zero trust: run with the protected trust directory (trustdir.go).
+	if _, ok := trustEnrollment(c); ok {
+		vars = append(vars, [2]string{"APGO_TRUST_DIR", trustDirPath()})
+	}
 	var b strings.Builder
 	b.WriteString("@echo off\r\n")
 	for _, kv := range vars {
@@ -168,6 +172,21 @@ func prepareSysDirPS() string {
 		"  if (Test-Path -LiteralPath $s) { Copy-Item -LiteralPath $s -Destination (Join-Path $bin $f) -Force }\n" +
 		"}\n" +
 		"if (-not (Test-Path -LiteralPath " + psQuote(installedClient()) + ")) { throw 'overlay-client.exe not found next to APGO.exe' }\n"
+}
+
+// trustDirPS returns elevated PowerShell that creates the trust directory
+// (it inherits the system dir's SYSTEM/Administrators-only write ACL) and
+// writes the admin-key pin if it has none. Run after prepareSysDirPS.
+func trustDirPS(c mConfig) string {
+	pin, ok := trustEnrollment(c)
+	if !ok {
+		return ""
+	}
+	t := trustDirPath()
+	f := filepath.Join(t, "admin_key_fp")
+	return "New-Item -ItemType Directory -Force -Path " + psQuote(t) + " | Out-Null\n" +
+		"if (-not (Test-Path -LiteralPath " + psQuote(f) + ") -or (Get-Item -LiteralPath " + psQuote(f) + ").Length -eq 0) {\n  " +
+		writeSysFilePS(f, pin+"\n") + "}\n"
 }
 
 // writeSysFilePS writes content to path from INSIDE the elevated script. The

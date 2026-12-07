@@ -197,12 +197,20 @@ func handleExitPong(raddr *net.UDPAddr, ts []byte) {
 	if len(ts) < 8 {
 		return
 	}
-	sent := int64(binary.BigEndian.Uint64(ts[:8]))
-	rtt := (time.Now().UnixNano() - sent) / int64(time.Millisecond)
+	raw := binary.BigEndian.Uint64(ts[:8])
 	s := GlobalSessions.GetByAddr(raddr)
 	if s == nil {
 		return
 	}
+	if raw&routeProbeFlag != 0 {
+		// A route probe (routeprobe.go): it measures one ADDRESS of the peer,
+		// not the peer, so it must not feed exit selection.
+		noteRouteRTT(s, raddr, int64(raw&^routeProbeFlag))
+		return
+	}
+	sent := int64(raw)
+	rtt := (time.Now().UnixNano() - sent) / int64(time.Millisecond)
+	noteRouteRTT(s, raddr, sent)
 	exitMu.Lock()
 	if e := exitCandidates[s.peerStatic]; e != nil {
 		e.rttMs = rtt

@@ -70,7 +70,17 @@ func startAdminServer() {
 	})
 	mux.HandleFunc("/adminkey", requirePage(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, adminKeyPageHTML())
+		msg := ""
+		if r.Method == http.MethodPost {
+			// Bind another network's key file to this one (adminkeybind.go).
+			_ = r.ParseForm()
+			if err := bindForeignAdminKey(r.FormValue("bind_password")); err != nil {
+				msg = err.Error()
+			} else {
+				msg = "Admin key bound to this network and distributed to your devices."
+			}
+		}
+		fmt.Fprint(w, adminKeyPageHTML(msg))
 	}))
 	mux.HandleFunc("/qr", requirePage(handleQRPage))
 	mux.HandleFunc("/network", requirePage(func(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +92,7 @@ func startAdminServer() {
 		fmt.Fprint(w, trackersPageHTML())
 	}))
 	mux.HandleFunc("/api/approve", apiAuth(handleAdminApprove))
+	registerZT(mux)
 	mux.HandleFunc("/api/network", apiAuth(handleAdminNetwork))
 	mux.HandleFunc("/api/trackers", apiAuth(handleAdminTrackers))
 	mux.HandleFunc("/api/policy", apiAuth(handleAdminPolicy))
@@ -161,6 +172,7 @@ func startAdminServer() {
 	// the switch / exit picker (fullvpn.go).
 	mux.HandleFunc("/api/full-vpn", apiAuth(handlePanelFullVPN))
 	mux.HandleFunc("/api/node-config-get", apiAuth(handleAdminNodeConfigGet))
+	mux.HandleFunc("/api/discovery-network", apiAuth(handleDiscoveryNetwork))
 	registerMultinetPanel(mux)
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
@@ -494,12 +506,12 @@ func handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if adminKeyAvailable() {
+	if canSignAdmin() {
 		if req.PubKey == "" {
 			http.Error(w, "peer public key required", http.StatusBadRequest)
 			return
 		}
-		if req.Password == "" {
+		if req.Password == "" && passwordNeeded(false) {
 			http.Error(w, "admin password required", http.StatusUnauthorized)
 			return
 		}
@@ -551,11 +563,11 @@ func handleAdminProvision(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "peer public key required", http.StatusBadRequest)
 		return
 	}
-	if !adminKeyAvailable() {
+	if !canSignAdmin() {
 		http.Error(w, "No network admin key exists yet. Create one in Settings.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" {
+	if req.Password == "" && passwordNeeded(false) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
@@ -631,10 +643,20 @@ func ctlDo(method, path string, body []byte) (int, []byte, error) {
 
 // --- admin key page ------------------------------------------------------
 
-func adminKeyPageHTML() string {
+func adminKeyPageHTML(msg string) string {
 	pub := adminPublicKeyB64()
 	body := `<p>No admin key is set up on this Mac yet. Use the menu-bar item
 	<b>Set up admin key…</b> to create one.</p>`
+	if foreignAdminKeyFile() {
+		body += `<p>The admin key file on this computer belongs to a different
+		network, so it is not used here. Creating a key moves it aside (it is
+		kept). To use it on this network instead, enter its password:</p>
+		<form method="POST" autocomplete="off"><input name="bind_password" type="password">
+		<button type="submit">Use the existing key on this network</button></form>`
+	}
+	if msg != "" {
+		body = `<p><b>` + htmlEsc(msg) + `</b></p>` + body
+	}
 	if pub != "" {
 		body = `<p>Put this on <b>every</b> node (same value everywhere, like the PSK)
 		as <code>ADMIN_PUBLIC_KEY</code>, then reconnect, to enable network-wide

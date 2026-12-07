@@ -144,23 +144,24 @@ func decryptSeed(akf adminKeyFile, password string) ([]byte, error) {
 
 // signApproval produces an admin-signed approval (or denial) for a device's
 // static key. Byte-for-byte identical to the desktop signer.
+//
+// A certified admin device (ztmobile.go) signs with its delegate key and
+// needs no password.
 func signApproval(password, targetPubB64, action string) (SignedApproval, error) {
-	akf, ok := currentAdminKeyFile()
-	if !ok {
-		return SignedApproval{}, errors.New("this device does not hold the network admin key yet")
-	}
-	seed, err := decryptSeed(akf, password)
-	if err != nil {
-		return SignedApproval{}, errWrongPassword
-	}
 	seq := time.Now().UnixNano()
 	ts := time.Now().Unix()
-	sig := adminSignWithSeed(seed, []byte(canonicalApproval(action, targetPubB64, seq, ts)))
-	zero(seed)
-	return SignedApproval{
-		Action: action, PubKey: targetPubB64, Seq: seq, Ts: ts,
-		Sig: base64.StdEncoding.EncodeToString(sig),
-	}, nil
+	// Bound to this network (netbind.go), so it cannot be replayed into
+	// another network that shares the admin key.
+	net := currentNetworkTag()
+	msg := canonicalApprovalNet(net, action, targetPubB64, seq, ts)
+	if net == "" {
+		msg = canonicalApproval(action, targetPubB64, seq, ts)
+	}
+	sig, err := adminSignAny(password, []byte(msg))
+	if err != nil {
+		return SignedApproval{}, err
+	}
+	return SignedApproval{Action: action, PubKey: targetPubB64, Seq: seq, Ts: ts, Sig: sig, Net: net}, nil
 }
 
 // applyAndGossipApproval applies a signed approval locally and floods it to

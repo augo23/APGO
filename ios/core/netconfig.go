@@ -56,6 +56,9 @@ func applyNetConfigFile(cfg *ClientConfig) {
 	if json.Unmarshal(data, &nc) != nil || nc.NetworkName == "" || nc.PSK == "" {
 		return
 	}
+	if cfg.NetworkName != "" && cfg.NetworkName != nc.NetworkName {
+		notePastNetwork(cfg.NetworkName) // renamed: keep its records valid (netbind.go)
+	}
 	cfg.NetworkName = nc.NetworkName
 	cfg.PSK = nc.PSK
 	currentNetEpoch = nc.Epoch
@@ -73,7 +76,7 @@ func verifyNetConfig(nc SignedNetworkConfig) bool {
 	if err != nil {
 		return false
 	}
-	return adminVerify([]byte(canonicalNetConfig(nc.NetworkName, nc.PSK, nc.Epoch, nc.Ts)), sig)
+	return adminVerifyRoot([]byte(canonicalNetConfig(nc.NetworkName, nc.PSK, nc.Epoch, nc.Ts)), sig)
 }
 
 func buildNetConfigFrame(nc SignedNetworkConfig) []byte {
@@ -119,6 +122,7 @@ func adoptNetConfig(nc SignedNetworkConfig) {
 		return
 	}
 	currentNetEpoch = nc.Epoch
+	leavingCurrentNetwork() // records bound to the old name stay valid (netbind.go)
 	log.Printf("[netconfig] adopted rotated network config (epoch %d) — flooding + restarting to apply", nc.Epoch)
 
 	// Flood to every peer NOW (over the still-valid old tunnel), then restart a

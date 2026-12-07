@@ -3,7 +3,9 @@
 FROM golang:1.26.11-alpine AS build
 WORKDIR /src
 COPY go.mod ./
-COPY main.go ./
+# Every source file: copying only main.go left out auth.go, so this image
+# did not build.
+COPY *.go ./
 RUN CGO_ENABLED=0 go build -o /rendezvous .
 
 FROM alpine:3.20

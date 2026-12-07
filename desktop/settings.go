@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html"
 	"net"
@@ -115,6 +116,12 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	// Post-quantum is controlled network-wide from the Security policy page
 	// (one place), not here — leave c.PostQuantum as loaded (default on).
 	c.IPv6 = r.FormValue("ipv6") == "on"
+	c.ZeroTrust = r.FormValue("zero_trust") == "on"
+	if fp := strings.TrimSpace(r.FormValue("admin_key_fp")); fp == "" || pinRE.MatchString(fp) {
+		c.AdminKeyFP = fp
+	} else {
+		return "", fmt.Errorf("the admin key fingerprint must look like sha256: followed by 43 characters")
+	}
 	c.ExitNode = r.FormValue("exit_node") == "on"
 	// Full VPN (use_exit, exit_peer, use_public_exits) is set from the Full
 	// VPN panel on the dashboard's main page (fullvpn.go), not this form, so
@@ -159,17 +166,42 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	c.Tun.AddressCIDR = overlayAddrFromInput(r.FormValue("last_octet"), c.OverlayCIDR)
 	// Recombine the two credential boxes into the single string the client
 	// takes: "user:pass" = Basic, bare = Bearer, "" = no credential.
-	if u := strings.TrimSpace(r.FormValue("rendezvous_user")); u == "" {
-		c.RendezvousAuth = ""
-	} else if p := strings.TrimSpace(r.FormValue("rendezvous_pass")); p == "" {
-		c.RendezvousAuth = u
-	} else {
-		c.RendezvousAuth = u + ":" + p
+	auth, err := rendezvousAuthFromForm(r.FormValue("rendezvous_kind"),
+		r.FormValue("rendezvous_user"), r.FormValue("rendezvous_pass"), r.FormValue("rendezvous_token"))
+	if err != nil {
+		return "", err
 	}
+	c.RendezvousAuth = auth
 	c.RendezvousServers = nil
 	for _, s := range strings.Split(r.FormValue("rendezvous"), ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			c.RendezvousServers = append(c.RendezvousServers, s)
+		}
+	}
+	// Tracker and rendezvous switches. Only read from a form that has them
+	// (the marker field): a page rendered before they existed must not read
+	// as "both off".
+	if r.FormValue("discovery_switches") != "" {
+		tr := r.FormValue("trackers_enabled") == "on"
+		rv := r.FormValue("rendezvous_enabled") == "on"
+		c.TrackersEnabled = &tr
+		c.RendezvousEnabled = &rv
+		if err := checkDiscoverySwitches(tr, dht, rv, c.RendezvousServers); err != nil {
+			return "", err
+		}
+	}
+
+	// Tracker list (Discovery tab). Only from a form that carries the box, and
+	// only when it changed: an untouched list must not pin the defaults into
+	// trackers.txt.
+	if _, ok := r.Form["trackers"]; ok {
+		if list := parseTrackerLines(r.FormValue("trackers")); len(list) > 0 &&
+			strings.Join(list, "\n") != strings.Join(currentTrackers(), "\n") {
+			if err := writeTrackersFile(list); err != nil {
+				return "", fmt.Errorf("saving the tracker list: %v", err)
+			}
+			body, _ := json.Marshal(map[string]any{"trackers": list})
+			_, _, _ = ctlDo("POST", "/api/trackers", body) // live client, if running
 		}
 	}
 
@@ -291,6 +323,12 @@ func settingsPage(c mConfig) string {
 	// All three default to OFF in the client when the key is absent, so an
 	// unset pointer must render unticked — showing them ticked would claim a
 	// node is on the DHT when it is not.
+	selectedIf := func(b bool) string {
+		if b {
+			return "selected"
+		}
+		return ""
+	}
 	checkedIf := func(b bool) string {
 		if b {
 			return "checked"
@@ -299,18 +337,26 @@ func settingsPage(c mConfig) string {
 	}
 	setBool := func(p *bool) bool { return p != nil && *p }
 	dhtChecked := checkedIf(setBool(c.DHT))
+	// Trackers and rendezvous default ON in the client, so unset renders ticked.
+	onUnlessFalse := func(p *bool) bool { return p == nil || *p }
+	trackersChecked := checkedIf(onUnlessFalse(c.TrackersEnabled))
+	rvOnChecked := checkedIf(onUnlessFalse(c.RendezvousEnabled))
 	useRelaysChecked := checkedIf(setBool(c.UseRelays))
 	publicRelayChecked := checkedIf(c.PublicRelay)
 	// Split the stored rendezvous credential back into its two boxes.
-	rvUser, rvPass := c.RendezvousAuth, ""
+	rvUser, rvPass, rvToken, rvKind := "", "", "", "basic"
 	if u, p, ok := strings.Cut(c.RendezvousAuth, ":"); ok {
 		rvUser, rvPass = u, p
+	} else if c.RendezvousAuth != "" {
+		rvToken, rvKind = c.RendezvousAuth, "token"
 	}
 	return strings.NewReplacer(
 		"{{NETWORK}}", html.EscapeString(c.NetworkName),
 		"{{PSK}}", html.EscapeString(c.PSK),
 		"{{FRIENDLY}}", html.EscapeString(c.FriendlyName),
 		"{{IPV6CHECK}}", ipv6Checked,
+		"{{ZTCHECK}}", checkedIf(c.ZeroTrust),
+		"{{ADMINFP}}", html.EscapeString(c.AdminKeyFP),
 		"{{EXITNODECHECK}}", exitNodeChecked,
 		"{{PUBLICEXITCHECK}}", checkedIf(c.PublicExit),
 		"{{PXUP}}", html.EscapeString(c.PublicExitUpLimit),
@@ -319,14 +365,20 @@ func settingsPage(c mConfig) string {
 		"{{PXMAX}}", html.EscapeString(maxClients),
 		"{{PXPER}}", html.EscapeString(c.PublicExitPerClientLimit),
 		"{{DHTCHECK}}", dhtChecked,
+		"{{TRACKERSCHECK}}", trackersChecked,
+		"{{RVONCHECK}}", rvOnChecked,
 		"{{USERELAYSCHECK}}", useRelaysChecked,
 		"{{PUBLICRELAYCHECK}}", publicRelayChecked,
 		"{{CIDR}}", html.EscapeString(cidr),
 		"{{PORT}}", html.EscapeString(port),
 		"{{LASTOCTET}}", html.EscapeString(lastOctet),
 		"{{RENDEZVOUS}}", html.EscapeString(strings.Join(c.RendezvousServers, ", ")),
+		"{{TRACKERS}}", html.EscapeString(strings.Join(currentTrackers(), "\n")),
 		"{{RVUSER}}", html.EscapeString(rvUser),
 		"{{RVPASS}}", html.EscapeString(rvPass),
+		"{{RVTOKEN}}", html.EscapeString(rvToken),
+		"{{RVKINDBASIC}}", selectedIf(rvKind == "basic"),
+		"{{RVKINDTOKEN}}", selectedIf(rvKind == "token"),
 		"{{ADMINSECTION}}", adminSectionHTML(),
 		"{{DASHSECTION}}", dashboardSectionHTML(),
 	).Replace(settingsTmpl)
@@ -464,6 +516,13 @@ const settingsTmpl = `<!DOCTYPE html>
       <label class="check"><input type="checkbox" name="ipv6" {{IPV6CHECK}}> IPv6 transport</label>
       <div class="hint">Connect directly over IPv6 where this computer has a public IPv6 address — no NAT in the way. The overlay itself stays IPv4. Applies on reconnect.</div>
 
+      <label class="check"><input type="checkbox" name="zero_trust" {{ZTCHECK}}> Zero-trust network</label>
+      <div class="hint">This network admits devices by short-lived admin-signed certificates. This computer stops trusting admin keys offered by peers, and on Connect its trust anchors move to a folder only the system can change (you will be asked for your computer password, as for any Connect). Turns on by itself once the network switches zero trust on. Manage it on the <a href="/zero-trust">Zero trust</a> page.</div>
+
+      <label for="admin_key_fp">Admin key fingerprint</label>
+      <input id="admin_key_fp" name="admin_key_fp" value="{{ADMINFP}}" placeholder="sha256:… (from the join QR or another admin panel)" autocomplete="off" spellcheck="false">
+      <div class="hint">Pins the network admin key: any other key a peer offers is refused. Needed to join a zero-trust network by hand.</div>
+
       <div class="callout">Full VPN and the choice of exit node are on the <a href="/">dashboard's main page</a>.</div>
     </section>
 
@@ -485,22 +544,9 @@ const settingsTmpl = `<!DOCTYPE html>
       <label for="overlay_cidr">Overlay subnet</label>
       <input id="overlay_cidr" name="overlay_cidr" type="text" value="{{CIDR}}" spellcheck="false" placeholder="10.22.55.0/24">
 
-      <h2>Rendezvous servers</h2>
-      <label for="rendezvous">Server URLs (optional)</label>
-      <input id="rendezvous" name="rendezvous" type="text" value="{{RENDEZVOUS}}" spellcheck="false" autocapitalize="off" placeholder="https://rv.example.com">
-      <div class="hint">For networks that block BitTorrent trackers. Comma-separated. Blank = trackers only.</div>
-      <div class="grid2">
-        <div><label for="rendezvous_user">Username or token</label>
-          <input id="rendezvous_user" name="rendezvous_user" type="text" value="{{RVUSER}}" spellcheck="false" autocapitalize="off" placeholder="blank if open"></div>
-        <div><label for="rendezvous_pass">Password</label>
-          <input id="rendezvous_pass" name="rendezvous_pass" type="password" value="{{RVPASS}}" placeholder="blank if using a token"></div>
-      </div>
-      <div class="hint">Username <b>and</b> password for HTTP Basic, or just a token in the first box. Included in the Join QR code, so phones that scan it need no typing.</div>
-
       <h2>Network-wide policy</h2>
       <div class="links">
-        <a href="/network">Security policy &amp; identity rotation →</a>
-        <a href="/trackers">Tracker list →</a>
+        <a href="/network">Discovery for every node, security policy &amp; identity rotation →</a>
       </div>
       <div class="hint">Settings for other devices (relay, exit, IPv6, name and address) are in each node's <b>Settings…</b> sheet on the dashboard.</div>
     </section>
@@ -508,9 +554,43 @@ const settingsTmpl = `<!DOCTYPE html>
     <!-- ===== Discovery & relays ===== -->
     <section role="tabpanel" id="pane-discovery" aria-labelledby="tab-discovery" hidden>
       <p class="sub">How this device finds your other devices, and what it does when a direct connection fails.</p>
+      <input type="hidden" name="discovery_switches" value="1">
+
+      <label class="check"><input type="checkbox" name="trackers_enabled" id="trackers_enabled" {{TRACKERSCHECK}}> Announce to public BitTorrent trackers</label>
+      <div class="hint" id="trackers_hint">The default way to find your devices. Switch it off to stop publishing this computer's address to public trackers once the DHT or a rendezvous server is doing the job; the tracker list is kept. Applies on reconnect.</div>
+      <div style="margin-left:24px">
+        <label for="trackers">Trackers</label>
+        <textarea id="trackers" name="trackers" rows="6" spellcheck="false" autocapitalize="off" placeholder="udp://tracker.example.org:6969/announce" style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;font-size:12px">{{TRACKERS}}</textarea>
+        <div class="hint">One per line. Applies within a minute while connected, otherwise on connect.</div>
+      </div>
 
       <label class="check"><input type="checkbox" name="dht" {{DHTCHECK}}> Find peers through the BitTorrent DHT</label>
       <div class="hint">A second way to find your devices when trackers are blocked or down. The DHT only carries addresses; joining still needs your pre-shared key. Applies on reconnect.</div>
+
+      <label class="check"><input type="checkbox" name="rendezvous_enabled" id="rendezvous_enabled" {{RVONCHECK}}> Use rendezvous servers</label>
+      <div class="hint" id="rendezvous_hint">Your own HTTPS discovery server: works on networks that block BitTorrent, and on its own lets you switch trackers and the DHT off. Unticking keeps the addresses below. Applies on reconnect.</div>
+      <div style="margin-left:24px">
+        <label for="rendezvous">Server URLs</label>
+        <input id="rendezvous" name="rendezvous" type="text" value="{{RENDEZVOUS}}" spellcheck="false" autocapitalize="off" placeholder="https://rv.example.com">
+        <div class="hint">Comma-separated.</div>
+        <label for="rendezvous_kind">Sign in with</label>
+        <select id="rendezvous_kind" name="rendezvous_kind">
+          <option value="basic" {{RVKINDBASIC}}>Username and password</option>
+          <option value="token" {{RVKINDTOKEN}}>Token</option>
+        </select>
+        <div class="grid2" id="rv_basic">
+          <div><label for="rendezvous_user">Username</label>
+            <input id="rendezvous_user" name="rendezvous_user" type="text" value="{{RVUSER}}" spellcheck="false" autocapitalize="off" placeholder="blank if open"></div>
+          <div><label for="rendezvous_pass">Password</label>
+            <input id="rendezvous_pass" name="rendezvous_pass" type="password" value="{{RVPASS}}" autocomplete="new-password"></div>
+        </div>
+        <div id="rv_token">
+          <label for="rendezvous_token">Token</label>
+          <input id="rendezvous_token" name="rendezvous_token" type="password" value="{{RVTOKEN}}" spellcheck="false" autocomplete="off" placeholder="blank if open">
+        </div>
+        <div class="hint">Leave blank if the server is open. Included in the Join QR code, so phones that scan it need no typing.</div>
+      </div>
+      <div class="hint" style="margin-top:14px">At least one of these three always stays on. A network admin can also set them for every device at once (Network tab → Discovery for every node), which takes precedence over the boxes here.</div>
 
       <label class="check"><input type="checkbox" name="use_public_relays" {{USERELAYSCHECK}}> Use public relays when a direct path fails</label>
       <div class="hint">Last resort when two devices can't connect through their routers: they meet through a volunteer relay, which only forwards encrypted data it cannot read. Applies on reconnect.</div>
@@ -606,6 +686,38 @@ const settingsTmpl = `<!DOCTYPE html>
       }
       [px,dht,pr].forEach(function(e){ e.addEventListener('change', sync); });
       sync();
+
+      // At least one way to find peers stays on: trackers, the DHT, or a
+      // rendezvous server that is ticked AND has an address. The last one on
+      // cannot be unticked (the save refuses it too).
+      var trk=document.getElementById('trackers_enabled'), rvon=document.getElementById('rendezvous_enabled'),
+          rvurl=document.getElementById('rendezvous'), trh=document.getElementById('trackers_hint'),
+          rvh=document.getElementById('rendezvous_hint');
+      var trText=trh.textContent, rvText=rvh.textContent;
+      function gate(){
+        var url=rvurl.value.trim()!=='';
+        if(!trk.checked && !dht.checked && !(rvon.checked && url)) trk.checked = true;
+        var n=(trk.checked?1:0)+(dht.checked?1:0)+((rvon.checked&&url)?1:0);
+        trk.disabled = trk.checked && n===1;
+        dht.disabled = dht.checked && n===1;
+        rvon.disabled = rvon.checked && url && n===1;
+        trh.textContent = trk.disabled ? 'Trackers are the only way this computer can currently find your devices. Tick the DHT or a rendezvous server (with its address) first.' : trText;
+        rvh.textContent = rvon.disabled ? 'The rendezvous server is the only way this computer can currently find your devices. Tick trackers or the DHT before unticking it.' : rvText;
+      }
+      [trk,dht,rvon].forEach(function(e){ e.addEventListener('change', gate); });
+      rvurl.addEventListener('input', gate);
+      // A disabled checkbox is not submitted; re-enable on submit so the last
+      // method left on is saved as on.
+      document.getElementById('settingsForm').addEventListener('submit', function(){ trk.disabled=false; dht.disabled=false; rvon.disabled=false; });
+      gate();
+      var kind=document.getElementById('rendezvous_kind');
+      function showKind(){
+        var tok=kind.value==='token';
+        document.getElementById('rv_basic').style.display=tok?'none':'';
+        document.getElementById('rv_token').style.display=tok?'':'none';
+      }
+      kind.addEventListener('change', showKind);
+      showKind();
     })();
   </script>
 </body></html>`
@@ -614,3 +726,56 @@ const savedPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Saved
 <style>body{background:#000;color:#fff;font:16px/1.6 -apple-system,system-ui,sans-serif;display:flex;height:100vh;margin:0;align-items:center;justify-content:center}
 @media (prefers-color-scheme: light){body{background:#fff;color:#000}}</style></head>
 <body><div style="text-align:center"><h2>Settings saved ✓</h2><p>You can close this tab and click <b>Connect</b> in the menu bar.</p></div></body></html>`
+
+// checkDiscoverySwitches refuses a Settings save that would leave this device
+// no way to find the others: trackers, the DHT, or a rendezvous server that is
+// switched on and has an address. (The client would keep trackers on anyway;
+// refusing here means the form does not claim to have saved something it did
+// not.)
+// rendezvousAuthFromForm turns the sign-in selector and its boxes into the
+// one string the client takes: "user:pass" = HTTP Basic, a bare value = a
+// Bearer token, "" = no credential. kind "" is a form from before the
+// selector, read the old way (the token went in the username box).
+func rendezvousAuthFromForm(kind, user, pass, token string) (string, error) {
+	user, pass, token = strings.TrimSpace(user), strings.TrimSpace(pass), strings.TrimSpace(token)
+	switch kind {
+	case "token":
+		if strings.Contains(token, ":") {
+			return "", fmt.Errorf("a rendezvous token can't contain \":\" — it would be sent as username:password")
+		}
+		return token, nil
+	case "basic":
+		switch {
+		case user == "" && pass == "":
+			return "", nil
+		case user == "" || pass == "":
+			return "", fmt.Errorf("rendezvous sign-in: enter both the username and the password (or choose Token)")
+		case strings.Contains(user, ":"):
+			return "", fmt.Errorf("a rendezvous username can't contain \":\"")
+		}
+		return user + ":" + pass, nil
+	}
+	if user == "" {
+		return "", nil
+	}
+	if pass == "" {
+		return user, nil
+	}
+	return user + ":" + pass, nil
+}
+
+func checkDiscoverySwitches(trackers, dht, rendezvous bool, servers []string) error {
+	hasServer := false
+	for _, s := range servers {
+		if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") {
+			hasServer = true
+		}
+	}
+	if trackers || dht || (rendezvous && hasServer) {
+		return nil
+	}
+	if rendezvous {
+		return fmt.Errorf("with trackers and the DHT off, a rendezvous server is the only way to find your devices — enter its https:// address")
+	}
+	return fmt.Errorf("keep at least one way to find your devices on: trackers, the DHT, or a rendezvous server")
+}

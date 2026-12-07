@@ -41,6 +41,9 @@ type joinPayload struct {
 	// so a PSK holder that isn't approved can't make itself the new device's
 	// admin. Omitted until the network has an admin key.
 	AdminKeyFP string `json:"admin_key_fp,omitempty"`
+	// ZeroTrust: the network admits devices by certificate only; the joining
+	// device applies those rules from its first packet. Requires AdminKeyFP.
+	ZeroTrust bool `json:"zero_trust,omitempty"`
 }
 
 // buildJoinPayload fetches the join details from the local client control socket
@@ -64,6 +67,7 @@ func buildJoinPayload() ([]byte, joinPayload, error) {
 		PostQuantum       *bool    `json:"post_quantum"`
 		PQAuth            *bool    `json:"pq_auth"`
 		AdminKeyFP        string   `json:"admin_key_fp"`
+		ZeroTrust         bool     `json:"zero_trust"`
 	}
 	if err := json.Unmarshal(body, &src); err != nil {
 		return nil, joinPayload{}, err
@@ -80,6 +84,7 @@ func buildJoinPayload() ([]byte, joinPayload, error) {
 		PostQuantum:       src.PostQuantum,
 		PQAuth:            src.PQAuth,
 		AdminKeyFP:        src.AdminKeyFP,
+		ZeroTrust:         src.ZeroTrust && src.AdminKeyFP != "",
 	}
 	out, err := json.Marshal(jp)
 	return out, jp, err

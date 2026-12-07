@@ -80,11 +80,12 @@ func setBootStart(enable bool) error {
 			"Unregister-ScheduledTask -TaskName " + psQuote(bootTaskName) + " -Confirm:$false -ErrorAction SilentlyContinue\n" +
 			"Remove-Item -LiteralPath " + psQuote(bootLauncherPath()) + " -Force -ErrorAction SilentlyContinue\n")
 	}
-	bat, err := clientLaunchBatch(loadConfig())
+	c := loadConfig()
+	bat, err := clientLaunchBatch(c)
 	if err != nil {
 		return err
 	}
-	return runElevatedPS(prepareSysDirPS() + bootTaskInstallPS(bat))
+	return runElevatedPS(prepareSysDirPS() + trustDirPS(c) + bootTaskInstallPS(bat))
 }
 
 // bootTaskInstallPS returns elevated PowerShell that writes the boot launcher

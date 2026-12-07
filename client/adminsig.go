@@ -85,8 +85,19 @@ func adminSameKey(raw []byte) bool {
 	return bytes.Equal(raw, adminPub)
 }
 
-// adminVerify checks an ML-DSA signature over msg against the trusted admin key.
+// adminVerify checks an admin signature over msg: by the ROOT admin key, or —
+// in a delegate envelope — by an admin device key the root key has certified
+// (ztcore.go). Records that only the root may sign use adminVerifyRoot.
 func adminVerify(msg, sig []byte) bool {
+	if ztIsEnvelope(sig) {
+		return ztVerifyDelegated(msg, sig)
+	}
+	return adminVerifyRoot(msg, sig)
+}
+
+// adminVerifyRoot checks an ML-DSA signature over msg against the root admin
+// key only; a delegate envelope never verifies here.
+func adminVerifyRoot(msg, sig []byte) bool {
 	adminPubMu.RLock()
 	pk := adminPubParsed
 	adminPubMu.RUnlock()

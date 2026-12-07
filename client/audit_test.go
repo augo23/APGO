@@ -96,26 +96,31 @@ func TestRosterCarriesDiagnosticFlags(t *testing.T) {
 
 // 5. Rendezvous credential: one field, two schemes, auto-detected.
 func TestRendezvousAuthScheme(t *testing.T) {
-	defer func() { gRendezvousCred = "" }()
+	setCred := func(c string) {
+		discoveryMu.Lock()
+		discoveryLive.RendezvousAuth = c
+		discoveryMu.Unlock()
+	}
+	defer setCred("")
 	newReq := func() *http.Request {
 		r, _ := http.NewRequest("POST", "https://rv.example.com/api/rendezvous", nil); return r
 	}
-	gRendezvousCred = ""
+	setCred("")
 	r := newReq(); applyRendezvousAuth(r)
 	if r.Header.Get("Authorization") != "" { t.Error("no credential -> no header") }
 
-	gRendezvousCred = "sometoken"
+	setCred("sometoken")
 	r = newReq(); applyRendezvousAuth(r)
 	if got := r.Header.Get("Authorization"); got != "Bearer sometoken" {
 		t.Errorf("bare value must be Bearer, got %q", got)
 	}
-	gRendezvousCred = "alice:hunter2"
+	setCred("alice:hunter2")
 	r = newReq(); applyRendezvousAuth(r)
 	u, p, ok := r.BasicAuth()
 	if !ok || u != "alice" || p != "hunter2" { t.Errorf("colon value must be Basic; got %v %q %q", ok, u, p) }
 
 	// A password containing a colon must survive.
-	gRendezvousCred = "bob:a:b:c"
+	setCred("bob:a:b:c")
 	r = newReq(); applyRendezvousAuth(r)
 	u, p, _ = r.BasicAuth()
 	if u != "bob" || p != "a:b:c" { t.Errorf("password with colons mangled: %q %q", u, p) }

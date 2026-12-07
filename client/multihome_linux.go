@@ -44,9 +44,24 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os/exec"
+	"sync"
 
 	"github.com/vishvananda/netlink"
 )
+
+// policyState is this client's policy-routing table, 0 while it is the only
+// overlay client on the host (no policy routing).
+var policyState struct {
+	sync.Mutex
+	table int
+}
+
+func overlayPolicyTable() int {
+	policyState.Lock()
+	defer policyState.Unlock()
+	return policyState.table
+}
 
 // policyTableBase is where per-client routing tables start. Well above the
 // reserved IDs (main=254, default=253, local=255) and clear of the ranges
@@ -128,7 +143,136 @@ func enableOverlayPolicyRouting(addrCIDR string, overlay *net.IPNet) (int, error
 	if err := netlink.RuleAdd(rule); err != nil {
 		return 0, fmt.Errorf("ip rule from %s lookup %d: %w", ip, table, err)
 	}
+	removeStalePolicyRules(table, ip)
+	policyState.Lock()
+	policyState.table = table
+	policyState.Unlock()
+	if err := installPolicyReturnPath(table); err != nil {
+		log.Printf("[multihome] WARNING: %v. Replies to traffic this node forwards (exit mode) may be "+
+			"delivered through the OTHER overlay client's tunnel, and the kernel may forward between the "+
+			"two tunnels. Run this client in its own network namespace to be safe.", err)
+	}
 	return table, nil
+}
+
+// THE RETURN PATH, AND KEEPING SIBLINGS APART
+//
+// The source rule above covers traffic FROM this node's overlay address. It
+// does not cover traffic this node FORWARDS: an overlay peer using this node
+// as its exit. Replies to that traffic come back from the internet, conntrack
+// rewrites their destination to the peer's overlay address, and the main table
+// routes that address via the sibling client's connected /24. The reply is
+// then handed to the OTHER client, which may belong to a different network,
+// and may even deliver it to a device there that happens to hold the same
+// overlay address.
+//
+// So connections that enter through this client's tunnel carry a connection
+// mark, replies get the mark back on their packets, and a fwmark rule routes
+// them through this client's table. Only the low byte of the mark is used
+// (policyMarkMask), and it is set and matched under that mask, so marks other
+// software keeps (kube-proxy, Calico, Cilium) are left alone.
+//
+// The kernel must also never forward between this client's tunnel and a
+// sibling's: the exit rules accept anything to or from the overlay subnet,
+// which on a shared host would bridge two separate overlays.
+
+const policyMarkMask = 0xff
+
+// policyMark is this client's mark value, 1..254, derived from its table.
+func policyMark(table int) int { return table%254 + 1 }
+
+func installPolicyReturnPath(table int) error {
+	dev := tunName
+	if dev == "" {
+		return fmt.Errorf("no tunnel device")
+	}
+	ipt, err := linuxIptables()
+	if err != nil {
+		return fmt.Errorf("cannot install the return path: %w", err)
+	}
+	prefix, _ := splitTunName(dev)
+	mark := fmt.Sprintf("0x%x/0x%x", policyMark(table), policyMarkMask)
+	mask := fmt.Sprintf("0x%x", policyMarkMask)
+	// Each rule: delete any earlier copy, then add, so restarts never stack them.
+	type rule struct {
+		table, chain string
+		insert       bool // -I at the top of the chain instead of -A
+		spec         []string
+	}
+	rules := []rule{
+		{"mangle", "PREROUTING", false, []string{"-i", dev, "-j", "CONNMARK", "--set-xmark", mark}},
+		{"mangle", "PREROUTING", false, []string{"!", "-i", dev, "-m", "connmark", "--mark", mark,
+			"-j", "CONNMARK", "--restore-mark", "--nfmask", mask, "--ctmask", mask}},
+		// Inserted in this order, so the ACCEPT for dev->dev ends up above
+		// the two DROPs that would otherwise match it.
+		{"filter", "FORWARD", true, []string{"-i", dev, "-o", prefix + "+", "-j", "DROP"}},
+		{"filter", "FORWARD", true, []string{"-i", prefix + "+", "-o", dev, "-j", "DROP"}},
+		{"filter", "FORWARD", true, []string{"-i", dev, "-o", dev, "-j", "ACCEPT"}},
+	}
+	for _, r := range rules {
+		del := append([]string{"-t", r.table, "-D", r.chain}, r.spec...)
+		for exec.Command(ipt, del...).Run() == nil {
+		}
+		op := "-A"
+		if r.insert {
+			op = "-I"
+		}
+		add := append([]string{"-t", r.table, op, r.chain}, r.spec...)
+		if out, err := exec.Command(ipt, add...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s %v: %v (%s)", ipt, add, err, out)
+		}
+	}
+	fw := netlink.NewRule()
+	fw.Mark = uint32(policyMark(table))
+	fw.Mask = new(uint32)
+	*fw.Mask = policyMarkMask
+	fw.Table = table
+	fw.Priority = table
+	_ = netlink.RuleDel(fw)
+	if err := netlink.RuleAdd(fw); err != nil {
+		return fmt.Errorf("ip rule fwmark %s lookup %d: %w", mark, table, err)
+	}
+	log.Printf("[multihome] return path: connections entering %s are marked %s and their replies routed via table %d; "+
+		"forwarding between %s and other %s* tunnels is dropped", dev, mark, table, dev, prefix)
+	return nil
+}
+
+// removeStalePolicyRules deletes every rule that sends traffic to OUR table
+// from any address other than ip. After a live re-address the rule for the
+// old address would otherwise stay: once a sibling client on this host is
+// given that address, its traffic would match the stale rule and leave
+// through THIS client's tunnel, under this node's identity.
+func removeStalePolicyRules(table int, ip net.IP) {
+	rules, err := netlink.RuleList(netlink.FAMILY_V4)
+	if err != nil {
+		log.Printf("[multihome] could not list policy rules to clear stale ones: %v", err)
+		return
+	}
+	for i := range rules {
+		r := rules[i]
+		if r.Table != table || r.Src == nil {
+			continue
+		}
+		if ones, _ := r.Src.Mask.Size(); ones == 32 && r.Src.IP.Equal(ip) {
+			continue
+		}
+		if err := netlink.RuleDel(&r); err != nil {
+			log.Printf("[multihome] could not remove stale rule 'from %s lookup %d': %v", r.Src, table, err)
+			continue
+		}
+		log.Printf("[multihome] removed stale rule 'from %s lookup %d' (this node no longer holds that address)", r.Src, table)
+	}
+}
+
+// reAddressOverlayPolicy re-addresses a policy-routed client: /32 address,
+// rule for the new address, stale rules gone. ok is false when the client is
+// not policy-routed and the plain re-address applies.
+func reAddressOverlayPolicy(newCIDR string) (ok bool, err error) {
+	if overlayPolicyTable() == 0 || overlayNet == nil {
+		return false, nil
+	}
+	_, err = enableOverlayPolicyRouting(newCIDR, overlayNet)
+	return true, err
 }
 
 // setupOverlayCoexistence is called after the TUN is up. It detects a sibling

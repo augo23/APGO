@@ -26,14 +26,15 @@ COPY --from=build /out/rendezvous /usr/local/bin/rendezvous
 # TLS_CERT_FILE / TLS_KEY_FILE at a mounted cert.
 USER 65532:65532
 
-# Env (all optional):
+# Env:
+#   AUTH_USERS        comma-separated user:password pairs (HTTP Basic)  } at least
+#   AUTH_TOKENS       comma-separated bearer tokens accepted            } one
 #   LISTEN_ADDR       bind address                (default ":8080")
 #   PEER_TTL_SECONDS  endpoint advertise lifetime (default 300)
-#   AUTH_TOKENS       comma-separated bearer tokens accepted
-#   AUTH_USERS        comma-separated user:password pairs (HTTP Basic)
 #   TLS_CERT_FILE / TLS_KEY_FILE   serve HTTPS directly (optional)
+#   ALLOW_OPEN=1      run with no credential (private networks only)
 #
-# With neither AUTH_TOKENS nor AUTH_USERS set the server runs OPEN and logs a
-# warning — fine on a private network, not on the public internet.
+# With neither AUTH_TOKENS nor AUTH_USERS set (or only empty values) the
+# server REFUSES TO START unless ALLOW_OPEN=1.
 EXPOSE 8080
 ENTRYPOINT ["tini", "--", "/usr/local/bin/rendezvous"]

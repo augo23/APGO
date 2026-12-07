@@ -112,7 +112,8 @@ func startPubExitClient() *pxClient {
 // internal are read by the caller BEFORE taking c.mu (they take the exit
 // lock; never nest it inside c.mu). Caller holds c.mu.
 func (c *pxClient) wanted(now time.Time, pinned, internal bool) bool {
-	if !usingExit() || !pxUsePublic.Load() {
+	if !usingExit() || !pxUsePublic.Load() || ztRequired() {
+		// Zero trust: never hand traffic to a stranger's exit (ztcore.go).
 		c.noInternal = time.Time{}
 		return false
 	}
@@ -480,7 +481,7 @@ func (c *pxClient) handleData(sid uint32, data []byte, raddr *net.UDPAddr) {
 // It returns false when no public exit is ready (the caller then drops).
 func pxClientSend(pkt []byte) bool {
 	c := gPxClient
-	if c == nil {
+	if c == nil || ztRequired() {
 		return false
 	}
 	c.mu.Lock()

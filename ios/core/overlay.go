@@ -66,19 +66,23 @@ type ClientConfig struct {
 	// no per-node IP configuration is needed. Overridable per node by
 	// setting tun.address_cidr explicitly, and per deployment with the
 	// OVERLAY_CIDR environment variable.
-	OverlayCIDR                string    `yaml:"overlay_cidr"`
-	Tun                        TunConfig `yaml:"tun"`
-	UDPListenPort              int       `yaml:"udp_listen_port"`
-	STUNServers                []string  `yaml:"stun_servers"`
-	AnnounceOnlyOnIPChange     bool      `yaml:"announce_only_on_ip_change"`
-	Trackers                   []string  `yaml:"trackers"`
-	TrackerListFile            string    `yaml:"tracker_list_file"`
-	RendezvousServers          []string  `yaml:"rendezvous_servers"`
-	RendezvousAuth             string    `yaml:"rendezvous_auth"`
-	DHT                        bool      `yaml:"dht"`
-	ControllerURL              string    `yaml:"controller_url"`
-	MinAnnounceIntervalSeconds int       `yaml:"min_announce_interval_seconds"`
-	Compression                bool      `yaml:"compression"`
+	OverlayCIDR            string    `yaml:"overlay_cidr"`
+	Tun                    TunConfig `yaml:"tun"`
+	UDPListenPort          int       `yaml:"udp_listen_port"`
+	STUNServers            []string  `yaml:"stun_servers"`
+	AnnounceOnlyOnIPChange bool      `yaml:"announce_only_on_ip_change"`
+	Trackers               []string  `yaml:"trackers"`
+	TrackerListFile        string    `yaml:"tracker_list_file"`
+	RendezvousServers      []string  `yaml:"rendezvous_servers"`
+	RendezvousAuth         string    `yaml:"rendezvous_auth"`
+	// RendezvousEnabled / TrackersEnabled switch those discovery methods off
+	// without forgetting their servers. Nil = on. See discovery.go.
+	RendezvousEnabled          *bool  `yaml:"rendezvous_enabled"`
+	TrackersEnabled            *bool  `yaml:"trackers_enabled"`
+	DHT                        bool   `yaml:"dht"`
+	ControllerURL              string `yaml:"controller_url"`
+	MinAnnounceIntervalSeconds int    `yaml:"min_announce_interval_seconds"`
+	Compression                bool   `yaml:"compression"`
 	// Cipher selects the transport AEAD: "chacha" (default; fast in
 	// software everywhere) or "aesgcm" (uses AES-NI hardware acceleration
 	// on x86 — noticeably faster there). MUST be identical on every node.
@@ -1739,7 +1743,23 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 	if len(body) < 2 && !(len(body) == 1 && (body[0] == 'E' || body[0] == 'U')) {
 		return
 	}
+	// Zero trust: an unadmitted peer may only send signed records and the
+	// post-quantum negotiation (ztcore.go).
+	if ztActive() {
+		var peer [32]byte
+		s := GlobalSessions.GetByAddr(raddr)
+		if s != nil {
+			peer = s.peerStatic
+		}
+		if !ztControlAllowed(body[0], peer, s != nil) {
+			return
+		}
+	}
 	switch body[0] {
+	case ztFrame:
+		// Zero-trust record (ztcore.go).
+		handleZTGossip(body[1:])
+		return
 	case 'P':
 		// Peer seeds the network admin public key (trust-on-first-use). Adopted
 		// only if we don't already trust one.
@@ -1753,6 +1773,10 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 		return
 	case 'Q':
 		// Peer seeds the password-encrypted admin key blob (superseded by epoch).
+		// Never under zero trust, even before it is enforced.
+		if ztRequired() {
+			return
+		}
 		if storeSealedAdminKey(body[1:], true) {
 			log.Printf("[adminkey] sealed admin key received from peer %s", adminSourceLabel(raddr))
 		}
@@ -1776,6 +1800,11 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 	case 'D':
 		// Admin-signed network policy (post-quantum on/off), applied live.
 		handlePolicyGossip(body[1:])
+		return
+	case 'F':
+		// Admin-signed node config; a phone applies its discovery part
+		// (nodeconfig.go) and re-floods the whole record.
+		handleNodeConfigGossip(body[1:])
 		return
 	case 'p':
 		if s := GlobalSessions.GetByAddr(raddr); s != nil && len(body) >= 2 {
@@ -2281,6 +2310,12 @@ func announceAndConnect(trackers []string, infoHash []byte, peerID string,
 		seenPeers   = map[string]struct{}{}
 		minInterval int
 	)
+	// Trackers can be switched off (Settings or an admin record) while the
+	// list is kept (discovery.go). Checked here, at the announce, so turning
+	// them back on needs no retyping.
+	if !trackersEnabled() {
+		return 0
+	}
 	sem := make(chan struct{}, 20)
 	var wg sync.WaitGroup
 	for _, tr := range trackers {

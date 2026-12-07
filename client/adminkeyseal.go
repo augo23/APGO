@@ -212,6 +212,11 @@ func getSealedAdminKey() []byte {
 
 // buildSealedKeyFrame returns an "OVLYCTL1Q<blob>" gossip payload, or nil.
 func buildSealedKeyFrame() []byte {
+	if ztRequired() {
+		// Zero trust: the password-sealed admin key never leaves the machine
+		// that holds it. Admin devices sign with their own delegate keys.
+		return nil
+	}
 	blob := getSealedAdminKey()
 	if blob == nil {
 		return nil

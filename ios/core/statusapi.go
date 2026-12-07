@@ -153,6 +153,9 @@ func NetworkStatusJSON() string {
 		// the address onto self_fp. Same shape as the desktop's
 		// /api/info "ip_conflict". See ipclaim.go.
 		"ip_conflict": getIPConflict(),
+		// Live discovery switches after admin records and the
+		// at-least-one rule (discovery.go); no credential.
+		"discovery": discoveryStatus(),
 	}
 	if GlobalSessions != nil {
 		status["sessions"] = GlobalSessions.EstablishedPeerCount()

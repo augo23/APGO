@@ -8,9 +8,11 @@ import (
 )
 
 func TestRendezvousCredentialNeverSentOverPublicHTTP(t *testing.T) {
-	old := gRendezvousCred
-	t.Cleanup(func() { gRendezvousCred = old })
-	gRendezvousCred = "user:secret"
+	discoveryMu.Lock()
+	old := discoveryLive
+	discoveryLive.RendezvousAuth = "user:secret"
+	discoveryMu.Unlock()
+	t.Cleanup(func() { discoveryMu.Lock(); discoveryLive = old; discoveryMu.Unlock() })
 	for url, want := range map[string]bool{
 		"https://apgo.example.com/api/rendezvous": true,
 		"http://192.168.1.10:8080/api/rendezvous": true,

@@ -59,8 +59,12 @@ func bootEnvPlist() string {
 		"TRACKERS_FILE":         trackersPath(),
 		"POLICY_FILE":           policyPath(),
 	}
-	if k := loadConfig().AdminPublicKey; k != "" {
+	c := loadConfig()
+	if k := c.AdminPublicKey; k != "" {
 		env["ADMIN_PUBLIC_KEY"] = k
+	}
+	if _, ok := trustEnrollment(c); ok {
+		env["APGO_TRUST_DIR"] = trustDirPath()
 	}
 	out := "  <key>EnvironmentVariables</key>\n  <dict>\n"
 	for k, v := range env {
@@ -81,7 +85,11 @@ func setBootStart(enable bool) error {
 		sh := fmt.Sprintf("launchctl bootout system %s 2>/dev/null; rm -f %s", q(p), q(p))
 		return runAdmin(sh)
 	}
-	return runAdmin(prepareSysDirScript() + bootDaemonInstallScript())
+	trust := ""
+	if pin, ok := trustEnrollment(loadConfig()); ok {
+		trust = trustDirScript(pin)
+	}
+	return runAdmin(prepareSysDirScript() + trust + bootDaemonInstallScript())
 }
 
 // bootDaemonInstallScript returns a root shell fragment that writes the boot

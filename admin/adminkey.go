@@ -38,6 +38,15 @@ func genAdminKey(password string) (string, error) {
 	}
 	// Post-quantum admin key: a random seed, from which the ML-DSA-65 keypair is
 	// derived deterministically. Only the 32-byte seed is encrypted at rest.
+	// The key is bound to the network the local client is on (see
+	// adminkeybind.go), so that network must be known, and another
+	// network's key file must not be overwritten.
+	if _, err := currentNetworkID(); err != nil {
+		return "", fmt.Errorf("cannot create an admin key: %w", err)
+	}
+	if err := moveAsideForeignAdminKey(); err != nil {
+		return "", err
+	}
 	seed := make([]byte, adminSignSeedSize())
 	if _, err := rand.Read(seed); err != nil {
 		return "", err
@@ -68,6 +77,9 @@ func genAdminKey(password string) (string, error) {
 	signSealedBlob(&akf, seed)
 	zero(seed)
 	if err := saveAdminKeyFile(akf); err != nil {
+		return "", err
+	}
+	if err := bindNewAdminKey(); err != nil {
 		return "", err
 	}
 	distributeSealedKey(akf)
@@ -166,7 +178,9 @@ func distributeSealedKey(akf adminKeyFile) error {
 	return nil
 }
 
-func loadAdminKeyFile() (adminKeyFile, error) {
+// loadAdminKeyFileRaw reads the key file with no network check; use
+// loadAdminKeyFile (adminkeybind.go) for anything that signs or distributes.
+func loadAdminKeyFileRaw() (adminKeyFile, error) {
 	var akf adminKeyFile
 	data, err := os.ReadFile(adminKeyPath())
 	if err != nil {
@@ -239,7 +253,7 @@ func changeAdminPassword(oldPw, newPw string) error {
 	// Report failure instead of claiming success: if the new blob never
 	// reaches the network (or this machine's own copy), the OLD password
 	// keeps working there, which the operator must know about.
-	if adminKeyConfigured() {
+	if localAdminKeyIs(akf.PublicKey) {
 		if err := saveAdminKeyFile(akf); err != nil {
 			return fmt.Errorf("password NOT changed: could not save the admin key file: %w", err)
 		}
@@ -256,25 +270,19 @@ func signRevocation(password, targetPubB64, action string) (SignedRevocation, er
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
 
-	akf, ok := currentAdminKeyFile()
-	if !ok {
-		return SignedRevocation{}, errors.New("no admin key available on this node")
-	}
-	seed, err := decryptSeed(akf, password)
-	if err != nil {
-		return SignedRevocation{}, errWrongPassword
-	}
 	seq := time.Now().UnixNano()
 	ts := time.Now().Unix()
-	sig := adminSignWithSeed(seed, []byte(canonicalRevocation(action, targetPubB64, seq, ts)))
-	zero(seed)
+	sig, err := adminSignB64(password, []byte(canonicalRevocation(action, targetPubB64, seq, ts)), false)
+	if err != nil {
+		return SignedRevocation{}, err
+	}
 
 	return SignedRevocation{
 		Action: action,
 		PubKey: targetPubB64,
 		Seq:    seq,
 		Ts:     ts,
-		Sig:    base64.StdEncoding.EncodeToString(sig),
+		Sig:    sig,
 	}, nil
 }
 
@@ -284,18 +292,12 @@ func signProvision(password, targetPubB64, address, name string) (SignedProvisio
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
 
-	akf, ok := currentAdminKeyFile()
-	if !ok {
-		return SignedProvision{}, errors.New("no admin key available on this node")
-	}
-	seed, err := decryptSeed(akf, password)
-	if err != nil {
-		return SignedProvision{}, errWrongPassword
-	}
 	seq := time.Now().UnixNano()
 	ts := time.Now().Unix()
-	sig := adminSignWithSeed(seed, []byte(canonicalProvision(targetPubB64, address, name, seq, ts)))
-	zero(seed)
+	sig, err := adminSignB64(password, []byte(canonicalProvision(targetPubB64, address, name, seq, ts)), false)
+	if err != nil {
+		return SignedProvision{}, err
+	}
 
 	return SignedProvision{
 		PubKey:  targetPubB64,
@@ -303,30 +305,14 @@ func signProvision(password, targetPubB64, address, name string) (SignedProvisio
 		Name:    name,
 		Seq:     seq,
 		Ts:      ts,
-		Sig:     base64.StdEncoding.EncodeToString(sig),
+		Sig:     sig,
 	}, nil
 }
 
 // signApproval signs an admission approve/deny for a device static key.
+// signApproval signs an approval for the main network.
 func signApproval(password, targetPubB64, action string) (SignedApproval, error) {
-	adminKeyMu.Lock()
-	defer adminKeyMu.Unlock()
-
-	akf, ok := currentAdminKeyFile()
-	if !ok {
-		return SignedApproval{}, errors.New("no admin key available on this node")
-	}
-	seed, err := decryptSeed(akf, password)
-	if err != nil {
-		return SignedApproval{}, errWrongPassword
-	}
-	seq := time.Now().UnixNano()
-	ts := time.Now().Unix()
-	sig := adminSignWithSeed(seed, []byte(canonicalApproval(action, targetPubB64, seq, ts)))
-	zero(seed)
-
-	return SignedApproval{Action: action, PubKey: targetPubB64, Seq: seq, Ts: ts,
-		Sig: base64.StdEncoding.EncodeToString(sig)}, nil
+	return signApprovalBound(password, targetPubB64, action, networkTagOn(mainCtlSocket()))
 }
 
 // signNetworkConfig signs a new network name + PSK rotation with a fresh epoch.
@@ -334,21 +320,15 @@ func signNetworkConfig(password, name, psk string) (SignedNetworkConfig, error) 
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
 
-	akf, ok := currentAdminKeyFile()
-	if !ok {
-		return SignedNetworkConfig{}, errors.New("no admin key available on this node")
-	}
-	seed, err := decryptSeed(akf, password)
-	if err != nil {
-		return SignedNetworkConfig{}, errWrongPassword
-	}
 	epoch := time.Now().UnixNano()
 	ts := time.Now().Unix()
-	sig := adminSignWithSeed(seed, []byte(canonicalNetConfig(name, psk, epoch, ts)))
-	zero(seed)
+	sig, err := adminSignB64(password, []byte(canonicalNetConfig(name, psk, epoch, ts)), true)
+	if err != nil {
+		return SignedNetworkConfig{}, err
+	}
 
 	return SignedNetworkConfig{NetworkName: name, PSK: psk, Epoch: epoch, Ts: ts,
-		Sig: base64.StdEncoding.EncodeToString(sig)}, nil
+		Sig: sig}, nil
 }
 
 // signNetworkPolicy signs a post-quantum on/off policy for a specific node
@@ -356,20 +336,14 @@ func signNetworkConfig(password, name, psk string) (SignedNetworkConfig, error) 
 func signNetworkPolicy(password, targetPubB64 string, postQuantum bool) (SignedPolicy, error) {
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
-	akf, ok := currentAdminKeyFile()
-	if !ok {
-		return SignedPolicy{}, errors.New("no admin key available on this node")
-	}
-	seed, err := decryptSeed(akf, password)
-	if err != nil {
-		return SignedPolicy{}, errWrongPassword
-	}
 	epoch := time.Now().UnixNano()
 	ts := time.Now().Unix()
-	sig := adminSignWithSeed(seed, []byte(canonicalPolicy(targetPubB64, postQuantum, epoch, ts)))
-	zero(seed)
+	sig, err := adminSignB64(password, []byte(canonicalPolicy(targetPubB64, postQuantum, epoch, ts)), false)
+	if err != nil {
+		return SignedPolicy{}, err
+	}
 	return SignedPolicy{PubKey: targetPubB64, PostQuantum: postQuantum, Epoch: epoch, Ts: ts,
-		Sig: base64.StdEncoding.EncodeToString(sig)}, nil
+		Sig: sig}, nil
 }
 
 // bootstrapApprovals is called right after an admin key is created: it approves
@@ -420,18 +394,12 @@ func zero(b []byte) {
 func signNodeConfig(password string, c SignedNodeConfig) (SignedNodeConfig, error) {
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
-	akf, ok := currentAdminKeyFile()
-	if !ok {
-		return SignedNodeConfig{}, errors.New("no admin key available on this node")
-	}
-	seed, err := decryptSeed(akf, password)
-	if err != nil {
-		return SignedNodeConfig{}, errWrongPassword
-	}
 	c.Epoch = time.Now().UnixNano()
 	c.Ts = time.Now().Unix()
-	sig := adminSignWithSeed(seed, []byte(canonicalNodeConfig(c)))
-	zero(seed)
-	c.Sig = base64.StdEncoding.EncodeToString(sig)
+	sig, err := adminSignB64(password, []byte(canonicalNodeConfig(c)), false)
+	if err != nil {
+		return SignedNodeConfig{}, err
+	}
+	c.Sig = sig
 	return c, nil
 }

@@ -139,6 +139,11 @@ type session struct {
 	peerStatic [32]byte
 	createdAt  time.Time
 	initiator  bool
+
+	// Round-trip time over THIS address (routeprobe.go), in nanoseconds, and
+	// when it was measured (UnixNano). Zero = never measured.
+	rttNs atomic.Int64
+	rttAt atomic.Int64
 }
 
 // replayCheck returns true if a data packet with this nonce should be
@@ -442,6 +447,10 @@ func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
 		ipLearning.RemapAddr(oldAddr, addr)
 	}
 	log.Printf("[session] %s is now the primary route for this peer (%d backup route(s) kept for roaming failover)", key, len(others))
+	// The newest handshake is not necessarily the best path: an address can
+	// lead through a far-away forwarder. Measure every route now; the fastest
+	// takes over once the measurements are in (routeprobe.go).
+	go routeProbePeer(s.peerStatic)
 }
 
 // isPrivateUDPAddr reports whether a terminates on a directly-attached network

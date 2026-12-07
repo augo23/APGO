@@ -23,6 +23,21 @@ tun:
 # Fixed port keeps the NAT mapping stable across restarts. 0 = random.
 udp_listen_port: 6969
 
+# IPv6 dual-stack transport: ON by default. Where a node has a routable IPv6
+# address, peers connect directly over v6 with no NAT; elsewhere it falls back
+# to IPv4. The overlay itself stays IPv4. Leaving this key out also means ON —
+# only an explicit `false` (or IPV6=0 / false / off in the environment)
+# disables it.
+ipv6: true
+
+# Admin key pin and zero trust (docs/zero-trust.md). The pin makes this node
+# refuse any admin key but the network's; zero_trust also turns off
+# trust-on-first-use and public exits, and (once the network switches zero
+# trust on) admits only peers holding an admin-signed device certificate.
+# Env: ADMIN_KEY_FP, ZERO_TRUST=1.
+# admin_key_fp: "sha256:..."
+# zero_trust: true
+
 stun_servers:
   - "stun:stun.l.google.com:19302"
   - "stun:stun1.l.google.com:19302"
@@ -63,6 +78,11 @@ min_announce_interval_seconds: 30
 # public_exit_block_ports: [25]         # destination ports refused ([] = none)
 # static_public_exits: ["203.0.113.7:6970"]   # extra public exits to try (host:port)
 
+# Rendezvous (HTTPS discovery) servers: one or more http(s) base URLs.
+# Env: RENDEZVOUS_SERVERS (comma list).
+# rendezvous_servers:
+#   - "https://rv.example.com"
+
 # Rendezvous (HTTPS discovery) credential, for servers that require one.
 # ONE field, two schemes, auto-detected:
 #   "user:password"  -> HTTP Basic
@@ -70,6 +90,18 @@ min_announce_interval_seconds: 30
 # Blank/absent = send no credential (open server). Env: RENDEZVOUS_AUTH, or
 # RENDEZVOUS_TOKEN, or RENDEZVOUS_USER + RENDEZVOUS_PASSWORD.
 # rendezvous_auth: "alice:hunter2"
+#
+# Or on separate lines (these win over rendezvous_auth):
+# rendezvous_user: "alice"
+# rendezvous_password: "hunter2"
+# rendezvous_token: "sometoken"          # instead of user + password
+
+# Discovery switches. Off keeps the list/servers configured, so switching back
+# on needs no retyping. At least one of trackers, the DHT and the rendezvous
+# (with a server set) stays on; with all three off the node keeps trackers on.
+# An admin panel can override these per node or for the whole network.
+# trackers_enabled: true         # env: TRACKERS_ENABLED=1/0
+# rendezvous_enabled: true       # env: RENDEZVOUS_ENABLED=1/0
 
 # NAT keepalive interval (seconds). Default 25 (WireGuard's persistent-
 # keepalive value — beats typical ~30s+ NAT UDP timeouts while keeping phone

@@ -127,7 +127,7 @@ func handleTransportPacket(pkt []byte, raddr *net.UDPAddr, kp keypair, psk []byt
 			if amExit && isInternetDst(dst) {
 				// Internet only — never into this exit's private networks
 				// unless EXIT_ALLOW_LAN (exit.go).
-				if exitForwardAllowed(dst) {
+				if exitForwardAllowed(dst) && ztExitForwardAllowed(s.peerStatic, pt) {
 					tunIF.Write(pt)
 				}
 				return
@@ -137,6 +137,11 @@ func handleTransportPacket(pkt []byte, raddr *net.UDPAddr, kp keypair, psk []byt
 			// 'Z' frames (e2erelay.go). Mirrors client/main.go.
 			return
 		}
+	}
+	// Zero trust: the access rules (or a reply to a connection we opened)
+	// must allow it (ztacl.go).
+	if !ztIngressAllowed(s.peerStatic, pt) {
+		return
 	}
 	tunIF.Write(pt)
 }

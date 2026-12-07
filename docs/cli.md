@@ -73,9 +73,21 @@ interface and routes.
 | `RENDEZVOUS_SERVERS` | — | Space-separated HTTPS discovery URLs, for networks that block BitTorrent. |
 | `RENDEZVOUS_USER` / `RENDEZVOUS_PASSWORD` | — | Basic-auth credentials for those servers. |
 | `RENDEZVOUS_TOKEN` / `RENDEZVOUS_AUTH` | — | Bearer token form of the same. |
+| `RENDEZVOUS_ENABLED` | on | Use the rendezvous servers (`1`/`0`). Off keeps the servers and credential configured. |
+| `TRACKERS_ENABLED` | on | Announce to public trackers (`1`/`0`). Off keeps the tracker list. |
 | `EXTRA_CANDIDATES` | — | Extra `ip:port` candidates to advertise (a known public address). |
 | `SELF_ENDPOINTS_FILE` | beside the node state | Remembered own endpoints, for faster reconnect. |
 | `CONTROLLER_BASE_URL` | — | Optional external controller to fetch bootstrap data from. |
+
+Trackers, the DHT and the rendezvous can each be switched off, but at least one
+stays on: a node with none could never find its network, or be told to turn
+one back on. If the settings leave all three off (a rendezvous that is on but
+has no server counts as off), the node keeps trackers on and logs why. Each
+switch is decided by, lowest priority first: these variables and
+`client.yaml`; the node's own settings saved from an admin panel
+(`NODE_SETTINGS_FILE`); an admin-signed record for this node or for the whole
+network (admin panel → Network → *Discovery for every node*). A blank
+rendezvous URL or credential at a higher level means "not set here", not "off".
 
 ### Transport and crypto
 
@@ -83,7 +95,7 @@ interface and routes.
 |---|---|---|
 | `POST_QUANTUM` | `1` | ML-KEM layer over the Noise session. |
 | `PQ_AUTH` | `1` | Quantum-resistant handshake authentication. **Changes the wire format — keep the fleet consistent.** |
-| `IPV6` | `1` | Dual-stack transport; direct IPv6 where both ends have it. |
+| `IPV6` | `1` | Dual-stack transport; direct IPv6 where both ends have it. On unless set to `0`, `false`, `no` or `off` (or `ipv6: false` in the config file). |
 | `PORT_PREDICTION` | `1` | Symmetric-NAT/CGNAT port prediction. Only used behind a symmetric NAT. |
 
 Cipher (`chacha` default, or `aesgcm`), MTU, compression and the UDP listen port
@@ -137,6 +149,10 @@ Traffic relayed through another mesh node is **sealed end-to-end** for the desti
 | `NETSHARES_FILE` | `/state/netshares.json` | Shared-subnet records. |
 | `NODE_CONFIG_FILE` / `NODE_SETTINGS_FILE` | `/state/…` | Per-node settings set from a dashboard. |
 | `SETUP_FILE` | `/state/setup.json` | Config captured by the first-run setup server. |
+| `ADMIN_KEY_FP` | — | Pin the admin key by fingerprint (`sha256:…`); config `admin_key_fp`. Any other seeded key is refused. |
+| `ZERO_TRUST` | — | `1` = require zero trust locally (config `zero_trust: true`): no TOFU, no sealed-key gossip, no public exits. See [zero-trust.md](zero-trust.md). |
+| `ZT_STATE_FILE` | beside `APPROVALS_FILE` | Zero-trust records: delegations, device certificates, mode, ACL. |
+| `APGO_TRUST_DIR` | — | Root-owned trust directory (the pin, admin key and zero-trust state). Set by the desktop app; the client then ignores the config/env pin. |
 
 ### Plumbing
 
@@ -174,7 +190,8 @@ require an admin signature: `/api/revoke`, `/api/revoke-signed`,
 `/api/use-exit`, `/api/exit-node`, `/api/use-public-exits`, `/api/public-exit`
 (local node settings, no signature: `{"enabled":true,"up":"50mbit",…}`),
 `/api/set-ipv6`, `/api/set-admin-pubkey`, `/api/admin-key-sealed`,
-`/api/local-restore`.
+`/api/local-restore`, `/api/zt` (GET status; POST a signed zero-trust record —
+see [zero-trust.md](zero-trust.md)).
 
 ---
 
