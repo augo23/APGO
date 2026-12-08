@@ -69,7 +69,7 @@ import (
 // PktPubExit is the transport type byte for public-exit datagrams. It is
 // outside the overlay range (0x01-0x05), the public relay (0x10), STUN and
 // the DHT ('d'), so all of them share the one UDP socket unambiguously.
-const PktPubExit byte = 0x20
+const PktPubExit = 0x20 // untyped: gomobile cannot export a byte constant
 
 // Outer (cleartext) message types.
 const (

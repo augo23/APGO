@@ -308,7 +308,7 @@ func ztVerifyDelegated(msg, sig []byte) bool {
 	if !have || !d.validAt(time.Now()) {
 		return false
 	}
-	return adminSig.Verify(d.pk, msg, inner, nil)
+	return sigVerify(d.pk, msg, inner)
 }
 
 // ztSignerOf returns the delegate that produced sig (zero = the root key).

@@ -236,7 +236,7 @@ func sealedBlobSigValid(f sealedBlobFields, raw []byte) bool {
 	if err != nil {
 		return false
 	}
-	return adminSig.Verify(pk, []byte(canonicalSealedBlob(f)), sig, nil)
+	return sigVerify(pk, []byte(canonicalSealedBlob(f)), sig)
 }
 
 // maxSealedEpochSkew bounds how far in the future a blob's epoch (wall-clock

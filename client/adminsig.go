@@ -104,5 +104,5 @@ func adminVerifyRoot(msg, sig []byte) bool {
 	if pk == nil {
 		return false
 	}
-	return adminSig.Verify(pk, msg, sig, nil)
+	return sigVerify(pk, msg, sig)
 }

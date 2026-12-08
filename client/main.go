@@ -2898,6 +2898,18 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 			return
 		}
 	}
+	// Signed records are verified and applied on their own goroutine
+	// (sigwork.go), so this packet reader never waits on them.
+	if isSignedRecordFrame(body[0]) {
+		queueSignedRecord(body, raddr)
+		return
+	}
+	dispatchControl(body, raddr)
+}
+
+// dispatchControl handles one control frame that passed handleControl's
+// checks. Signed records reach it from the record worker (sigwork.go).
+func dispatchControl(body []byte, raddr *net.UDPAddr) {
 	switch body[0] {
 	case ztFrame:
 		// Zero-trust record: delegation, device certificate, mode, or access
@@ -4140,6 +4152,10 @@ func main() {
 			log.Printf("[log] cannot open LOG_FILE %s: %v", lf, ferr)
 		}
 	}
+
+	// Run ahead of other work on the host, so overlay packets are not left
+	// waiting for a CPU (prio_linux.go).
+	raiseProcessPriority()
 
 	cfg, err := loadConfig()
 	if err != nil {

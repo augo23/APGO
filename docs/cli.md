@@ -160,6 +160,7 @@ Traffic relayed through another mesh node is **sealed end-to-end** for the desti
 |---|---|---|
 | `CONTROL_SOCKET` | — | Unix socket for the local control API (below). Also how the client detects a second copy of itself. |
 | `LOG_FILE` | stderr | Log destination. |
+| `APGO_NICE` | `-10` | Linux: CPU priority for the client, so overlay packets don't wait behind other work on a busy host (a LAN ping is answered by the kernel; an overlay ping wakes the client on both ends). `0` or `off` leaves it alone. Needs root or `CAP_SYS_NICE` (a privileged container has it); without that, the client logs once and runs at normal priority. |
 | `APGO_NETWORKS_DIR` | — | Root for secondary-network profiles. |
 | `APGO_NET_CHILD` | — | Set by the parent when it spawns a per-network child. Not for hand use. |
 
