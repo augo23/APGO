@@ -360,14 +360,14 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView(config: $config,
                              octet: $octet,
-                             tunnel: tunnel,
                              onDelete: deleteCurrentNetwork,
                              onLogLevelChange: {
                                  // Same reason as the Full-VPN and transport
                                  // toggles: providerConfiguration is read once,
                                  // at startTunnel.
                                  Task { await tunnel.reconnect(config: config) }
-                             })
+                             },
+                             tunnel: tunnel)
             }
             .sheet(isPresented: $showApprove) {
                 NavigationStack {

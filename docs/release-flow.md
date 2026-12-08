@@ -23,7 +23,13 @@ need your signing setup). Everything after the push is automatic.
    website-sync.yml to dispatch the website Deploy. Your Mac needs no
    token — build-releases.sh pushes a branch with your normal git credentials.
 
-2. Commit these files (already in the repo):
+2. **POSTMAN_USER / POSTMAN_PASS secrets** on the same repo: the
+   tracker2.postman.i2p account (the same values as OpenBao
+   `secret/projects/austin/apgo-website`). release.yml's last step uploads
+   `APGO.i2p.torrent` to Postman with them. Without them the step is skipped
+   with a warning.
+
+3. Commit these files (already in the repo):
    - `build-releases.sh`
    - `.forgejo/workflows/release.yml`
    - `.forgejo/workflows/website-sync.yml`
@@ -60,5 +66,13 @@ exactly what the Mac built — the two sides cannot disagree on the version.
 - Each release makes fresh torrents with new infohashes; previously shared
   magnet links lose their seeds, and the site picks up the new magnets.json
   automatically.
+- Postman (tracker2.postman.i2p) refuses announces for an infohash nobody
+  has uploaded there, so every release must be registered. release.yml's
+  final step does it through apgo-website's i2pd HTTP proxy, running
+  apgo-website's `i2paddr/postman-upload.py`. It succeeds if Postman already
+  lists the torrent, so re-runs are harmless. If it fails, the run turns red,
+  and apgo-website's `postman-upload` CronJob, which runs every 6 hours,
+  uploads it anyway. To run that fallback now:
+  `kubectl -n apgo-web create job --from=cronjob/postman-upload postman-now`.
 - A push to `release-staging` from anything but build-releases.sh will fail
   the publish job fast (no BUILD_VERSION) rather than publish garbage.

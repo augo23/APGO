@@ -68,5 +68,5 @@ func adminVerifyRoot(msg, sig []byte) bool {
 	if adminPubParsed == nil {
 		return false
 	}
-	return adminSig.Verify(adminPubParsed, msg, sig, nil)
+	return sigVerify(adminPubParsed, msg, sig)
 }
