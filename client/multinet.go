@@ -678,6 +678,7 @@ func registerMultinetAPI(mux *http.ServeMux) {
 		supMu.Unlock()
 		if isMain && (req.UseExit != nil || req.ExitPeer != nil || req.ExitNode != nil) {
 			if req.ExitNode != nil {
+				noteLocalExitDecision(*req.ExitNode) // exitlocal.go
 				if err := setExitNodeEnabled(*req.ExitNode); err != nil {
 					http.Error(w, "exit node: "+err.Error(), http.StatusInternalServerError)
 					return

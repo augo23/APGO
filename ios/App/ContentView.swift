@@ -187,8 +187,6 @@ struct ContentView: View {
                         }
                     Text("When no direct path can be punched to a peer (symmetric NAT, CGNAT), route through a volunteer relay. The relay carries ciphertext only — it holds no key. Off means such peers are simply unreachable.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Text("There is no DHT switch here: this app finds peers, relays and public exits through trackers, rendezvous servers and peer exchange. The DHT runs on servers and desktops only.")
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
 
                 // --- Overlay address collision ---------------------------------

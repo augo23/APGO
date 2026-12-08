@@ -153,7 +153,7 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 
-                Section("Discovery") {
+                Section {
                     Toggle("Public trackers", isOn: Binding(
                         get: { trackersOn },
                         set: { config.trackersEnabled = $0 }))
@@ -162,40 +162,62 @@ struct SettingsView: View {
                         get: { dhtOn },
                         set: { config.dht = $0 }))
                         .disabled(dhtOn && !trackersOn && !rendezvousActive)
-                    Toggle("Rendezvous server", isOn: Binding(
+                    Toggle("Rendezvous servers", isOn: Binding(
                         get: { rendezvousOn },
                         set: { config.rendezvousEnabled = $0 }))
                         .disabled(rendezvousActive && !trackersOn && !dhtOn)
-                    Text(discoveryNote)
-                        .font(.footnote).foregroundStyle(.secondary)
-                    TextEditor(text: $rendezvousText)
-                        .font(.footnote.monospaced())
-                        .frame(minHeight: 70)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                    Picker("Sign in with", selection: $rendezvousUsesToken) {
-                        Text("Username & password").tag(false)
-                        Text("Token").tag(true)
+                } header: {
+                    Text("Discovery")
+                } footer: {
+                    Text("How this device finds the others. One must stay on, and rendezvous only counts once it has a server. The DHT uses a little more data and battery. An admin panel's setting for this device wins. Reconnect to apply.")
+                }
+
+                if rendezvousOn {
+                    Section {
+                        ZStack(alignment: .topLeading) {
+                            if rendezvousText.isEmpty {
+                                Text("https://rendezvous.example.com")
+                                    .font(.footnote.monospaced())
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 8).padding(.leading, 5)
+                                    .allowsHitTesting(false)
+                            }
+                            TextEditor(text: $rendezvousText)
+                                .font(.footnote.monospaced())
+                                .frame(minHeight: 60)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
+                        }
+                        if !rendezvousActive {
+                            Label("Add a server, or switch rendezvous off above.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote).foregroundStyle(.orange)
+                        }
+                        Picker("Sign-in", selection: $rendezvousUsesToken) {
+                            Text("Password").tag(false)
+                            Text("Token").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        if rendezvousUsesToken {
+                            SecureField("Token (optional)", text: $rendezvousToken)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        } else {
+                            TextField("Username (optional)", text: $rendezvousUser)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            SecureField("Password (optional)", text: $rendezvousPass)
+                        }
+                        if let problem = OverlayConfig.rendezvousCredential(usesToken: rendezvousUsesToken, user: rendezvousUser,
+                                                                             pass: rendezvousPass, token: rendezvousToken).problem {
+                            Text(problem + " Until it's fixed, the saved sign-in is kept.")
+                                .font(.footnote).foregroundStyle(.red)
+                        }
+                    } header: {
+                        Text("Rendezvous servers")
+                    } footer: {
+                        Text("One https:// URL per line. They find peers over plain HTTPS on networks that block BitTorrent. Leave the sign-in empty if the server is open. A join QR fills all of this in. Reconnect to apply.")
                     }
-                    .pickerStyle(.segmented)
-                    if rendezvousUsesToken {
-                        SecureField("Rendezvous token", text: $rendezvousToken)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                    } else {
-                        TextField("Rendezvous username", text: $rendezvousUser)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        SecureField("Rendezvous password", text: $rendezvousPass)
-                    }
-                    if let problem = OverlayConfig.rendezvousCredential(usesToken: rendezvousUsesToken, user: rendezvousUser,
-                                                                         pass: rendezvousPass, token: rendezvousToken).problem {
-                        Text(problem + " Until it's fixed, the saved sign-in is kept.")
-                            .font(.footnote).foregroundStyle(.red)
-                    }
-                    Text("Rendezvous servers: one https:// URL per line. They find peers over plain HTTPS on networks that block BitTorrent. Leave the sign-in blank if the server is open. Reconnect to apply.")
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
 
                 Section("Trackers") {
@@ -328,14 +350,6 @@ struct SettingsView: View {
         rendezvousOn && OverlayConfig.hasRendezvousServer(
             rendezvousText.split(whereSeparator: { $0.isNewline || $0 == "," }).map(String.init))
     }
-    private var discoveryNote: String {
-        var s = "How this device finds the others. At least one must stay on — the last one can't be switched off, and the rendezvous only counts once a server URL is entered below. The DHT uses a little more data and battery. Your network admin can set these for every device from an admin panel; their setting wins. Reconnect to apply."
-        if rendezvousOn && !rendezvousActive {
-            s = "Rendezvous is on but has no server yet — enter one below. " + s
-        }
-        return s
-    }
-
     private var logSizeLabel: String {
         guard logBytes > 0 else { return "nothing yet" }
         return ByteCountFormatter.string(fromByteCount: logBytes, countStyle: .file)

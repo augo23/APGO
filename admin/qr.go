@@ -124,17 +124,17 @@ func handleQR(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			msg = html.EscapeString(err.Error())
 		}
-		fmt.Fprint(w, qrPage("", "", msg))
+		fmt.Fprint(w, qrPage("", "", "", msg))
 		return
 	}
 
 	png, err := qrcode.Encode(string(payload), qrcode.Medium, 512)
 	if err != nil {
-		fmt.Fprint(w, qrPage("", "", "could not render the QR code: "+html.EscapeString(err.Error())))
+		fmt.Fprint(w, qrPage("", "", "", "could not render the QR code: "+html.EscapeString(err.Error())))
 		return
 	}
 	dataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
-	fmt.Fprint(w, qrPage(dataURI, html.EscapeString(jp.NetworkName), ""))
+	fmt.Fprint(w, qrPage(dataURI, html.EscapeString(jp.NetworkName), html.EscapeString(joinSecurityNote(jp)), ""))
 }
 
 // qrAuthForm asks for the admin username + password before the QR is shown.
@@ -157,11 +157,12 @@ func qrAuthForm(msg string) string {
 `, ``)
 }
 
-func qrPage(dataURI, network, msg string) string {
+func qrPage(dataURI, network, security, msg string) string {
 	body := ""
 	if dataURI != "" {
 		body = `<img class="qr" src="` + dataURI + `" alt="Join QR code" width="300" height="300">
     <p class="net">Network: <strong>` + network + `</strong></p>
+    <p class="sec">` + security + `</p>
     <p class="warn">Anyone who scans this joins your network. Treat it like a password — don't screenshot or share it.</p>`
 	} else {
 		body = `<p class="msg">` + msg + `</p>`
@@ -178,7 +179,7 @@ func qrPage(dataURI, network, msg string) string {
   h1{font-size:18px;margin:0}p.sub{color:var(--muted);font-size:13px;margin:6px 0 16px}
   .qr{background:#fff;border-radius:12px;padding:12px;width:300px;height:300px;image-rendering:pixelated}
   .net{margin:14px 0 4px;font-size:14px}.warn{color:#e6b400;font-size:12px;margin:8px 0 0}
-  .msg{color:#e6b400;font-size:14px}
+  .msg{color:#e6b400;font-size:14px}.sec{color:var(--muted);font-size:12px;margin:6px 0 0}
   a.back{display:inline-block;margin-top:18px;color:var(--muted);font-size:13px;text-decoration:none;border:1px solid var(--line);padding:9px 16px;border-radius:10px}
 </style></head><body>
   <div class="card">
@@ -188,4 +189,22 @@ func qrPage(dataURI, network, msg string) string {
     <div><a class="back" href="/">← Back to dashboard</a></div>
   </div>
 </body></html>`
+}
+
+// joinSecurityNote says what a device that scans the QR will do about the
+// admin key and zero trust, so the admin can see it before handing it out.
+func joinSecurityNote(jp joinPayload) string {
+	fp := jp.AdminKeyFP
+	if len(fp) > 23 {
+		fp = fp[:23] + "\u2026"
+	}
+	switch {
+	case jp.ZeroTrust:
+		return "Zero trust: on. A device that scans this pins the admin key (" + fp +
+			") and requires zero trust from its first connection. It is admitted once an admin approves it, which also certifies it."
+	case jp.AdminKeyFP != "":
+		return "Admin key pinned (" + fp + "). Zero trust is off on this network; devices that join switch to it on their own when the network does."
+	default:
+		return "This network has no admin key yet, so a device that scans this trusts the first admin key a peer offers. Set one up before using zero trust."
+	}
 }

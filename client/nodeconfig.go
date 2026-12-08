@@ -688,6 +688,14 @@ func applyNodeConfigLive(c SignedNodeConfig, source string) {
 			changed = append(changed, "socks5="+socks5ListenDesc())
 		}
 	}
+	// An admin record older than the switch on this computer leaves exit
+	// mode alone (exitlocal.go).
+	if c.ExitNode != nil && source == "admin" {
+		if newer, localOn := localExitDecisionNewer(adminExitRecordTs(selfPubB64())); newer && localOn != *c.ExitNode {
+			log.Printf("[nodecfg] keeping this computer's own exit-node setting (%v): it was set after the admin's record (exit_node=%v)", localOn, *c.ExitNode)
+			c.ExitNode = nil
+		}
+	}
 	if c.ExitNode != nil {
 		if err := setExitNodeEnabled(*c.ExitNode); err != nil {
 			log.Printf("[nodecfg] could not %s exit-node mode: %v",
