@@ -71,6 +71,7 @@ type exitInfo struct {
 func initExit(cfg *ClientConfig) {
 	amExit = cfg.ExitNode
 	exitWanted.Store(cfg.ExitNode)
+	noteStartupExitSetting(cfg.ExitNode) // exitlocal.go
 	exitAllowLAN = cfg.ExitAllowLAN
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("EXIT_ALLOW_LAN"))); v != "" {
 		exitAllowLAN = v == "1" || v == "true" || v == "yes" || v == "on"

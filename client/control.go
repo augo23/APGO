@@ -1466,6 +1466,8 @@ func startControlServer(socketPath string) {
 			http.Error(w, "exit_node required", http.StatusBadRequest)
 			return
 		}
+		// Set at this computer: newer than any admin record (exitlocal.go).
+		noteLocalExitDecision(*req.ExitNode)
 		if err := setExitNodeEnabled(*req.ExitNode); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
