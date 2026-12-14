@@ -415,7 +415,10 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			case <-ticker.C:
 			}
 			tickN++
-			heavy := tickN%slowGossipEvery == 1
+			// First tick + every ~minute. With slowGossipEvery == 1 (keepalive
+			// >= 60s) tickN%1 is always 0, so the old "== 1" test never ran the
+			// heavy gossip at all (fixed the same way on the desktop client).
+			heavy := slowGossipEvery == 1 || tickN%slowGossipEvery == 1
 			// Another node may hold this device's overlay address — from a
 			// stale admin provision, or because two keys derived the same
 			// address. Check on the tick as well as on gossip arrival, so the
@@ -430,10 +433,19 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				keepalive = append(keepalive, ip.To4()...)
 			}
 			exitAd := buildExitAnnounce()
-			var seed, sealed []byte
+			// BATTERY: only the keepalive (which holds the NAT mapping open),
+			// PEX (endpoints to punch) and PQ negotiation need this cadence.
+			// Roster and PQ status are DIRECTORY state: new peers get them on
+			// connect, so a once-a-minute refresh is plenty, as on the desktop
+			// client. This was 5-6 packets per route per 10s, each one waking
+			// the radio on this phone and on every phone peer it sends to.
+			// The roster is also built once per tick, not once per peer.
+			var seed, sealed, rosterFrame, pqStatus []byte
 			if heavy {
 				seed = buildAdminSeed()
 				sealed = buildSealedKeyFrame()
+				rosterFrame = buildRosterFrame()
+				pqStatus = buildPQStatus()
 			}
 			for _, addr := range GlobalSessions.EstablishedAddrs() {
 				s := GlobalSessions.GetByAddr(addr)
@@ -456,15 +468,17 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				}
 				// Roster gossip: us + our direct peers, so every node keeps a
 				// steady directory of the network (relay-only peers included).
-				if roster := buildRosterFrame(); roster != nil {
-					_ = sendPacket(GlobalConn, addr, s, roster)
+				if rosterFrame != nil {
+					_ = sendPacket(GlobalConn, addr, s, rosterFrame)
 				}
 				if pqEnabled && pqInitiator(s.peerStatic) && !pqReady(s.peerStatic) {
 					if offer := buildPQOffer(s.peerStatic); offer != nil {
 						_ = sendPacket(GlobalConn, addr, s, offer)
 					}
 				}
-				_ = sendPacket(GlobalConn, addr, s, buildPQStatus())
+				if pqStatus != nil {
+					_ = sendPacket(GlobalConn, addr, s, pqStatus)
+				}
 			}
 			// Upgrade roster-known nodes without a direct session to direct
 			// (relayed punch signaling; throttled per node inside).
@@ -491,22 +505,39 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 		if !pqEnabled {
 			return
 		}
-		t := time.NewTicker(1500 * time.Millisecond)
+		// BATTERY: 1.5s only while some peer is still negotiating. Once every
+		// peer is PQ-ready the loop idles at 5s
+		// instead of waking the process 40 times a minute to find nothing to
+		// do. A new session is picked up within one idle tick (an outbound one
+		// offers at once on connect), and the keepalive loop also re-offers.
+		const fast, idle = 1500 * time.Millisecond, 5 * time.Second
+		t := time.NewTicker(fast)
 		defer t.Stop()
+		cur := fast
 		for {
 			select {
 			case <-stop:
 				return
 			case <-t.C:
 			}
+			pending := false
 			for _, addr := range GlobalSessions.EstablishedAddrs() {
 				s := GlobalSessions.GetByAddr(addr)
 				if s == nil || !s.Established() || !pqInitiator(s.peerStatic) || pqReady(s.peerStatic) {
 					continue
 				}
+				pending = true
 				if offer := buildPQOffer(s.peerStatic); offer != nil {
 					_ = sendPacket(GlobalConn, addr, s, offer)
 				}
+			}
+			next := idle
+			if pending {
+				next = fast
+			}
+			if next != cur {
+				cur = next
+				t.Reset(cur)
 			}
 		}
 	}()

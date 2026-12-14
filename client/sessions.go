@@ -109,6 +109,95 @@ type backoffState struct {
 	// never real", and those deserve opposite retry policies (see
 	// RecordFailure).
 	everOK bool
+	// fastUntil is set when an ESTABLISHED session on this endpoint was just
+	// torn down (MarkRouteLost). Until then, retries run every
+	// lostRouteRetryEvery instead of climbing to the 60s cap.
+	fastUntil time.Time
+	// lostKey is the static key of the peer whose session was lost here, so
+	// the retry loop can stop dialling this endpoint once that peer is
+	// reachable over another route (LostRouteCovered).
+	lostKey [32]byte
+}
+
+// After an established route is lost, both ends must re-punch at roughly the
+// same time: behind address/port-restricted NATs, a handshake only gets
+// through while the receiver's own recent outbound packet holds its filter
+// open, and on home routers that window is typically 30s. Two sides that each
+// retry once a minute can miss each other indefinitely. That is what turned a
+// one-minute blackout at a remote node into 17 minutes of downtime: the
+// network was back within a couple of minutes, but the two sides' attempts
+// did not line up until a periodic full tracker announce happened to make both
+// dial at once. Retrying every 10s for the first 10 minutes keeps both sides'
+// filters open for each other, so the pair reconverges on its own as soon as
+// the path works, with no rendezvous server, relay or port forward involved.
+// It costs one handshake initiation per lost endpoint every 10s, bounded.
+const (
+	lostRouteRetryEvery = 10 * time.Second
+	lostRouteFastWindow = 10 * time.Minute
+)
+
+// MarkRouteLost records that the established session to peer on addr has just
+// died of LIVENESS (silence or key desync; never revocation): the endpoint is
+// known-good (everOK), its back-off is cleared so the next retry pass dials it
+// at once, and failures back off no further than lostRouteRetryEvery for
+// lostRouteFastWindow.
+func (t *SessionTable) MarkRouteLost(addr *net.UDPAddr, peer [32]byte) {
+	if t == nil || addr == nil {
+		return
+	}
+	key := addr.String()
+	now := time.Now()
+	t.mu.Lock()
+	b := t.peerBackoff[key]
+	if b == nil {
+		b = &backoffState{}
+		t.peerBackoff[key] = b
+	}
+	b.failures = 0
+	b.until = now
+	b.everOK = true
+	b.fastUntil = now.Add(lostRouteFastWindow)
+	b.lostKey = peer
+	t.mu.Unlock()
+}
+
+// RouteJustLost reports whether addr was marked lost by liveness within
+// lostRouteFastWindow. Revocation tear-downs never mark a route, so this is
+// false for them and their endpoints are not queued for re-dialling.
+func (t *SessionTable) RouteJustLost(addr *net.UDPAddr) bool {
+	if t == nil || addr == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	b := t.peerBackoff[addr.String()]
+	return b != nil && time.Now().Before(b.fastUntil)
+}
+
+// LostRouteCovered reports whether addr is a lost route whose peer no longer
+// needs it: the peer is connected over another address, or has been revoked.
+// Re-punching a backup route while the peer is already reachable would make
+// every fresh session briefly take over as primary (a slower path, so a
+// latency spike) and then hand traffic back: pointless churn.
+func (t *SessionTable) LostRouteCovered(addr *net.UDPAddr) bool {
+	if t == nil || addr == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	b := t.peerBackoff[addr.String()]
+	if b == nil || b.lostKey == ([32]byte{}) {
+		return false
+	}
+	if revocations != nil && revocations.isRevoked(b.lostKey) {
+		return true
+	}
+	for a, s := range t.byAddr {
+		if a != addr.String() && s.established && s.peerStatic == b.lostKey {
+			return true
+		}
+	}
+	return false
 }
 
 type session struct {
@@ -368,6 +457,7 @@ func (t *SessionTable) evictStale() {
 		// the dead endpoint.
 		ipLearning.ForgetAddr(addr)
 		t.dropPeerCryptoIfNoRoute(lostKeys[i])
+		t.MarkRouteLost(addr, lostKeys[i])
 		if cb != nil {
 			go cb(addr)
 		}
@@ -501,6 +591,11 @@ func (t *SessionTable) RecordFailure(addr *net.UDPAddr) {
 	if !b.everOK && b.failures >= staleEndpointFailures {
 		wait = staleEndpointBackoff
 	}
+	// A route that was established moments ago is re-punched on a short,
+	// flat interval (see MarkRouteLost).
+	if time.Now().Before(b.fastUntil) && wait > lostRouteRetryEvery {
+		wait = lostRouteRetryEvery
+	}
 	b.until = time.Now().Add(wait)
 }
 
@@ -520,6 +615,9 @@ func (t *SessionTable) RecordSuccess(addr *net.UDPAddr) {
 	b.failures = 0
 	b.until = time.Now()
 	b.everOK = true
+	// The route is back: it is no longer a lost route.
+	b.fastUntil = time.Time{}
+	b.lostKey = [32]byte{}
 	t.mu.Unlock()
 }
 
@@ -932,6 +1030,7 @@ func (t *SessionTable) NoteDecryptFailure(addr *net.UDPAddr) {
 	// clear ours (if no route remains) so the reconnect re-offers PQ instead
 	// of both sides assuming a dead layer is still up.
 	t.dropPeerCryptoIfNoRoute(peerKey)
+	t.MarkRouteLost(addr, peerKey)
 	if cb != nil {
 		go cb(addr)
 	}

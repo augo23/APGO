@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1494,36 +1495,100 @@ var (
 	lz4ReaderPool = sync.Pool{New: func() any { return lz4.NewReader(nil) }}
 )
 
+// compressPool backs the compressor's output, which used to be a fresh
+// bytes.Buffer per packet. A plain OUTPUT buffer with an explicit lifetime
+// (sendPacket returns it once the datagram is written): it never aliases the
+// receive buffer, unlike the receive-side changes reverted on 2026-08-10
+// (docs/ios-lan-relay-diagnosis.md).
+var compressPool = sync.Pool{New: func() any { b := make([]byte, maxFrameSize); return &b }}
+
+// sliceWriter is an io.Writer that appends into a caller-owned buffer, so the
+// compressor can write into a POOLED slice.
+type sliceWriter struct{ b []byte }
+
+func (w *sliceWriter) Write(p []byte) (int, error) { w.b = append(w.b, p...); return len(p), nil }
+
+var sliceWriterPool = sync.Pool{New: func() any { return new(sliceWriter) }}
+
+// compressSkip counts consecutive packets whose compression was not worth
+// keeping. BATTERY: LZ4 cannot shrink already-compressed bytes, and a phone's
+// traffic is almost all exactly that: TLS, QUIC, video. Every one of those
+// packets used to pay a full LZ4 pass whose output was thrown away, plus a
+// fresh buffer and error object. After a run of failures stop trying, and
+// sample one packet in compressRetryEvery so traffic that becomes
+// compressible is still picked up. Same gate as the desktop client.
+// Wire-compatible: the receiver already accepts compressed and uncompressed
+// frames side by side.
+var compressSkip atomic.Int64
+
+// Sentinel errors: these fire on every packet of an incompressible stream.
+var (
+	errPayloadTooSmall   = errors.New("payload below MinSize, skipping compression")
+	errCompressBackedOff = errors.New("compression backed off: recent payloads were incompressible")
+	errCompressNoGain    = errors.New("compression not beneficial for this payload")
+)
+
+const (
+	compressGiveUpAfter = 32  // consecutive useless attempts before backing off
+	compressRetryEvery  = 512 // packets to skip before sampling again
+)
+
+// compressWorthTrying gates the compressor on its recent hit rate.
+func compressWorthTrying() bool {
+	n := compressSkip.Load()
+	if n < compressGiveUpAfter {
+		return true
+	}
+	return (n-compressGiveUpAfter)%compressRetryEvery == 0
+}
+
 func compressAndFrame(data []byte) ([]byte, error) {
+	out, err := compressAndFrameTo(nil, data)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), out...), nil
+}
+
+// compressAndFrameTo is compressAndFrame writing into a caller-supplied
+// buffer (nil is allowed and allocates). The returned slice aliases dst.
+func compressAndFrameTo(dst, data []byte) ([]byte, error) {
 	if len(data) < compressionCfg.MinSize {
-		return nil, errors.New("payload below MinSize, skipping compression")
+		return nil, errPayloadTooSmall
+	}
+	if !compressWorthTrying() {
+		compressSkip.Add(1)
+		return nil, errCompressBackedOff
 	}
 
-	var buf bytes.Buffer
-	buf.Grow(len(data))
-
-	buf.Write(compressedTag[:])
+	w := sliceWriterPool.Get().(*sliceWriter)
+	defer sliceWriterPool.Put(w)
+	w.b = append(dst[:0], compressedTag[:]...)
 
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
-	buf.Write(lenBuf[:])
+	w.b = append(w.b, lenBuf[:]...)
 
-	// Recycle the encoder; Reset re-points it at buf without allocating.
-	w := lz4WriterPool.Get().(*lz4.Writer)
-	w.Reset(&buf)
-	_, err := w.Write(data)
+	// Recycle the encoder; Reset re-points it at w without allocating.
+	lw := lz4WriterPool.Get().(*lz4.Writer)
+	lw.Reset(w)
+	_, err := lw.Write(data)
 	if err == nil {
-		err = w.Close()
+		err = lw.Close()
 	}
-	lz4WriterPool.Put(w)
+	lz4WriterPool.Put(lw)
 	if err != nil {
+		compressSkip.Add(1)
 		return nil, fmt.Errorf("lz4 compress: %w", err)
 	}
 
-	result := buf.Bytes()
+	result := w.b
+	w.b = nil
 	if len(result) >= len(data) {
-		return nil, errors.New("compression not beneficial for this payload")
+		compressSkip.Add(1)
+		return nil, errCompressNoGain
 	}
+	compressSkip.Store(0)
 	return result, nil
 }
 
@@ -1572,13 +1637,19 @@ func sendPacket(conn *net.UDPConn, addr *net.UDPAddr, s *session, payload []byte
 	// (data, relayed/exit packets, and admin-key control frames) — except the PQ
 	// negotiation frames themselves. pqWrap is a no-op until the layer is ready.
 	if pqEnabled && s != nil && !isPQNegotiation(payload) {
-		if w, ok := pqWrap(s.peerStatic, payload); ok {
+		// Pooled output buffer (pq.go pqWrapTo); returned when this
+		// function has written the datagram.
+		pqb := pqWrapPool.Get().(*[]byte)
+		defer pqWrapPool.Put(pqb)
+		if w, ok := pqWrapTo((*pqb)[:0], s.peerStatic, payload); ok {
 			payload = w
 		}
 	}
 	toEncrypt := payload
 	if compressionCfg.Enabled {
-		if compressed, err := compressAndFrame(payload); err == nil {
+		cb := compressPool.Get().(*[]byte)
+		defer compressPool.Put(cb)
+		if compressed, err := compressAndFrameTo((*cb)[:0], payload); err == nil {
 			toEncrypt = compressed
 		}
 	}
@@ -2475,6 +2546,13 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 
 	// Broadcaster goroutine — send to 255.255.255.255 every 5s.
 	go func() {
+		// iOS refuses UDP broadcast without Apple's restricted multicast
+		// entitlement, which this app does not have (see the unicast sweep
+		// below). There every beacon failed, after opening a socket per
+		// interface every 5s: a CPU wake-up for nothing. Android broadcasts.
+		if runtime.GOOS == "ios" {
+			return
+		}
 		broadcastAddr := &net.UDPAddr{
 			IP:   net.IPv4bcast,
 			Port: discPort,

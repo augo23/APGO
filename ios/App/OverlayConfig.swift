@@ -3,8 +3,15 @@ import Foundation
 /// OverlayConfig is the user-facing network configuration. It serializes to the
 /// same JSON shape the Go overlay core (mobile/bridge.go `Config`) parses.
 struct OverlayConfig: Codable, Equatable {
+    // Stable profile id: names this profile's Keychain item (SecretStore).
+    // Optional so configs saved by older builds still decode (they decode as
+    // nil and get an id in loadAll); a new profile gets one here.
+    var id: String? = UUID().uuidString
     var networkName: String = ""          // shared network identity (info-hash seed)
-    var psk: String = ""                  // "base64:..." pre-shared key
+    // "base64:..." pre-shared key. Held in memory like any other field, but
+    // persisted only in the Keychain: saveAll blanks it (and rendezvousAuth)
+    // in the copy written to UserDefaults.
+    var psk: String = ""
     var friendlyName: String = ""         // human label shown to peers
     var useExit: Bool = false             // route ALL traffic via an exit node (full VPN)
     var exitPeer: String = ""             // pin ONE exit (overlay IP / device name / key / "public"); "" = fastest
@@ -152,7 +159,9 @@ struct OverlayConfig: Codable, Equatable {
     // --- persistence ---------------------------------------------------------
     // The config MUST survive app relaunches and network changes (a dropped
     // Wi-Fi connection was wiping the scanned QR settings because config lived
-    // only in @State). Configs persist as JSON in UserDefaults.
+    // only in @State). Configs persist as JSON in UserDefaults, WITHOUT their
+    // secrets: the PSK and rendezvous credential go to the Keychain
+    // (Shared/SecretStore.swift), one item per profile id.
     //
     // Multi-network: the app stores a LIST of network profiles plus the index
     // of the selected one, so the user can save several networks (home, work,
@@ -183,27 +192,108 @@ struct OverlayConfig: Codable, Equatable {
         networkName.isEmpty ? "New network" : networkName
     }
 
-    /// Load all saved network profiles (never empty — creates/migrates one).
+    /// Load all saved network profiles (never empty — creates/migrates one),
+    /// with their secrets filled in from the Keychain.
     static func loadAll() -> [OverlayConfig] {
+        var list: [OverlayConfig]
         if let data = UserDefaults.standard.data(forKey: listKey),
-           let list = try? JSONDecoder().decode([OverlayConfig].self, from: data),
-           !list.isEmpty {
-            return list
+           let decoded = try? JSONDecoder().decode([OverlayConfig].self, from: data),
+           !decoded.isEmpty {
+            list = decoded
+        } else if let data = UserDefaults.standard.data(forKey: storageKey),
+                  let cfg = try? JSONDecoder().decode(OverlayConfig.self, from: data) {
+            // Migrate the pre-profiles single config.
+            list = [cfg]
+        } else {
+            return [OverlayConfig()]
         }
-        // Migrate the pre-profiles single config, or start fresh.
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let cfg = try? JSONDecoder().decode(OverlayConfig.self, from: data) {
-            let list = [cfg]
-            saveAll(list)
-            return list
+
+        // A profile that still carries a secret in UserDefaults was saved by a
+        // build before the Keychain move (or its Keychain write failed): keep
+        // that copy and let saveAll below move it. Otherwise read the
+        // Keychain. Assigning missing ids also needs a save.
+        var needsSave = UserDefaults.standard.object(forKey: storageKey) != nil
+        for i in list.indices {
+            if list[i].id == nil {
+                list[i].id = UUID().uuidString
+                needsSave = true
+            }
+            if !list[i].secrets.isEmpty {
+                needsSave = true
+                continue
+            }
+            switch SecretStore.read(service: SecretStore.profileService, account: list[i].id!) {
+            case .found(let s):
+                list[i].secrets = s
+                unreadableIDs.remove(list[i].id!)
+            case .notFound:
+                unreadableIDs.remove(list[i].id!)
+            case .failed:
+                unreadableIDs.insert(list[i].id!)
+            }
         }
-        return [OverlayConfig()]
+        if needsSave { saveAll(list) }
+        return list
     }
 
-    /// Persist all profiles.
+    /// Profiles whose Keychain item could not be read at load time. Their
+    /// secrets are blank in memory only because of that, so saveAll must not
+    /// take the blank for "cleared" and delete the item.
+    private static var unreadableIDs = Set<String>()
+
+    /// The secret fields, as one value.
+    var secrets: OverlaySecrets {
+        get { OverlaySecrets(psk: psk, rendezvousAuth: rendezvousAuth ?? "") }
+        set {
+            psk = newValue.psk
+            rendezvousAuth = newValue.rendezvousAuth.isEmpty ? nil : newValue.rendezvousAuth
+        }
+    }
+
+    /// Persist all profiles: secrets to the Keychain, the rest to UserDefaults.
     static func saveAll(_ list: [OverlayConfig]) {
-        if let data = try? JSONEncoder().encode(list) {
+        var stored = list
+        var keep = Set<String>()
+        for i in stored.indices {
+            let id = stored[i].id ?? UUID().uuidString
+            stored[i].id = id
+            keep.insert(id)
+            let s = stored[i].secrets
+            // onChange saves on every keystroke: only touch the Keychain when
+            // the value actually changed.
+            var safe: Bool
+            if s.isEmpty && unreadableIDs.contains(id) {
+                safe = true   // unknown, not cleared: leave the item alone
+            } else {
+                switch SecretStore.read(service: SecretStore.profileService, account: id) {
+                case .found(let old) where old == s:
+                    safe = true
+                case .notFound where s.isEmpty:
+                    safe = true
+                case .found where s.isEmpty:
+                    SecretStore.delete(service: SecretStore.profileService, account: id)
+                    safe = true
+                default:
+                    safe = s.isEmpty || SecretStore.write(s, service: SecretStore.profileService, account: id)
+                    if safe { unreadableIDs.remove(id) }
+                }
+            }
+            // Blank the secrets in the UserDefaults copy only once the
+            // Keychain holds them: losing the network key to a failed write
+            // would be worse than leaving it where it was.
+            if safe { stored[i].secrets = OverlaySecrets() }
+        }
+        if let data = try? JSONEncoder().encode(stored) {
             UserDefaults.standard.set(data, forKey: listKey)
+            // The pre-profiles key still held a plaintext PSK after the old
+            // migration; the list is authoritative now.
+            UserDefaults.standard.removeObject(forKey: storageKey)
+        }
+        // Items of deleted profiles. Skipped while any item was unreadable:
+        // listing would likely fail the same way, and a partial list must not
+        // look like "everything else is orphaned".
+        if unreadableIDs.isEmpty {
+            SecretStore.deleteAll(service: SecretStore.profileService, except: keep)
         }
     }
 
@@ -285,11 +375,12 @@ struct OverlayConfig: Codable, Equatable {
         overlayIP = subnetPrefix() + (octet.isEmpty ? "0" : octet)
     }
 
-    /// JSON payload handed to the overlay core via providerConfiguration.
-    func toJSON() -> String {
+    /// JSON payload for the overlay core. The copy stored in the VPN
+    /// profile's providerConfiguration is built with includeSecrets: false;
+    /// the extension adds the secrets from the Keychain (SecretStore).
+    func toJSON(includeSecrets: Bool = true) -> String {
         var dict: [String: Any] = [
             "network_name": networkName,
-            "psk": psk,
             "friendly_name": friendlyName,
             "use_exit": useExit,
             "use_public_exits": usePublicExits ?? false,
@@ -308,7 +399,6 @@ struct OverlayConfig: Codable, Equatable {
             "manage_trackers": trackersEdited ?? false,
             "stun_servers": stunServers,
             "rendezvous_servers": rendezvousServers,
-            "rendezvous_auth": (rendezvousAuth ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             "dht": dht ?? false,
             "trackers_enabled": trackersEnabled ?? true,
             "rendezvous_enabled": rendezvousEnabled ?? true,
@@ -331,6 +421,10 @@ struct OverlayConfig: Codable, Equatable {
         if !nonce.isEmpty { dict["wipe_state_nonce"] = nonce }
         let c = cipher.trimmingCharacters(in: .whitespacesAndNewlines)
         if !c.isEmpty { dict["cipher"] = c }
+        if includeSecrets {
+            dict[OverlaySecrets.pskKey] = psk
+            dict[OverlaySecrets.rendezvousAuthKey] = (rendezvousAuth ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let data = try? JSONSerialization.data(withJSONObject: dict, options: [])
         return data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }

@@ -123,6 +123,20 @@ func saveSettingsForm(r *http.Request) (string, error) {
 		return "", fmt.Errorf("the admin key fingerprint must look like sha256: followed by 43 characters")
 	}
 	c.ExitNode = r.FormValue("exit_node") == "on"
+	// Internal exit node is an admin setting (exitsign.go). The form carries
+	// the state it was shown with, so the password is asked for only when the
+	// switch itself was changed, not on every save.
+	exitWas := prevExitNode
+	if v := r.FormValue("exit_node_was"); v != "" {
+		exitWas = v == "on"
+	}
+	if c.NetworkName == prevNet && c.ExitNode != exitWas {
+		if _, running := runningExitNode(); running {
+			if err := publishExitNodeSetting(c.ExitNode, r.FormValue("exit_admin_password")); err != nil {
+				return "", err
+			}
+		}
+	}
 	// Full VPN (use_exit, exit_peer, use_public_exits) is set from the Full
 	// VPN panel on the dashboard's main page (fullvpn.go), not this form, so
 	// the saved values are kept as loaded.
@@ -224,9 +238,13 @@ func saveSettingsForm(r *http.Request) (string, error) {
 		if np != r.FormValue("admin_new_password_confirm") {
 			return "", fmt.Errorf("the new network admin passwords don't match — type the same one in both boxes")
 		}
+		if err := desktopPasswordGate(); err != nil {
+			return "", err
+		}
 		if err := changeAdminPassword(r.FormValue("admin_current_password"), np); err != nil {
 			return "", err
 		}
+		desktopLoginOK()
 		notify("Network admin password changed — redistributing the key.")
 	}
 
@@ -241,9 +259,13 @@ func saveSettingsForm(r *http.Request) (string, error) {
 		if u == "" || len(np) < 6 {
 			return "", fmt.Errorf("dashboard username is required and the new password must be at least 6 characters")
 		}
+		if err := desktopPasswordGate(); err != nil {
+			return "", err
+		}
 		if !verifyCurrentPassword(r.FormValue("dash_current_password")) {
 			return "", fmt.Errorf("current dashboard password is incorrect")
 		}
+		desktopLoginOK()
 		nc, err := newCreds(u, np)
 		if err == nil {
 			err = saveCreds(nc)
@@ -312,9 +334,15 @@ func settingsPage(c mConfig) string {
 	if c.IPv6 {
 		ipv6Checked = "checked"
 	}
-	exitNodeChecked := ""
-	if c.ExitNode {
-		exitNodeChecked = "checked"
+	// Show what the running client actually does: an admin setting for this
+	// computer outranks the saved local value.
+	exitOn := c.ExitNode
+	if on, ok := runningExitNode(); ok {
+		exitOn = on
+	}
+	exitNodeChecked, exitNodeWas := "", "off"
+	if exitOn {
+		exitNodeChecked, exitNodeWas = "checked", "on"
 	}
 	maxClients := ""
 	if c.PublicExitMaxClients > 0 {
@@ -358,6 +386,7 @@ func settingsPage(c mConfig) string {
 		"{{ZTCHECK}}", checkedIf(c.ZeroTrust),
 		"{{ADMINFP}}", html.EscapeString(c.AdminKeyFP),
 		"{{EXITNODECHECK}}", exitNodeChecked,
+		"{{EXITNODEWAS}}", exitNodeWas,
 		"{{PUBLICEXITCHECK}}", checkedIf(c.PublicExit),
 		"{{PXUP}}", html.EscapeString(c.PublicExitUpLimit),
 		"{{PXDOWN}}", html.EscapeString(c.PublicExitDownLimit),
@@ -600,8 +629,15 @@ const settingsTmpl = `<!DOCTYPE html>
     <section role="tabpanel" id="pane-sharing" aria-labelledby="tab-sharing" hidden>
       <p class="sub">What this device offers to others. Each uses this computer's bandwidth.</p>
 
-      <label class="check"><input type="checkbox" name="exit_node" {{EXITNODECHECK}}> Internal exit node</label>
-      <div class="hint">Lets devices on <b>your</b> network send their internet traffic out through this computer (they see it with a green <b style="color:#3fb950">E</b>). Applies immediately.</div>
+      <label class="check"><input type="checkbox" id="exit_node" name="exit_node" {{EXITNODECHECK}}> Internal exit node</label>
+      <input type="hidden" name="exit_node_was" value="{{EXITNODEWAS}}">
+      <div class="hint">Lets devices on <b>your</b> network send their internet traffic out through this computer (they see it with a green <b style="color:#3fb950">E</b>). This is a network admin setting: it is signed and shared with every node. Applies immediately.</div>
+      <div id="exit_admin_pw" style="margin-left:24px" hidden>
+        <label for="exit_admin_password">Network admin password</label>
+        <input id="exit_admin_password" name="exit_admin_password" type="password" autocomplete="current-password">
+        <div class="hint">Needed to change this setting. Under zero trust, an admin device's passphrase works too.</div>
+      </div>
+      <script>(function(){var b=document.getElementById("exit_node"),p=document.getElementById("exit_admin_pw"),w=b.checked;b.addEventListener("change",function(){p.hidden=(b.checked===w);});})();</script>
 
       <label class="check"><input type="checkbox" name="public_relay" {{PUBLICRELAYCHECK}}> Be a public relay</label>
       <div class="hint">Forwards encrypted traffic for <b>anyone's</b> devices that can't connect directly. It can read nothing. Best on a machine with a good connection that stays online. Applies on reconnect.</div>

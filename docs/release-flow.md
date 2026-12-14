@@ -67,7 +67,9 @@ exactly what the Mac built — the two sides cannot disagree on the version.
   magnet links lose their seeds, and the site picks up the new magnets.json
   automatically.
 - Postman (tracker2.postman.i2p) refuses announces for an infohash nobody
-  has uploaded there, so every release must be registered. release.yml's
+  has uploaded there, so every release must be registered. The I2P torrent
+  also announces to opentracker.dg2.i2p, an open tracker, so I2P peers can
+  find the seeder before (or without) the Postman upload. release.yml's
   final step does it through apgo-website's i2pd HTTP proxy, running
   apgo-website's `i2paddr/postman-upload.py`. It succeeds if Postman already
   lists the torrent, so re-runs are harmless. If it fails, the run turns red,

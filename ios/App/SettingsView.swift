@@ -82,13 +82,13 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                         TextField("last octet", text: $octet)
                             .keyboardType(.numberPad)
-                            .onChange(of: octet) { _ in config.applyLastOctet(octet) }
+                            .onChange(of: octet) { config.applyLastOctet(octet) }
                             .frame(width: 70)
                     }
                     TextField("Subnet CIDR", text: $config.overlayCIDR)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onChange(of: config.overlayCIDR) { _ in config.applyLastOctet(octet) }
+                        .onChange(of: config.overlayCIDR) { config.applyLastOctet(octet) }
                     Text("This device's address on the overlay. Blank last octet auto-assigns.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }

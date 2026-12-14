@@ -138,7 +138,7 @@ struct ContentView: View {
                         // The tunnel only reads its config at start, so a live
                         // toggle must restart it — otherwise it silently does
                         // nothing until the next manual reconnect.
-                        .onChange(of: config.useExit) { _ in
+                        .onChange(of: config.useExit) {
                             if isConnected || isBusy {
                                 Task { await tunnel.reconnect(config: config) }
                             }
@@ -146,7 +146,7 @@ struct ContentView: View {
                     Toggle("Use public exit nodes when my network has none", isOn: Binding(
                         get: { config.usePublicExits ?? false },
                         set: { config.usePublicExits = $0 }))
-                        .onChange(of: config.usePublicExits) { _ in
+                        .onChange(of: config.usePublicExits) {
                             if config.useExit && (isConnected || isBusy) {
                                 Task { await tunnel.reconnect(config: config) }
                             }
@@ -180,7 +180,7 @@ struct ContentView: View {
                     Toggle("Use public relays", isOn: Binding(
                         get: { config.usePublicRelays ?? true },
                         set: { config.usePublicRelays = $0 }))
-                        .onChange(of: config.usePublicRelays) { _ in
+                        .onChange(of: config.usePublicRelays) {
                             if isConnected || isBusy {
                                 Task { await tunnel.reconnect(config: config) }
                             }
@@ -427,12 +427,12 @@ struct ContentView: View {
         }
         // Re-check when returning from Settings (the user may have just
         // flipped the Local Network toggle for APGO).
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
             if phase == .active { lanCheck.check() }
         }
         // Close any open sheet the moment the app locks — sheets present above
         // the window root, so they would otherwise stay visible over the lock.
-        .onChange(of: appLock.isLocked) { locked in
+        .onChange(of: appLock.isLocked) { _, locked in
             if locked {
                 showSettings = false
             }
@@ -443,7 +443,7 @@ struct ContentView: View {
         // (and the "Peers (N)" count) lagged the actual connection by up to a
         // full poll interval — the "UI doesn't update the connection in time"
         // symptom.
-        .onChange(of: tunnel.status) { newStatus in
+        .onChange(of: tunnel.status) { _, newStatus in
             if newStatus == .connected {
                 Task { await refreshPeers() }
             } else if newStatus != .reasserting {
@@ -452,7 +452,7 @@ struct ContentView: View {
         }
         // Persist every change into the selected profile's slot so a network
         // drop or relaunch never loses the scanned QR / settings.
-        .onChange(of: config) { _ in
+        .onChange(of: config) {
             guard networks.indices.contains(selected) else { return }
             networks[selected] = config
             OverlayConfig.saveAll(networks)

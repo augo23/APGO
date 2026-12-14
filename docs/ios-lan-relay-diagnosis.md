@@ -169,3 +169,26 @@ In the Console log, filtered to the extension:
 In the app: `tx_flood` climbing while `tx_direct` stays flat is finding G. A `LAN` badge means the
 route is on an attached subnet; `direct` means private but not on one of *this device's* subnets
 (different VLAN, a secondary NIC, or a Docker/bridge address the peer advertised).
+
+---
+
+## Battery follow-up (2026-12-08)
+
+The revert above also left the mobile core without the desktop's send-side battery work. Restored,
+send side only. The receive side (in-place decrypt and PQ unwrap) stays reverted.
+
+| Change | Where | Why it is safe |
+|---|---|---|
+| Compression back-off: after 32 incompressible packets, sample 1 in 512 | `overlay.go` `compressWorthTrying` | Wire-compatible: receivers already accept compressed and uncompressed frames |
+| Pooled compressor output, sentinel errors | `overlay.go` `compressAndFrameTo`, `compressPool` | Output buffer, returned after the datagram is written |
+| Pooled PQ wrap buffer | `pq.go` `pqWrapTo`, `pqWrapPool` | Output buffer only. The nonce is still random per packet (no salt+counter) |
+| Roster and PQ status on the once-a-minute tick | `run.go` keepalive loop | Same as the desktop. PQ status now also goes out on connect (`syncAdminStateTo`) |
+| Heavy tick fires when `keepalive_seconds` >= 60 | `run.go` | The `% n == 1` test never fired for n == 1 (already fixed on the desktop) |
+| No broadcast beacons on iOS | `overlay.go` | iOS refuses broadcast without the multicast entitlement. The unicast sweep is unchanged at 30s |
+| PQ re-offer loop idles at 5s once every peer is PQ-ready | `run.go` | 1.5s while any peer is negotiating, as before |
+
+The keepalive interval and the LAN sweep cadence are unchanged on purpose. See the notes on them in
+`client/main.go` and finding B above.
+
+Measured on an encrypted (incompressible) 1280-byte packet through PQ wrap + compression: 9
+allocations to 0, about a third less CPU. Tests: `battery_test.go`.

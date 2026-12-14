@@ -28,7 +28,7 @@ Write-Host "=== APGO Windows installer ===" -ForegroundColor Cyan
 # made every download in this script fail or hang with no explanation.
 try {
     [Net.ServicePointManager]::SecurityProtocol =
-        [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11
+        [Net.SecurityProtocolType]::Tls12
 } catch {
     Write-Host "  (could not raise the TLS version; downloads may fail on old Windows)"
 }
@@ -42,8 +42,12 @@ try {
 #                      most common reason a PowerShell installer "just hangs".
 #   -TimeoutSec      : without it a stalled connection waits forever, showing
 #                      nothing at all on screen.
+#
+# -Sha256 pins what may be installed. TLS only proves the bytes came from the
+# host; the pin also catches a compromised or mirrored host, and a truncated
+# download. Anything that gets executed or loaded (Go, wintun.dll) is pinned.
 function Get-File {
-    param([string]$Url, [string]$OutFile, [int]$TimeoutSec = 300)
+    param([string]$Url, [string]$OutFile, [int]$TimeoutSec = 300, [string]$Sha256 = '')
     Write-Host "  downloading $Url"
     try {
         Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec
@@ -52,6 +56,13 @@ function Get-File {
     }
     if (-not (Test-Path $OutFile) -or (Get-Item $OutFile).Length -eq 0) {
         throw "download produced an empty file: $Url"
+    }
+    if ($Sha256) {
+        $got = (Get-FileHash -Algorithm SHA256 -Path $OutFile).Hash.ToLowerInvariant()
+        if ($got -ne $Sha256.ToLowerInvariant()) {
+            Remove-Item $OutFile -Force -ErrorAction SilentlyContinue
+            throw "checksum mismatch for $Url`n  expected $Sha256`n  got      $got"
+        }
     }
 }
 
@@ -93,7 +104,13 @@ function Expand-Zip {
 
 # --- prerequisites: auto-install Go if missing or too old -------------------
 $GoMin    = [version]'1.23.1'
-$GoTarget = '1.24.5'
+# Matches the go directive in client/ and desktop/go.mod. To bump it, take the
+# new hashes from https://go.dev/dl/?mode=json and update both together.
+$GoTarget = '1.26.11'
+$GoSha256 = @{
+    'amd64' = '71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0'
+    'arm64' = 'a4c7e96d431ad186392a25e00db525839c6ee3840e80385e3c187e41e4f1f8d2'
+}
 $arch     = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
 
 function Get-GoVersion {
@@ -125,7 +142,7 @@ function Install-Go {
     $url  = "https://go.dev/dl/go$Ver.windows-$arch.zip"
     $zip  = Join-Path $env:TEMP "go$Ver.zip"
     Write-Host "Downloading Go $Ver ($arch) — this is a large file, please wait..."
-    Get-File -Url $url -OutFile $zip
+    Get-File -Url $url -OutFile $zip -Sha256 $GoSha256[$arch]
     $dest = Join-Path $env:LOCALAPPDATA 'APGO'
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     Remove-Item -Recurse -Force (Join-Path $dest 'go') -ErrorAction SilentlyContinue
@@ -246,7 +263,8 @@ try {
 
     Write-Host "Fetching wintun.dll..."
     $zip  = Join-Path $env:TEMP 'wintun.zip'
-    Get-File -Url 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
+    Get-File -Url 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip `
+        -Sha256 '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
     $wdst = Join-Path $env:TEMP 'wintun-extract'
     Remove-Item -Recurse -Force $wdst -ErrorAction SilentlyContinue
     Expand-Zip -Zip $zip -Dest $wdst

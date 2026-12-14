@@ -3,9 +3,18 @@ package main
 // loginthrottle.go adds brute-force resistance to the dashboard login. PBKDF2
 // (600k iterations) already makes each guess cost tens of milliseconds, but
 // nothing stopped an attacker from pipelining thousands of attempts. This adds
-// a per-source-IP exponential backoff: after a few failures the source must
-// wait, growing up to a cap, and successes reset it. In-memory only (resets on
-// restart), which is fine for a live-guessing defense.
+// a per-source exponential backoff: after a few failures the source must
+// wait, growing up to a cap, and successes reset it.
+//
+// Two details matter for this to hold:
+//
+//   - An attempt is counted when it STARTS (loginBegin), as a failure, and
+//     only a success clears it. Counting after the password check left a
+//     window the length of the PBKDF2 run: a burst of parallel requests all
+//     passed the check before any failure was recorded.
+//   - A source is an IPv4 address or an IPv6 /64. Hosts are routinely given a
+//     whole /64, so keying on the full IPv6 address let one attacker rotate
+//     through billions of fresh "sources", each with its own free attempts.
 
 import (
 	"encoding/json"
@@ -105,48 +114,54 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// loginAllowed reports whether this source may attempt a login now, and if not,
-// how long it must wait.
-func loginAllowed(ip string) (bool, time.Duration) {
-	loginMu.Lock()
-	defer loginMu.Unlock()
-	a := loginAttempts[ip]
-	if a == nil {
-		return true, 0
+// throttleKey maps a source IP to the unit the backoff is kept for: the
+// address itself for IPv4, its /64 for IPv6.
+func throttleKey(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
 	}
-	if wait := time.Until(a.nextOK); wait > 0 {
-		return false, wait
-	}
-	return true, 0
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
-// loginFailed records a failed attempt and arms the backoff.
-func loginFailed(ip string) {
+// loginBegin reports whether this source may attempt a login now, and if not,
+// how long it must wait. When it may, the attempt is recorded at once as a
+// failure (and the backoff armed), so parallel requests cannot all slip in
+// before the first result; call loginSucceeded if the password turns out
+// right.
+func loginBegin(ip string) (bool, time.Duration) {
+	key := throttleKey(ip)
 	loginMu.Lock()
 	defer loginMu.Unlock()
 	pruneLoginLocked()
-	a := loginAttempts[ip]
+	a := loginAttempts[key]
 	if a == nil {
 		a = &loginAttempt{}
-		loginAttempts[ip] = a
+		loginAttempts[key] = a
+	}
+	if wait := time.Until(a.nextOK); wait > 0 {
+		return false, wait
 	}
 	a.fails++
 	a.lastSeen = time.Now()
 	if a.fails > loginFreeAttempts {
 		// Exponential: base * 2^(fails-free-1), capped.
-		backoff := loginBackoffBase << uint(a.fails-loginFreeAttempts-1)
-		if backoff <= 0 || backoff > loginBackoffMax {
-			backoff = loginBackoffMax
+		backoff := loginBackoffMax
+		if shift := a.fails - loginFreeAttempts - 1; shift < 20 {
+			if b := loginBackoffBase << uint(shift); b > 0 && b < loginBackoffMax {
+				backoff = b
+			}
 		}
 		a.nextOK = time.Now().Add(backoff)
 	}
 	saveLoginThrottleLocked() // durable so a restart can't clear the penalty
+	return true, 0
 }
 
 // loginSucceeded clears any backoff for a source after a valid login.
 func loginSucceeded(ip string) {
 	loginMu.Lock()
-	delete(loginAttempts, ip)
+	delete(loginAttempts, throttleKey(ip))
 	saveLoginThrottleLocked()
 	loginMu.Unlock()
 }

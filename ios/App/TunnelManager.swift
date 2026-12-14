@@ -29,13 +29,51 @@ final class TunnelManager: ObservableObject {
             self.manager = mgr
             observe(mgr)
             self.status = mgr.connection.status
+            await scrubLegacySecrets(mgr)
         } catch {
             self.lastError = error.localizedDescription
         }
     }
 
+    /// A VPN profile saved by a build before the Keychain move carries the
+    /// PSK inside configJSON. Move it to a tunnel Keychain item and save the
+    /// profile without it. Only while the tunnel is down: changing the
+    /// profile of a running tunnel can make iOS stop it. A running tunnel's
+    /// profile is replaced on the next Connect anyway.
+    private func scrubLegacySecrets(_ mgr: NETunnelProviderManager) async {
+        guard status == .disconnected || status == .invalid,
+              let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol,
+              var conf = proto.providerConfiguration,
+              conf["secretsID"] == nil,
+              let json = conf["configJSON"] as? String,
+              let split = OverlaySecrets.extract(from: json),
+              !split.secrets.isEmpty else { return }
+        let id = UUID().uuidString
+        guard SecretStore.write(split.secrets, service: SecretStore.tunnelService, account: id) else { return }
+        conf["configJSON"] = split.json
+        conf["secretsID"] = id
+        proto.providerConfiguration = conf
+        mgr.protocolConfiguration = proto
+        do {
+            try await mgr.saveToPreferences()
+            SecretStore.deleteAll(service: SecretStore.tunnelService, except: [id])
+        } catch {
+            SecretStore.delete(service: SecretStore.tunnelService, account: id)
+            try? await mgr.loadFromPreferences()   // drop the unsaved edit
+        }
+    }
+
     /// Save the profile and connect. `config` holds the user's network settings.
     func connect(config: OverlayConfig) async {
+        // The secrets go to a fresh Keychain item; the VPN profile names it
+        // and never holds the PSK itself (Shared/SecretStore.swift).
+        let secretsID = UUID().uuidString
+        var secrets = config.secrets
+        secrets.rendezvousAuth = secrets.rendezvousAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SecretStore.write(secrets, service: SecretStore.tunnelService, account: secretsID) else {
+            self.lastError = "Could not store the network key in the Keychain. Unlock the device and try again."
+            return
+        }
         do {
             let mgr = manager ?? NETunnelProviderManager()
 
@@ -44,7 +82,8 @@ final class TunnelManager: ObservableObject {
             // serverAddress is display-only for a P2P overlay.
             proto.serverAddress = config.networkName
             proto.providerConfiguration = [
-                "configJSON": config.toJSON(),
+                "configJSON": config.toJSON(includeSecrets: false),
+                "secretsID": secretsID,
                 "overlayIP": config.overlayIP,
                 "overlayNetwork": config.overlayNetwork(),
                 "fullTunnel": config.useExit
@@ -76,7 +115,15 @@ final class TunnelManager: ObservableObject {
             mgr.onDemandRules = [onDemand]
             mgr.isOnDemandEnabled = true
 
-            try await mgr.saveToPreferences()
+            do {
+                try await mgr.saveToPreferences()
+            } catch {
+                SecretStore.delete(service: SecretStore.tunnelService, account: secretsID)
+                throw error
+            }
+            // The saved profile names secretsID now; items from earlier
+            // connects are unreachable.
+            SecretStore.deleteAll(service: SecretStore.tunnelService, except: [secretsID])
             try await mgr.loadFromPreferences()   // reload to get a valid connection
             self.manager = mgr
             observe(mgr)
