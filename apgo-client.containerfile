@@ -20,12 +20,12 @@ COPY --from=build /out/overlay-client /usr/local/bin/overlay-client
 
 # Bake the network config INTO the image as a read-only seed. At runtime the
 # entrypoint copies it into the /config volume on first start (see below), so
-# the container never depends on a host bind mount — which is what broke reboot
-# recovery when config was mounted from ephemeral /dev/shm deploy scratch.
+# the container never depends on a host bind mount, which would not survive a
+# reboot if it pointed at temporary storage.
 # NOTE: only the NETWORK-WIDE settings (network_name, psk, overlay_cidr, …) are
 # baked; the per-node identity (node.key) is generated at runtime into the
 # volume and is never part of the image. The psk lives in this layer, so keep
-# the image in a private registry (as this project already assumes).
+# the image in a private registry.
 COPY config/client.yaml config/trackers.txt /seed/
 
 # First-run seeder: populate the persistent /config volume from /seed without
@@ -116,15 +116,15 @@ if [ -n "${NODE_PUBLIC_IPS:-}" ] && [ -n "${NODE_NAME:-}" ]; then
     echo "[entrypoint] node $NODE_NAME -> public ${_ip}:${_port} (EXTRA_CANDIDATES=$EXTRA_CANDIDATES)"
   else
     echo "[entrypoint] WARNING: NODE_PUBLIC_IPS has no entry for node '$NODE_NAME' —" \
-         "peers will use the STUN-observed address, which in this cluster may be the" \
+         "peers will use the STUN-observed address, which may be the" \
          "egress node rather than this one. Add '$NODE_NAME=<public-ip>' to NODE_PUBLIC_IPS."
   fi
 fi
 
-# LAN CANDIDATES, AUTO-DETECTED (2026-10-19). Nothing is configured per node.
+# LAN CANDIDATES, AUTO-DETECTED. Nothing is configured per node.
 # A pod on a node that shares a public IP with the peers trying to reach it
 # (any node at a site where the devices also live) only advertises
-# <public ip>:6970. Those peers can only reach that through NAT loopback, which
+# <public ip>:<port>. Those peers can only reach that through NAT loopback, which
 # most home routers do not do, and the pod's LAN-discovery beacon never leaves
 # the pod network - so laptops/phones on the same LAN ended up relayed or with
 # no path at all. Fix: advertise every private IPv4 address the NODE itself
@@ -133,7 +133,7 @@ fi
 # Remote peers cannot reach a private address and move on to the public one.
 #
 # How: the container is privileged and /proc of the HOST is mounted at
-# /host/proc (apgo.yaml), so nsenter can read the host's interfaces. Skipped:
+# /host/proc (a read-only hostPath mount of /proc), so nsenter can read the host's interfaces. Skipped:
 # loopback, CNI/pod/tunnel/overlay interfaces and non-private addresses.
 # LAN_CANDIDATES=off disables it; anything else (default "auto") enables it.
 if [ "${LAN_CANDIDATES:-auto}" != off ] && [ -e /host/proc/1/ns/net ] && command -v nsenter >/dev/null 2>&1; then

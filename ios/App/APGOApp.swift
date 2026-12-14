@@ -19,7 +19,7 @@ struct APGOApp: App {
                         .zIndex(1)
                 }
             }
-            .onChange(of: scenePhase) { phase in
+            .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active:
                     // Prompt as soon as we're frontmost again (also covers launch).

@@ -214,16 +214,36 @@ func handlePQReply(peer [32]byte, ct []byte) {
 // pqWrap wraps an inner IPv4 packet for a PQ-ready peer, or returns (nil,false)
 // if PQ isn't ready (caller then sends the packet classically).
 func pqWrap(peer [32]byte, pkt []byte) ([]byte, bool) {
+	return pqWrapTo(nil, peer, pkt)
+}
+
+// pqWrapPool recycles the buffer pqWrapTo builds into (see sendPacket).
+var pqWrapPool = sync.Pool{New: func() any { b := make([]byte, maxFrameSize); return &b }}
+
+// pqWrapTo is pqWrap writing into a caller-supplied buffer (nil allocates).
+// BATTERY: the old version allocated the nonce, the magic prefix, and then
+// grew that prefix twice inside Seal, on every datagram, with the GC set to
+// collect at +20% (bridge.go). The nonce is still RANDOM, exactly as before
+// (the salt+counter scheme was reverted on 2026-08-10, see
+// docs/ios-lan-relay-diagnosis.md); it is just read straight into the frame.
+// On Apple platforms crypto/rand is arc4random_buf, which makes no syscall.
+// This is an output buffer only: it never aliases the receive buffer.
+func pqWrapTo(dst []byte, peer [32]byte, pkt []byte) ([]byte, bool) {
 	p := pqGet(peer)
 	if p == nil || p.aead == nil {
 		return nil, false
 	}
-	nonce := make([]byte, p.aead.NonceSize())
+	ns := p.aead.NonceSize()
+	need := len(pqMagic) + ns + len(pkt) + p.aead.Overhead()
+	if cap(dst) < need {
+		dst = make([]byte, 0, need)
+	}
+	out := append(dst[:0], pqMagic...)
+	out = out[:len(pqMagic)+ns]
+	nonce := out[len(pqMagic):]
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, false
 	}
-	out := append([]byte(nil), pqMagic...)
-	out = append(out, nonce...)
 	return p.aead.Seal(out, nonce, pkt, nil), true
 }
 

@@ -204,6 +204,10 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 		send(buildSealedKeyFrame())
 	}
 	send(buildNameAnnounce())
+	// Our post-quantum state, now that the keepalive loop only re-sends it on
+	// the once-a-minute tick (run.go): without this a new session showed no
+	// PQ shield for up to a minute. Same as the desktop client.
+	send(buildPQStatus())
 	for _, e := range revocations.list() {
 		if e.Signed && e.Rec != nil {
 			send(buildRevocationFrame(*e.Rec))

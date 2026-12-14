@@ -8,7 +8,10 @@ COPY go.mod ./
 COPY *.go ./
 RUN CGO_ENABLED=0 go build -o /rendezvous .
 
-FROM alpine:3.20
+FROM alpine:3.21
 COPY --from=build /rendezvous /rendezvous
+# Unprivileged, like apgo-rendezvous.containerfile: port 8080 needs no
+# capabilities and the server keeps no state on disk.
+USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/rendezvous"]

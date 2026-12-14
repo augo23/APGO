@@ -3323,6 +3323,35 @@ func addKnownPeer(p string) {
 	knownPeersMu.Unlock()
 }
 
+// rememberLostRoute puts the endpoint of an ESTABLISHED session that just
+// went silent back into knownPeers, so holePunchRetryLoop keeps re-dialling it.
+//
+// Without this, a lost route was retried only while some discovery source had
+// advertised it in the last knownPeerExpiry. A long-lived session to a remote
+// node (one behind NAT with no port forward, reached only on its punched
+// mapping) usually outlives that window, so after the teardown nothing on this
+// side dialled it again: the link stayed down until the far side happened to
+// call back, which took from 2 to 36 minutes in practice, and longer whenever
+// the rendezvous server was unreachable at the same time. MarkRouteLost makes
+// the retries run every lostRouteRetryEvery for lostRouteFastWindow (both ends
+// do this, so their punches overlap), then at the normal known-good cap of
+// 60s; the entry expires knownPeerExpiry after the loss unless it is
+// re-advertised. addKnownPeer still refuses overlay and self endpoints.
+func rememberLostRoute(addr *net.UDPAddr) {
+	// A relay circuit's synthetic 240/4 address is not dialable: the relay
+	// client re-opens circuits itself.
+	if addr == nil || addr.IP == nil || addr.Port == 0 || isSyntheticRelayAddr(addr) {
+		return
+	}
+	// Only routes lost to liveness (MarkRouteLost, called by the session
+	// table before this callback runs). The same callback fires when a peer
+	// is REVOKED, and a revoked peer must not be re-dialled.
+	if !GlobalSessions.RouteJustLost(addr) {
+		return
+	}
+	addKnownPeer(addr.String())
+}
+
 func knownPeerList() []string {
 	knownPeersMu.Lock()
 	defer knownPeersMu.Unlock()
@@ -3356,6 +3385,11 @@ func holePunchRetryLoop(kp keypair, psk []byte) {
 				continue
 			}
 			if GlobalSessions.ShouldSkip(addr) {
+				continue
+			}
+			// A lost route whose peer is back on another address (or was
+			// revoked) needs no re-punch; see LostRouteCovered.
+			if GlobalSessions.LostRouteCovered(addr) {
 				continue
 			}
 			go connectToPeer(p, kp, psk)
@@ -5157,10 +5191,12 @@ func main() {
 
 	// On session loss: always drop overlay-IP mappings that point at the
 	// dead endpoint (stale mappings blackhole the send path after the peer
-	// reconnects from a new address). In passive mode, additionally re-poll
-	// all trackers immediately rather than waiting for the next tick.
+	// reconnects from a new address), and keep re-dialling the lost endpoint
+	// (rememberLostRoute). In passive mode, additionally re-poll all trackers
+	// immediately rather than waiting for the next tick.
 	GlobalSessions.SetSessionLostCallback(func(addr *net.UDPAddr) {
 		ipLearning.ForgetAddr(addr)
+		rememberLostRoute(addr)
 		if !passive {
 			return
 		}

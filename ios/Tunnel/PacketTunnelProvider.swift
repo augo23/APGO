@@ -17,13 +17,40 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         guard
             let proto = protocolConfiguration as? NETunnelProviderProtocol,
             let conf = proto.providerConfiguration,
-            let json = conf["configJSON"] as? String,
+            var json = conf["configJSON"] as? String,
             let overlayIP = conf["overlayIP"] as? String,
             let overlayNet = conf["overlayNetwork"] as? String   // e.g. "10.22.55.0"
         else {
             completionHandler(NSError(domain: "APGO", code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "missing tunnel configuration"]))
             return
+        }
+
+        // The PSK and rendezvous credential are not in the VPN profile: the
+        // app keeps them in the Keychain item named by secretsID
+        // (Shared/SecretStore.swift). A profile saved by an older app build
+        // has no secretsID and still carries them in configJSON.
+        if let secretsID = conf["secretsID"] as? String {
+            let fail = { (msg: String) in
+                completionHandler(NSError(domain: "APGO", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: msg]))
+            }
+            switch SecretStore.read(service: SecretStore.tunnelService, account: secretsID) {
+            case .found(let secrets):
+                guard let merged = secrets.inject(into: json) else {
+                    fail("invalid tunnel configuration")
+                    return
+                }
+                json = merged
+            case .notFound:
+                fail("the network key is missing — open APGO and connect again")
+                return
+            case .failed(let st):
+                // Typically: restarted on demand after a reboot, before the
+                // first unlock. iOS retries the on-demand connect later.
+                fail("the network key is not readable yet (Keychain status \(st)) — unlock the device")
+                return
+            }
         }
 
         // Assign the overlay IP. In full-VPN mode route EVERYTHING through the

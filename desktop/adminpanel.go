@@ -74,9 +74,12 @@ func startAdminServer() {
 		if r.Method == http.MethodPost {
 			// Bind another network's key file to this one (adminkeybind.go).
 			_ = r.ParseForm()
-			if err := bindForeignAdminKey(r.FormValue("bind_password")); err != nil {
+			if err := desktopPasswordGate(); err != nil {
+				msg = err.Error()
+			} else if err := bindForeignAdminKey(r.FormValue("bind_password")); err != nil {
 				msg = err.Error()
 			} else {
+				desktopLoginOK()
 				msg = "Admin key bound to this network and distributed to your devices."
 			}
 		}
@@ -175,8 +178,27 @@ func startAdminServer() {
 	mux.HandleFunc("/api/discovery-network", apiAuth(handleDiscoveryNetwork))
 	registerMultinetPanel(mux)
 
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
+	srv := &http.Server{Handler: localOnly(http.NewCrossOriginProtection().Handler(mux)), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
 	go func() { _ = srv.Serve(ln) }()
+}
+
+// localOnly refuses any request whose Host is not this panel's own loopback
+// address. Binding 127.0.0.1 stops other machines, but not a web page: a
+// site whose DNS name is re-pointed at 127.0.0.1 (DNS rebinding) becomes
+// "same origin" with the panel and could drive /setup or /login. The browser
+// still sends that site's name as Host, so checking it closes the hole.
+// Cross-origin POSTs from other pages on 127.0.0.1 are refused separately by
+// http.CrossOriginProtection.
+func localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, port, _ := net.SplitHostPort(adminAddr)
+		switch r.Host {
+		case adminAddr, "localhost:" + port:
+			next.ServeHTTP(w, r)
+		default:
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}
+	})
 }
 
 func openAdminPanel() {
@@ -299,18 +321,17 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		if desktopLoginWait() > 0 {
+		if desktopLoginBegin() > 0 {
 			http.Redirect(w, r, "/login?e=1", http.StatusSeeOther)
 			return
 		}
 		_ = r.ParseForm()
 		if c, ok := loadCreds(); ok && c.matches(r.FormValue("username"), r.FormValue("password")) {
-			desktopLoginResult(true)
+			desktopLoginOK()
 			setSessionCookie(w)
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		desktopLoginResult(false)
 		http.Redirect(w, r, "/login?e=1", http.StatusSeeOther)
 		return
 	}
@@ -357,10 +378,15 @@ func handleAccount(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
+		if err := desktopPasswordGate(); err != nil {
+			fmt.Fprint(w, accountPage(err.Error()))
+			return
+		}
 		if !verifyCurrentPassword(r.FormValue("current_password")) {
 			fmt.Fprint(w, accountPage("Current password is incorrect."))
 			return
 		}
+		desktopLoginOK()
 		u := strings.TrimSpace(r.FormValue("new_username"))
 		p := r.FormValue("new_password")
 		if u == "" || len(p) < 6 {
@@ -696,32 +722,42 @@ var (
 	desktopLoginNextOK time.Time
 )
 
-// desktopLoginWait is how long until the next attempt may be checked (0 = now).
-func desktopLoginWait() time.Duration {
+// desktopLoginBegin starts one password check. It returns how long to wait
+// when attempts are being refused (0 = go ahead). A permitted attempt is
+// counted as a failure at once, so a burst of parallel requests cannot all
+// get through before the first wrong password is recorded; desktopLoginOK
+// clears the count when the password turns out right.
+func desktopLoginBegin() time.Duration {
 	desktopLoginMu.Lock()
 	defer desktopLoginMu.Unlock()
 	if d := time.Until(desktopLoginNextOK); d > 0 {
 		return d
 	}
-	return 0
-}
-
-func desktopLoginResult(ok bool) {
-	desktopLoginMu.Lock()
-	defer desktopLoginMu.Unlock()
-	if ok {
-		desktopLoginFails = 0
-		desktopLoginNextOK = time.Time{}
-		return
-	}
 	if desktopLoginFails < 1000 {
 		desktopLoginFails++
 	}
 	if desktopLoginFails > 5 {
-		d := time.Second << uint(desktopLoginFails-6)
-		if d <= 0 || d > 30*time.Second {
-			d = 30 * time.Second
+		d := 30 * time.Second
+		if shift := desktopLoginFails - 6; shift < 5 {
+			d = time.Second << uint(shift)
 		}
 		desktopLoginNextOK = time.Now().Add(d)
 	}
+	return 0
+}
+
+// desktopLoginOK resets the backoff after a correct password.
+func desktopLoginOK() {
+	desktopLoginMu.Lock()
+	defer desktopLoginMu.Unlock()
+	desktopLoginFails = 0
+	desktopLoginNextOK = time.Time{}
+}
+
+// desktopPasswordGate is desktopLoginBegin for handlers that report errors.
+func desktopPasswordGate() error {
+	if wait := desktopLoginBegin(); wait > 0 {
+		return fmt.Errorf("too many attempts — try again in %d seconds", int(wait.Seconds())+1)
+	}
+	return nil
 }

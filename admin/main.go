@@ -133,7 +133,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              listenAddr,
-		Handler:           securityHeaders(mux),
+		Handler:           securityHeaders(crossOriginGuard(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -281,6 +281,17 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// crossOriginGuard refuses state-changing requests (anything but GET, HEAD and
+// OPTIONS) that a browser marks as coming from another origin, using
+// Sec-Fetch-Site or, from older browsers, Origin against Host. The SameSite
+// cookie already keeps other sites out; this also covers same-site origins
+// (another port or subdomain of the same host) and every POST handler,
+// including the HTML forms that never had an X-Requested-With check.
+// Non-browser clients send neither header and pass unchanged.
+func crossOriginGuard(next http.Handler) http.Handler {
+	return http.NewCrossOriginProtection().Handler(next)
 }
 
 func requireAuthAPI(next http.HandlerFunc) http.HandlerFunc {
@@ -468,7 +479,7 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		// Per-IP brute-force backoff: after a few failures a source must wait.
 		ip := clientIP(r)
-		if ok, wait := loginAllowed(ip); !ok {
+		if ok, wait := loginBegin(ip); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 			http.Redirect(w, r, "/login?e=2", http.StatusSeeOther)
 			return
@@ -477,7 +488,6 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		u := r.FormValue("username")
 		p := r.FormValue("password")
 		if !checkLogin(u, p) {
-			loginFailed(ip)
 			http.Redirect(w, r, "/login?e=1", http.StatusSeeOther)
 			return
 		}
@@ -583,12 +593,24 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
+		// Binding a key and changing its password both check the admin key
+		// password. Same backoff as /login, or a stolen session could guess
+		// that password here as fast as the KDF allows.
+		ip := clientIP(r)
+		checksPassword := r.FormValue("bind_password") != "" || r.FormValue("new_password") != "" || adminKeyAvailable()
+		if checksPassword {
+			if ok, wait := loginBegin(ip); !ok {
+				fmt.Fprint(w, adminKeyPage(fmt.Sprintf("Too many attempts. Try again in %d seconds.", int(wait.Seconds())+1)))
+				return
+			}
+		}
 		// Bind another network's key file to this network (adminkeybind.go).
 		if bp := r.FormValue("bind_password"); bp != "" {
 			if err := bindForeignAdminKey(bp); err != nil {
 				fmt.Fprint(w, adminKeyPage(err.Error()))
 				return
 			}
+			loginSucceeded(ip)
 			fmt.Fprint(w, adminKeyPage("Admin key bound to this network and distributed to every node."))
 			return
 		}
@@ -602,6 +624,7 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprint(w, adminKeyPage(err.Error()))
 				return
 			}
+			loginSucceeded(ip)
 			fmt.Fprint(w, adminKeyPage("Network admin password changed — the re-encrypted key is being distributed to every node."))
 			return
 		}
@@ -706,10 +729,18 @@ func handleAccount(w http.ResponseWriter, r *http.Request) {
 			fail("The new passwords don't match — type the same password in both boxes.")
 			return
 		}
+		// Same backoff as /login: a stolen session must not be able to
+		// guess the password here unthrottled.
+		ip := clientIP(r)
+		if ok, wait := loginBegin(ip); !ok {
+			fail(fmt.Sprintf("Too many attempts. Try again in %d seconds.", int(wait.Seconds())+1))
+			return
+		}
 		if !verifyCurrentPassword(cur) {
 			fail("Current password is incorrect.")
 			return
 		}
+		loginSucceeded(ip)
 		nc, err := newCreds(nu, np)
 		if err == nil {
 			err = saveCreds(nc)
