@@ -30,7 +30,7 @@ func ztCtl(method, path string, body []byte) (int, []byte, error) {
 	return ctlPost(path, body)
 }
 
-func ztBackLink() string { return "/network" }
+func ztBackLink() string { return "/network#network" }
 
 // ctlOn calls the control API of the client on sock.
 func ctlOn(sock, method, path string, body []byte) (int, []byte, error) {

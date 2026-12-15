@@ -46,6 +46,13 @@ func serveSettingsForm(initial mConfig) {
 	finish := func() { once.Do(func() { close(done) }) }
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/rendezvous-test", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("t") != token {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		handleRendezvousTest(w, r)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("t") != token {
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -496,6 +503,7 @@ const settingsTmpl = `<!DOCTYPE html>
   .toggle{position:absolute;right:10px;top:9px;font-size:12px;color:var(--muted);background:none;border:0;cursor:pointer}
   .genbtn{margin-top:8px;padding:9px 14px;font-size:13px;font-weight:600;color:var(--fg);background:var(--field);border:1px solid var(--line);border-radius:10px;cursor:pointer}
   .genbtn:hover{border-color:var(--accent)}
+  .genbtn:disabled{opacity:.5;cursor:default}
   .hint{color:var(--muted);font-size:12px;margin-top:6px}
   label.check + .hint{margin-left:24px}
   .grid2{display:flex;gap:8px;flex-wrap:wrap}
@@ -576,6 +584,7 @@ const settingsTmpl = `<!DOCTYPE html>
       <h2>Network-wide policy</h2>
       <div class="links">
         <a href="/network">Discovery for every node, security policy &amp; identity rotation →</a>
+        <a href="/zero-trust">Zero trust: device certificates &amp; access rules →</a>
       </div>
       <div class="hint">Settings for other devices (relay, exit, IPv6, name and address) are in each node's <b>Settings…</b> sheet on the dashboard.</div>
     </section>
@@ -618,6 +627,8 @@ const settingsTmpl = `<!DOCTYPE html>
           <input id="rendezvous_token" name="rendezvous_token" type="password" value="{{RVTOKEN}}" spellcheck="false" autocomplete="off" placeholder="blank if open">
         </div>
         <div class="hint">Leave blank if the server is open. Included in the Join QR code, so phones that scan it need no typing.</div>
+        <button type="button" class="genbtn" id="rv_test">Test rendezvous servers</button>
+        <div id="rv_test_out" aria-live="polite"></div>
       </div>
       <div class="hint" style="margin-top:14px">At least one of these three always stays on. A network admin can also set them for every device at once (Network tab → Discovery for every node), which takes precedence over the boxes here.</div>
 
@@ -669,6 +680,7 @@ const settingsTmpl = `<!DOCTYPE html>
     <button class="save" type="submit">Save</button>
     <div class="savenote">Saves every tab.</div>
   </form>
+  <script>` + rendezvousTestJS + `</script>
   <script>
     (function(){
       // Tabs. All panes stay in ONE form so a single Save keeps every field;
@@ -754,6 +766,18 @@ const settingsTmpl = `<!DOCTYPE html>
       }
       kind.addEventListener('change', showKind);
       showKind();
+
+      // "Test rendezvous servers": each comma-separated address with the
+      // sign-in in the boxes, tested by the app (rendezvoustest.go). The
+      // standalone window's token rides along in location.search.
+      var rvBtn=document.getElementById('rv_test'), rvOut=document.getElementById('rv_test_out');
+      rvTestWatch(rvBtn, rvOut, rvurl, ['rendezvous_kind','rendezvous_user','rendezvous_pass','rendezvous_token']
+        .map(function(id){ return document.getElementById(id); }));
+      rvBtn.addEventListener('click', function(){
+        rvTest(rvBtn, rvOut, rvurl.value.split(','), {kind: kind.value,
+          user: document.getElementById('rendezvous_user').value, pass: document.getElementById('rendezvous_pass').value,
+          token: document.getElementById('rendezvous_token').value}, '/api/rendezvous-test' + location.search);
+      });
     })();
   </script>
 </body></html>`

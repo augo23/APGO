@@ -68,7 +68,8 @@ func main() {
 	mux.HandleFunc("/login", handleLogin)
 	mux.HandleFunc("/setup", handleSetup)
 	mux.HandleFunc("/logout", handleLogout)
-	mux.HandleFunc("/static/", handleStatic) // public assets (logo) for the login page
+	mux.HandleFunc("/static/", handleStatic)                   // public assets (logo) for the login page
+	mux.HandleFunc("/static/rvtest.js", serveRendezvousTestJS) // rendezvous "Test" button (rvtestui.go)
 	mux.HandleFunc("/favicon.ico", handleFavicon)
 	mux.HandleFunc("/api/info", requireAuthAPI(handleAPIInfo))
 	mux.HandleFunc("/api/config", requireAuthAPI(handleAPIConfig))
@@ -101,6 +102,7 @@ func main() {
 	mux.HandleFunc("/api/network", requireAuthAPI(handleAPINetwork))
 	mux.HandleFunc("/api/set-ipv6", requireAuthAPI(handleAPISetIPv6))
 	mux.HandleFunc("/api/rendezvous-config", requireAuthAPI(handleAPIRendezvousConfig))
+	mux.HandleFunc("/api/rendezvous-test", requireAuthAPI(handleAPIRendezvousTest))
 	mux.HandleFunc("/api/discovery", requireAuthAPI(handleAPIDiscovery))
 	mux.HandleFunc("/api/trackers", requireAuthAPI(handleAPITrackers))
 	mux.HandleFunc("/api/policy", requireAuthAPI(handleAPIPolicy))
@@ -458,6 +460,18 @@ func networkSetupPage(msg string) string {
   <label for="rendezvous_pass">Rendezvous password</label>
   <input id="rendezvous_pass" name="rendezvous_pass" type="password" placeholder="blank if using a token">
   <div class="hint">Only if the server requires a credential: username <b>and</b> password (HTTP Basic), or just a token in the box above (Bearer). Both are carried in the Join QR for phones.</div>
+  <button type="button" id="rvTestBtn" onclick="setupRvTest()" style="margin-top:12px;padding:9px 16px;background:var(--field);color:var(--fg);border:1px solid var(--line);font-weight:600">Test rendezvous server</button>
+  <div id="rvTestOut" aria-live="polite"></div>
+  <style>#rvTestBtn:disabled{opacity:.5;cursor:default}</style>
+  <script>` + rendezvousTestJS + `
+  function setupRvTest(){
+    rvTest(document.getElementById('rvTestBtn'), document.getElementById('rvTestOut'),
+      document.getElementById('rendezvous').value.split(','),
+      {user: document.getElementById('rendezvous_user').value, pass: document.getElementById('rendezvous_pass').value});
+  }
+  rvTestWatch(document.getElementById('rvTestBtn'), document.getElementById('rvTestOut'),
+    document.getElementById('rendezvous'), [document.getElementById('rendezvous_user'), document.getElementById('rendezvous_pass')]);
+  </script>
 
   <button type="submit">Save &amp; connect</button>
 </form>` + banner + `</body></html>`

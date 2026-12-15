@@ -24,7 +24,7 @@ var testDelegateKeyFile string
 
 func ztCtl(method, path string, body []byte) (int, []byte, error) { return ctlDo(method, path, body) }
 
-func ztBackLink() string { return "/" }
+func ztBackLink() string { return "/settings#network" }
 
 // ctlOn calls the control API of the client on sock.
 func ctlOn(sock, method, path string, body []byte) (int, []byte, error) {

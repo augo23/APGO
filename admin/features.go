@@ -10,6 +10,7 @@ package main
 // to the local client, which floods it across the mesh.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -125,6 +126,39 @@ func handleAPIRendezvousConfig(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 	code, resp, err := ctlPost("/api/rendezvous-config", body)
 	proxyJSON(w, code, resp, err)
+}
+
+// handleAPIRendezvousTest is the "Test" button beside every rendezvous form.
+// The node runs the test (client/rendezvoustest.go): announces come from it,
+// not from this panel's container, and it alone holds the saved credential.
+// POST {server, kind, user, pass, token, use_saved} -> {ok, level, message, ms}.
+func handleAPIRendezvousTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.Header.Get("X-Requested-With") != "overlay-admin" {
+		http.Error(w, "missing X-Requested-With header", http.StatusBadRequest)
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+	// A test may wait out a 10 s timeout twice (an older server is asked a
+	// second way), longer than the control socket's usual 6 s.
+	cl := ctlClient()
+	cl.Timeout = 30 * time.Second
+	resp, err := cl.Post("http://unix/api/rendezvous-test", "application/json", bytes.NewReader(body))
+	if err != nil {
+		proxyJSON(w, 0, nil, err)
+		return
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode == http.StatusNotFound {
+		proxyJSON(w, http.StatusOK, []byte(`{"ok":false,"level":"error","message":`+
+			`"This node's APGO client is too old to run the test. Update it, then try again."}`), nil)
+		return
+	}
+	proxyJSON(w, resp.StatusCode, b, nil)
 }
 
 // handleAPIDiscovery proxies this node's discovery and relay switches — the
@@ -387,6 +421,8 @@ func networkPage(current string, pq, ipv6 bool) string {
   <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
     <input id="rvClear" type="checkbox" style="width:auto"> Forget the credential saved here
   </label>
+  <button type="button" class="rvtest" id="rvTestBtn" onclick="rvTestSelf()">Test rendezvous servers</button>
+  <div id="rvTestOut" aria-live="polite"></div>
 
 
   <h2 class="sec">Relays</h2>
@@ -481,6 +517,14 @@ func networkPage(current string, pq, ipv6 bool) string {
   </label>
   <button type="button" class="primary" onclick="applyPolicy()">Apply security policy…</button>
   <p id="pmsg" class="msg"></p>
+
+  <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
+
+  <h1>Zero trust</h1>
+  <p class="sub">Admit devices by short-lived admin-signed certificates instead of trusting every
+  holder of the pre-shared key: turn it on for the network, issue and revoke device certificates,
+  and set access rules.</p>
+  <p class="sub"><a href="/zero-trust">Zero trust settings →</a></p>
 
   <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
 
@@ -615,6 +659,7 @@ let rvState = {};
     rvShowKind();
   } catch(e) {}
   localGate();
+  rvTestSelfSync();
 })();
 /* At least one way to find peers stays on: trackers, the DHT, or a rendezvous
    server that is switched on and has an address. The last one on cannot be
@@ -642,6 +687,20 @@ function rvShowKind(){
   document.getElementById('rvBasic').style.display = tok ? 'none' : '';
   document.getElementById('rvTokenRow').style.display = tok ? '' : 'none';
 }
+// "Test rendezvous servers": each address in the box, with the sign-in as
+// saving would use it (a blank password or token keeps the saved one, unless
+// "Forget the credential" is ticked). The node runs the test.
+function rvTestSelf(){
+  const forget = document.getElementById('rvClear').checked;
+  rvTest(document.getElementById('rvTestBtn'), document.getElementById('rvTestOut'),
+    document.getElementById('rvServers').value.split('\n'),
+    forget ? {kind:'basic'} : {kind: document.getElementById('rvKind').value,
+      user: document.getElementById('rvUser').value, pass: document.getElementById('rvPass').value,
+      token: document.getElementById('rvToken').value, use_saved: true});
+}
+const rvTestSelfSync = rvTestWatch(document.getElementById('rvTestBtn'), document.getElementById('rvTestOut'),
+  document.getElementById('rvServers'),
+  ['rvKind','rvUser','rvPass','rvToken','rvClear'].map(id => document.getElementById(id)));
 async function saveRendezvous(){
   const msg = document.getElementById('rmsg');
   msg.textContent='Saving…'; msg.style.color='';
@@ -999,6 +1058,8 @@ func pageShell(title, body, script string) string {
   button{cursor:pointer;border:0;border-radius:10px;font-size:14px;font-weight:600}
   .gen{padding:0 16px;background:var(--field);color:var(--fg);border:1px solid var(--line)}
   .primary{width:100%;margin-top:22px;padding:12px;background:var(--accent);color:var(--bg)}
+  .rvtest{margin-top:12px;padding:9px 16px;background:var(--field);color:var(--fg);border:1px solid var(--line)}
+  .rvtest:disabled{opacity:.5;cursor:default}
   .msg{font-size:13px;margin-top:10px;min-height:1em}
   .tlist{margin:6px 0 12px}
   .trow{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;margin-bottom:6px}
@@ -1017,7 +1078,7 @@ func pageShell(title, body, script string) string {
   </div>
 ` + adminPasswordDialog + `
 <script>
-` + script + `
+` + rendezvousTestJS + script + `
 </script>
 </body></html>`
 }
