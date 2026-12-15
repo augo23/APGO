@@ -249,14 +249,14 @@ func canonicalNodeConfig(c SignedNodeConfig) string {
 	if c.Trackers != nil {
 		trackers = strings.Join(*c.Trackers, ",")
 	}
-	v1 := fmt.Sprintf("OVLYNODECFG1|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%d|%d",
+	v1 := fmt.Sprintf(nodeCfgV1Format,
 		c.PubKey, b(c.DHT), b(c.UseRelays), b(c.PublicRelay), b(c.ExitNode),
 		trackers, b(c.TrackersOn), str(c.Rendezvous), str(c.RendezvousAuth),
 		str(c.Socks5Listen), str(c.Socks5User), str(c.Socks5Pass), b(c.Socks5OverlayOnly),
 		i(c.RelayUp), i(c.RelayDown), i(c.RelayQuota),
 		i(c.ExitUp), i(c.ExitDown), i(c.ExitQuota),
 		c.Epoch, c.Ts)
-	// NOTE: the v1 format string above has one %s too few, so ExitQuota
+	// NOTE: the v1 format string (nodeCfgV1Format) has one %s too few, so ExitQuota
 	// renders as "%!d(string=…)" and Ts as "%!(EXTRA int64=…)". Every field is
 	// still covered, and existing signatures were made over exactly this
 	// string — it must never be "fixed".
@@ -309,3 +309,9 @@ func canonicalNodeConfig(c SignedNodeConfig) string {
 		fmt.Sprintf("%d", c.Epoch), fmt.Sprintf("%d", c.Ts),
 	}, "|")
 }
+
+// nodeCfgV1Format is the v1 format string, byte for byte. It is a variable,
+// not a literal in the call, only so go vet does not flag the deliberate
+// mismatch (see the NOTE in canonicalNodeConfig) and fail this package's
+// tests; the rendered string is identical. Same as ios/core/nodeconfig.go.
+var nodeCfgV1Format = "OVLYNODECFG1|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%d|%d"

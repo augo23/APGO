@@ -2047,6 +2047,8 @@ func startControlServer(socketPath string) {
 	// password turned "user:pass" into the bare "user" -- which is then sent
 	// as a Bearer token and refused with 401 -- and an empty username box
 	// silently erased a configured token.
+	// The panels' "Test" button beside the rendezvous fields (rendezvoustest.go).
+	mux.HandleFunc("/api/rendezvous-test", handleRendezvousTest)
 	mux.HandleFunc("/api/rendezvous-config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			st := discoveryStatus()

@@ -223,6 +223,8 @@ const netDiscoveryHTML = `
   <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;margin-top:6px">
     <input id="nwRvShow" type="checkbox" style="width:auto"> Show password / token
   </label>
+  <button type="button" class="rvtest" id="nwRvTest" onclick="nwRvTestRun()">Test rendezvous server</button>
+  <div id="nwRvTestOut" aria-live="polite"></div>
   <p id="nwNote" class="sub"></p>
   <button type="button" class="primary" onclick="applyNetDiscovery()">Apply to every node&hellip;</button>
   <p id="nwmsg" class="msg"></p>
@@ -277,6 +279,7 @@ async function loadNetDiscovery(){
     msg.style.color='';
   }catch(e){}
   nwGate();
+  nwRvTestSync();
 }
 async function applyNetDiscovery(){
   const msg=document.getElementById('nwmsg');
@@ -317,5 +320,15 @@ function nwRvShowKind(){
   document.getElementById('nwRvTokenRow').style.display=tok?'':'none';
 }
 document.getElementById('nwRvKind').addEventListener('change',nwRvShowKind);
+// "Test rendezvous server": the address and sign-in in the boxes, tested from
+// this panel's node. Blank sign-in boxes test with no sign-in (each device's
+// own credential isn't known here).
+function nwRvTestRun(){
+  rvTest(document.getElementById('nwRvTest'), document.getElementById('nwRvTestOut'),
+    [document.getElementById('nwRv').value],
+    {kind:nwVal('nwRvKind'), user:nwVal('nwRvUser'), pass:nwVal('nwRvPass'), token:nwVal('nwRvToken')});
+}
+const nwRvTestSync=rvTestWatch(document.getElementById('nwRvTest'), document.getElementById('nwRvTestOut'),
+  document.getElementById('nwRv'), ['nwRvKind','nwRvUser','nwRvPass','nwRvToken'].map(id=>document.getElementById(id)));
 loadNetDiscovery();
 `

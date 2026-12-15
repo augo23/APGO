@@ -43,6 +43,7 @@ func startAdminServer() {
 	// Public assets (needed by the login/setup pages before auth).
 	mux.HandleFunc("/static/logo.svg", func(w http.ResponseWriter, r *http.Request) { serveWebUI(w, "webui/logo.svg", "image/svg+xml") })
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) { serveWebUI(w, "webui/logo.svg", "image/svg+xml") })
+	mux.HandleFunc("/static/rvtest.js", serveRendezvousTestJS) // rendezvous "Test" button (rvtestui.go)
 
 	// Auth pages.
 	mux.HandleFunc("/setup", handleSetup)
@@ -176,6 +177,8 @@ func startAdminServer() {
 	mux.HandleFunc("/api/full-vpn", apiAuth(handlePanelFullVPN))
 	mux.HandleFunc("/api/node-config-get", apiAuth(handleAdminNodeConfigGet))
 	mux.HandleFunc("/api/discovery-network", apiAuth(handleDiscoveryNetwork))
+	// "Test" beside the rendezvous fields (rendezvoustest.go).
+	mux.HandleFunc("/api/rendezvous-test", apiAuth(handleRendezvousTest))
 	registerMultinetPanel(mux)
 
 	srv := &http.Server{Handler: localOnly(http.NewCrossOriginProtection().Handler(mux)), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}

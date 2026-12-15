@@ -217,6 +217,7 @@
   #pwModal{z-index:40}
   .modal .primary.danger{background:var(--danger); color:#fff}
   .modal .primary:disabled{opacity:.6; cursor:progress}
+  .modal .ghost:disabled{opacity:.5; cursor:default}
   .exit-pub{font-size:10px;font-weight:700;color:#c792ea;border:1px solid #c792ea;border-radius:6px;padding:1px 5px;margin-left:6px}
 </style>
 </head>
@@ -229,7 +230,6 @@
     </div>
     <div class="spacer"></div>
     <button class="edit-btn" id="connectBtn" style="margin-right:8px">Connect</button>
-    <a class="logout" href="/zero-trust" style="margin-right:8px">Zero trust</a>
     <a class="logout" href="/qr" style="margin-right:8px">Join QR</a>
     <a class="logout" href="/settings" style="margin-right:8px">Settings</a>
     <a class="logout support" href="https://www.apgoverlay.com/support.html"
@@ -556,6 +556,11 @@
         <label for="cfgRvToken">Rendezvous token</label>
         <input id="cfgRvToken" type="password" spellcheck="false" autocapitalize="off" autocomplete="off">
       </div>
+      <div class="cfgseed">
+        <button class="ghost" id="cfgRvTest" type="button" onclick="cfgRvTestRun()">Test rendezvous server</button>
+        <span class="lc">checked from this computer</span>
+      </div>
+      <div id="cfgRvTestOut" aria-live="polite"></div>
 
       <label for="cfgScope">Apply to</label>
       <select id="cfgScope">
@@ -659,6 +664,7 @@
     </div>
   </div>
 
+<script src="/static/rvtest.js"></script>
 <script>
 const XRW = {"X-Requested-With":"overlay-admin"};
 let selfNode = {pubkey:"", ip:"", name:""};
@@ -2171,6 +2177,8 @@ async function openCfgModal(pubkey, label){
   cfgSyncLimits();
   cfgSyncDiscoveryGate();
   cfgSyncSocks();
+  document.getElementById("cfgRvTestOut").replaceChildren();
+  cfgRvTestSync();
   document.getElementById("cfgModal").classList.add("show");
 }
 function closeCfgModal(){ document.getElementById("cfgModal").classList.remove("show"); cfgTarget = null; }
@@ -2249,6 +2257,18 @@ function cfgRvShowKind(){
   document.getElementById("cfgRvBasic").style.display = tok ? "none" : "";
   document.getElementById("cfgRvTokenRow").style.display = tok ? "" : "none";
 }
+/* "Test rendezvous server": tests the address and sign-in in the boxes. Blank
+   sign-in boxes test with no sign-in: the target node's own credential is not
+   known here. */
+function cfgRvTestRun(){
+  rvTest(document.getElementById("cfgRvTest"), document.getElementById("cfgRvTestOut"),
+    [document.getElementById("cfgRv").value],
+    {kind: document.getElementById("cfgRvKind").value, user: document.getElementById("cfgRvUser").value,
+     pass: document.getElementById("cfgRvPass").value, token: document.getElementById("cfgRvToken").value});
+}
+const cfgRvTestSync = rvTestWatch(document.getElementById("cfgRvTest"), document.getElementById("cfgRvTestOut"),
+  document.getElementById("cfgRv"),
+  ["cfgRvKind","cfgRvUser","cfgRvPass","cfgRvToken"].map(id => document.getElementById(id)));
 async function applyCfgSigned(pass, pxOn, pxMax, opts){
   opts = opts || {};
   try{

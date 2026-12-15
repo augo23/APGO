@@ -363,6 +363,8 @@ func featurePageShell(title, body, script string) string {
   button{cursor:pointer;border:0;border-radius:10px;font-size:14px;font-weight:600}
   .gen{padding:0 16px;background:var(--field);color:var(--fg);border:1px solid var(--line)}
   .primary{width:100%;margin-top:22px;padding:12px;background:var(--accent);color:var(--bg)}
+  .rvtest{margin-top:12px;padding:9px 16px;background:var(--field);color:var(--fg);border:1px solid var(--line)}
+  .rvtest:disabled{opacity:.5;cursor:default}
   .msg{font-size:13px;margin-top:10px;min-height:1em}
   .tlist{margin:6px 0 12px}.trow{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;margin-bottom:6px}
   .turl{flex:1;font-size:13px;word-break:break-all}.rm{background:transparent;color:#e06c6c;border:1px solid var(--line);padding:5px 10px}
@@ -376,7 +378,7 @@ func featurePageShell(title, body, script string) string {
   </div>
 ` + adminPasswordDialog + `
 <script>
-` + script + `
+` + rendezvousTestJS + script + `
 </script>
 </body></html>`
 }
