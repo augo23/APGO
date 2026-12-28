@@ -60,6 +60,17 @@ func currentAdminKeyFile() (adminKeyFile, bool) {
 		}
 		return gossiped, true
 	}
+	// The reverse: this file is newer than the network's copy, because an
+	// earlier password change was saved here but never distributed. Until it
+	// is, the old password keeps working on every other node.
+	if haveGossiped && gossiped.PublicKey == local.PublicKey &&
+		local.Epoch > gossiped.Epoch && sealedBlobSigValid(local) {
+		if err := distributeSealedKey(local); err != nil {
+			log.Printf("[adminkey] the network still holds an older copy of the admin key (the old password works there): %v", err)
+		} else {
+			log.Printf("[adminkey] distributed this machine's newer admin key copy (epoch %d > %d)", local.Epoch, gossiped.Epoch)
+		}
+	}
 	return local, true
 }
 
@@ -194,7 +205,16 @@ func genAdminKey(password string) (string, error) {
 	if err := bindNewAdminKey(); err != nil {
 		return "", err
 	}
-	distributeSealedKey(akf)
+	if err := distributeSealedKey(akf); err != nil {
+		// The client may have taken it and only the reply got lost.
+		if g, ok := gossipedAdminKeyFile(); !ok || g.PublicKey != akf.PublicKey {
+			// Nobody trusts this key, so nothing is lost by dropping it, and
+			// keeping it would block creating a working one.
+			_ = os.Remove(adminKeyPath())
+			_ = os.Remove(adminKeyBindPath())
+			return "", fmt.Errorf("no admin key was created: %w", err)
+		}
+	}
 	// Turning on admission control: approve the current members so only NEW
 	// devices need approval from here on.
 	bootstrapApprovals(password)
@@ -236,16 +256,21 @@ func changeAdminPassword(oldPw, newPw string) error {
 	akf.Epoch = time.Now().UnixNano()
 	signSealedBlob(&akf, seed)
 
-	// Report failure instead of claiming success: if the new blob never
-	// reaches the network (or this machine's own copy), the OLD password
-	// keeps working there, which the operator must know about.
-	if localAdminKeyIs(akf.PublicKey) {
-		if err := saveAdminKeyFile(akf); err != nil {
-			return fmt.Errorf("password NOT changed: could not save the admin key file: %w", err)
+	// The network's copy first, this machine's file second. The other way
+	// round, a failure in between left the new password here and the OLD one
+	// valid everywhere else, and a retry with the old password was refused.
+	if err := distributeSealedKey(akf); err != nil {
+		// The client may have taken it and only the reply got lost.
+		if g, ok := gossipedAdminKeyFile(); !ok || g.PublicKey != akf.PublicKey || g.Epoch != akf.Epoch {
+			return fmt.Errorf("password NOT changed, the old one is still valid: %w", err)
 		}
 	}
-	if err := distributeSealedKey(akf); err != nil {
-		return fmt.Errorf("the new password is saved on this machine but was NOT distributed, so the old password still works on other nodes — retry: %w", err)
+	if localAdminKeyIs(akf.PublicKey) {
+		if err := saveAdminKeyFile(akf); err != nil {
+			// Not a failure: the client's newer copy wins over a stale file
+			// (currentAdminKeyFile), which also retries this save.
+			log.Printf("[adminkey] password changed, but the admin key file could not be updated: %v", err)
+		}
 	}
 	return nil
 }

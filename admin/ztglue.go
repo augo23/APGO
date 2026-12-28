@@ -4,6 +4,7 @@ package main
 // admin panel.
 
 import (
+	"encoding/json"
 	"net/http"
 	"path/filepath"
 )
@@ -12,6 +13,17 @@ import (
 // its owner, UNENCRYPTED: the container is the always-on admin node that
 // renews certificates without anyone present. Protect the volume accordingly.
 const delegateKeyEncrypted = false
+
+// ztNewNetworkCertDays: short, because this node renews by itself.
+const ztNewNetworkCertDays = 7
+
+// ztAlert has nowhere to go but the log, which the caller already wrote.
+func ztAlert(string) {}
+
+func ztGetJSON(path string, v any) bool {
+	code, body, err := ztCtl(http.MethodGet, path, nil)
+	return err == nil && code == http.StatusOK && json.Unmarshal(body, v) == nil
+}
 
 func delegateKeyFile() string {
 	if testDelegateKeyFile != "" {

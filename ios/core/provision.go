@@ -263,7 +263,7 @@ func applyProvisionSelf(rec SignedProvision) {
 // gossipNameAndProvisions broadcasts this node's friendly name and every stored
 // provision to all established peers. Called on the keepalive tick; seq-based
 // dedup on the receiving side stops the flood from looping.
-func gossipNameAndProvisions() {
+func gossipNameAndProvisions(targets peerAddrs) {
 	if GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -278,7 +278,7 @@ func gossipNameAndProvisions() {
 	if nameFrame == nil && len(frames) == 0 {
 		return
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		s := GlobalSessions.GetByAddr(addr)
 		if s == nil || !s.Established() {
 			continue

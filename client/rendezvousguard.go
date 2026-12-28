@@ -15,7 +15,7 @@ package main
 //     elsewhere;
 //   - the connection is refused, at dial time and therefore after DNS
 //     resolution (so rebinding cannot get around it), to link-local,
-//     multicast and unspecified addresses, and to loopback unless
+//     multicast, unspecified and cloud-metadata addresses, and to loopback unless
 //     rendezvousAllowLoopback is set. Loopback is allowed on servers, which
 //     may run a rendezvous beside the client; a phone has no reason to talk to
 //     itself.
@@ -28,6 +28,7 @@ package main
 // shown or passed on.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -68,10 +69,30 @@ func rendezvousURL(server string) (string, error) {
 	return u.String(), nil
 }
 
+// rendezvousMetadataIPs are instance-metadata services outside the link-local
+// ranges: AWS over IPv6, and Alibaba Cloud. They hand credentials to whoever
+// asks and are never a rendezvous server.
+var rendezvousMetadataIPs = []net.IP{
+	net.ParseIP("fd00:ec2::254"),
+	net.ParseIP("100.100.100.200"),
+}
+
+// rendezvousNAT64Prefix is 64:ff9b::/96 (RFC 6052): on a NAT64 network such an address
+// reaches the IPv4 address in its last four bytes.
+var rendezvousNAT64Prefix = net.ParseIP("64:ff9b::")[:12]
+
 // rendezvousIPAllowed applies the address policy above.
 func rendezvousIPAllowed(ip net.IP) bool {
+	if len(ip) == net.IPv6len && bytes.HasPrefix(ip, rendezvousNAT64Prefix) {
+		ip = ip[12:] // judge the IPv4 address it leads to
+	}
 	if ip4 := ip.To4(); ip4 != nil {
 		ip = ip4
+	}
+	for _, m := range rendezvousMetadataIPs {
+		if ip.Equal(m) {
+			return false
+		}
 	}
 	switch {
 	case ip.IsUnspecified(), ip.IsMulticast(), ip.IsLinkLocalUnicast(),

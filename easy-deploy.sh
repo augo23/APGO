@@ -48,7 +48,7 @@ PUBLIC_EXIT_UP_LIMIT=
 PUBLIC_EXIT_DOWN_LIMIT=
 # Optional HTTPS discovery servers for BitTorrent-blocked networks (comma list).
 RENDEZVOUS_SERVERS=
-# Admin dashboard login (blank = create one on first visit).
+# Admin dashboard login (blank = create one on first visit, with the setup code from the apgo-admin log).
 ADMIN_USER=admin
 ADMIN_PASSWORD=$(rand 12 | tr -dc 'A-Za-z0-9' | cut -c1-16)
 EOF

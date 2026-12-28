@@ -63,15 +63,18 @@ func saveCreds(c webCreds) error {
 	return os.Rename(tmp, credsPath())
 }
 
+// credsConfigured reports whether a login was ever saved. A file that exists
+// but cannot be read or parsed counts: treating it as "no login" would reopen
+// first-run setup. Deleting the file is the way to start over.
 func credsConfigured() bool {
-	_, ok := loadCreds()
-	return ok
+	_, err := os.Lstat(credsPath())
+	return !os.IsNotExist(err)
 }
 
 // mustSetup is true when there is no real login yet (no saved creds and no env
-// password). While true, /setup is open (unauthenticated) so the operator can
-// create the login on first visit — the page disappears the moment credentials
-// are saved.
+// password). While true, /setup lets the operator create the login on first
+// visit, given the code from the log (setupcode.go). The page disappears the
+// moment credentials are saved.
 func mustSetup() bool { return !credsConfigured() && adminPass == "" }
 
 func (c webCreds) matches(username, pw string) bool {

@@ -63,9 +63,12 @@ func saveCreds(c webCreds) error {
 	return os.Rename(tmp, credsPath())
 }
 
+// credsConfigured reports whether a login was ever saved. A file that exists
+// but cannot be read or parsed counts: treating it as "no login" would reopen
+// first-run setup. Deleting the file is the way to start over.
 func credsConfigured() bool {
-	_, ok := loadCreds()
-	return ok
+	_, err := os.Lstat(credsPath())
+	return !os.IsNotExist(err)
 }
 
 func (c webCreds) matches(username, pw string) bool {

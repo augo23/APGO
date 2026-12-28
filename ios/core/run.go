@@ -43,6 +43,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// The process may have run a different network before this one; drop that
 	// network's admin trust before anything here verifies a record (adminreset.go).
 	resetAdminTrustState()
+	resetPower()
 	if envTruthy(os.Getenv("ZERO_TRUST")) {
 		// Set by the bridge from the profile (a zero-trust join QR).
 		ztLocalRequired.Store(true)
@@ -134,7 +135,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 
 	// Full-VPN outproxy: pick + track the fastest exit (a phone can't BE an exit).
 	initExit(cfg)
-	go exitSelectionLoop()
+	go exitSelectionLoop(stop)
 	go routeProbeLoop()
 
 	passive := cfg.TrackerMode == "passive"
@@ -341,6 +342,13 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// Public exit nodes: used for full VPN when allowed and no exit on this
 	// network is reachable.
 	pxUsePublic.Store(cfg.UsePublicExits)
+	if !cfg.UseExit {
+		// Nothing to do without full VPN, and on mobile that only changes
+		// with a reconnect: don't wake the CPU every 2s to find that out.
+		pxIdleTick = time.Minute
+	} else {
+		pxIdleTick = pxClientTick
+	}
 	pxc := startPubExitClient()
 	for _, ep := range cfg.StaticPublicExits {
 		pxc.AddCandidate(ep)
@@ -365,21 +373,21 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// symmetric NAT, which is the case the phone could never diagnose before.
 	portPredictionForced.Store(cfg.PortPrediction)
 	portPredictionOn.Store(cfg.PortPrediction)
-	startNATProbing(udpConn, cfg.STUNServers)
+	startNATProbing(udpConn, cfg.STUNServers, stop)
 
 	mu.Lock()
 	lastAnnounceTime = time.Now().Add(-time.Duration(cfg.MinAnnounceIntervalSeconds) * time.Second)
 	mu.Unlock()
 
-	go controllerHeartbeatLoop(cfg.ControllerURL, peerID)
-	startLocalDiscovery(infoHash, port, kp, psk)
+	go controllerHeartbeatLoop(cfg.ControllerURL, peerID, stop)
+	startLocalDiscovery(infoHash, port, kp, psk, stop)
 
 	for _, p := range cfg.StaticPeers {
 		peer := p
 		addKnownPeer(peer)
 		go connectToPeer(peer, kp, psk)
 	}
-	go holePunchRetryLoop(kp, psk)
+	go holePunchRetryLoop(kp, psk, stop)
 
 	GlobalSessions.SetSessionLostCallback(func(addr *net.UDPAddr) {
 		ipLearning.ForgetAddr(addr)
@@ -413,6 +421,17 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			case <-stop:
 				return
 			case <-ticker.C:
+			case <-beatKick:
+			}
+			if deviceAsleep() {
+				ticker.Reset(quietRound()) // power.go
+				continue
+			}
+			ticker.Reset(gKeepaliveInterval)
+			noteLocalNetwork()
+			release := releases.Load() > 0
+			if release {
+				releases.Add(-1)
 			}
 			tickN++
 			// First tick + every ~minute. With slowGossipEvery == 1 (keepalive
@@ -428,10 +447,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			// Rebuild the keepalive payload each tick (matches the desktop
 			// client) so a live overlay-address change is reflected
 			// immediately instead of advertising the stale IP forever.
-			keepalive := []byte{0x00}
-			if ip := net.ParseIP(myOverlayIP); ip != nil && ip.To4() != nil {
-				keepalive = append(keepalive, ip.To4()...)
-			}
+			keepalive := buildKeepalive()
 			exitAd := buildExitAnnounce()
 			// BATTERY: only the keepalive (which holds the NAT mapping open),
 			// PEX (endpoints to punch) and PQ negotiation need this cadence.
@@ -452,6 +468,12 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				if s == nil || !s.Established() {
 					continue
 				}
+				if release {
+					quietRelease(addr, s)
+				}
+				if s.quietEvery() > 0 {
+					continue // another phone, asleep: it keeps the beat (quietpeer.go)
+				}
 				_ = sendPacket(GlobalConn, addr, s, keepalive)
 				if seed != nil {
 					_ = sendPacket(GlobalConn, addr, s, seed)
@@ -471,10 +493,13 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				if rosterFrame != nil {
 					_ = sendPacket(GlobalConn, addr, s, rosterFrame)
 				}
-				if pqEnabled && pqInitiator(s.peerStatic) && !pqReady(s.peerStatic) {
+				// A peer that never answered is only asked once a minute
+				// (pqoffer.go).
+				if pqEnabled && pqInitiator(s.peerStatic) && !pqReady(s.peerStatic) && (heavy || pqMayOfferFast(s.peerStatic)) {
 					if offer := buildPQOffer(s.peerStatic); offer != nil {
 						_ = sendPacket(GlobalConn, addr, s, offer)
 					}
+					kick(pqKick)
 				}
 				if pqStatus != nil {
 					_ = sendPacket(GlobalConn, addr, s, pqStatus)
@@ -483,14 +508,19 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			// Upgrade roster-known nodes without a direct session to direct
 			// (relayed punch signaling; throttled per node inside).
 			connectRosterNodes()
-			if heavy {
-				gossipNameAndProvisions()
-				gossipRevocations()
-				gossipApprovals()
-				gossipNetConfig()
-				gossipPolicy()
-				gossipNodeConfigs()
-				gossipZT()
+			// BATTERY: the signed records (3+ KB each, times every record, times
+			// every peer) are pushed on connect and on change. The periodic
+			// re-flood only repairs a lost push, and always-on nodes do it every
+			// minute, so the phone doing it every ten is plenty.
+			if tickN%(slowGossipEvery*10) == 1 {
+				refresh := refreshTargets() // sleeping phones only now and then (quietpeer.go)
+				gossipNameAndProvisions(refresh)
+				gossipRevocations(refresh)
+				gossipApprovals(refresh)
+				gossipNetConfig(refresh)
+				gossipPolicy(refresh)
+				gossipNodeConfigs(refresh)
+				gossipZT(refresh)
 			}
 		}
 	}()
@@ -505,25 +535,24 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 		if !pqEnabled {
 			return
 		}
-		// BATTERY: 1.5s only while some peer is still negotiating. Once every
-		// peer is PQ-ready the loop idles at 5s
-		// instead of waking the process 40 times a minute to find nothing to
-		// do. A new session is picked up within one idle tick (an outbound one
-		// offers at once on connect), and the keepalive loop also re-offers.
-		const fast, idle = 1500 * time.Millisecond, 5 * time.Second
+		// BATTERY: ticks only while some peer is negotiating. Otherwise it sleeps
+		// until a new session or the keepalive loop has work for it (pqKick).
+		const fast = 1500 * time.Millisecond
 		t := time.NewTicker(fast)
 		defer t.Stop()
-		cur := fast
 		for {
 			select {
 			case <-stop:
 				return
 			case <-t.C:
+			case <-pqKick:
+				t.Reset(fast)
+				continue // give the offer just sent its 1.5s
 			}
 			pending := false
 			for _, addr := range GlobalSessions.EstablishedAddrs() {
 				s := GlobalSessions.GetByAddr(addr)
-				if s == nil || !s.Established() || !pqInitiator(s.peerStatic) || pqReady(s.peerStatic) {
+				if s == nil || !s.Established() || !pqInitiator(s.peerStatic) || pqReady(s.peerStatic) || !pqMayOfferFast(s.peerStatic) {
 					continue
 				}
 				pending = true
@@ -531,13 +560,8 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 					_ = sendPacket(GlobalConn, addr, s, offer)
 				}
 			}
-			next := idle
-			if pending {
-				next = fast
-			}
-			if next != cur {
-				cur = next
-				t.Reset(cur)
+			if !pending {
+				t.Stop()
 			}
 		}
 	}()
@@ -568,30 +592,49 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// has had this for laptop sleep; the phone, which suspends far more
 	// often, was missing it — the "it just stops working for a while after
 	// sitting idle" symptom.
-	wakeCh := make(chan struct{}, 1)
+	//
+	// The system also reports sleep and wake directly (power.go). While it says
+	// "asleep", clock jumps are the normal case and mean nothing.
 	go func() {
 		const probe = 15 * time.Second
 		for {
+			wait := probe
+			if deviceAsleep() {
+				wait = time.Minute
+			}
 			before := time.Now().Round(0) // .Round(0) strips monotonic → wall clock
 			select {
 			case <-stop:
 				return
-			case <-time.After(probe):
+			case <-time.After(wait):
 			}
-			if gap := time.Now().Round(0).Sub(before); gap > probe+20*time.Second {
-				log.Printf("[wake] resumed after ~%v suspended — forcing reconnect", gap.Round(time.Second))
-				select {
-				case wakeCh <- struct{}{}:
-				default:
-				}
+			if gap := time.Now().Round(0).Sub(before); wait == probe && !deviceAsleep() && gap > sessionDoubtAfter {
+				log.Printf("[wake] resumed after ~%v suspended — checking sessions", gap.Round(time.Second))
+				kick(wakeKick)
 			}
 		}
 	}()
 
+	lonely := 0 // consecutive announces with no peer at all
 	for {
 		wait := baseTick
 		if len(GlobalSessions.EstablishedAddrs()) == 0 {
-			wait = isolationTick
+			// BATTERY: 30s for the first five minutes, then every 2 minutes, and
+			// every 5 while the phone sleeps. Waking up or changing network
+			// starts over at once (wakeKick).
+			switch {
+			case deviceAsleep():
+				wait = 5 * time.Minute
+			case lonely >= 10:
+				wait = 2 * time.Minute
+			default:
+				wait = isolationTick
+			}
+			if wait > baseTick {
+				wait = baseTick
+			}
+		} else {
+			lonely = 0
 		}
 		select {
 		case <-stop:
@@ -599,17 +642,24 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			GlobalSessions.Close()
 			udpConn.Close()
 			return nil
-		case <-wakeCh:
-			// Resume from suspend: every session is stale — drop them all so
-			// dead endpoints don't linger, then announce + reconnect NOW
-			// (known LAN peers are re-dialed by the retry loop within
-			// seconds; trackers re-learn our fresh NAT mapping).
-			addrs := GlobalSessions.EstablishedAddrs()
-			log.Printf("[wake] dropping %d stale session(s) and re-announcing", len(addrs))
-			for _, addr := range addrs {
-				GlobalSessions.Evict(addr)
-				ipLearning.ForgetAddr(addr)
+		case <-wakeKick:
+			// Resume from suspend. The sessions MAY be stale (the NAT mapping
+			// expired, the peer gave up on us), so test them instead of
+			// dropping them all: with a peer that kept its side open
+			// (quietpeer.go) nothing needs to be rebuilt.
+			lonely = 0
+			alive, dead := verifySessions(3 * time.Second)
+			log.Printf("[wake] %d session(s) alive, %d stale dropped", alive, len(dead))
+			if alive > 0 {
+				for _, addr := range dead {
+					addKnownPeer(addr.String())
+					go connectToPeer(addr.String(), kp, psk)
+				}
+				continue
 			}
+			// None answered: announce + reconnect NOW (known LAN peers are
+			// re-dialed by the retry loop within seconds; trackers re-learn our
+			// fresh NAT mapping).
 			pubNow, perr := fetchPublicEndpoint(udpConn, cfg.STUNServers, 8*time.Second)
 			if perr != nil {
 				mu.Lock()
@@ -633,6 +683,9 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				mu.Unlock()
 			}
 			isolated := len(GlobalSessions.EstablishedAddrs()) == 0
+			if isolated {
+				lonely++
+			}
 			mu.Lock()
 			changed := pubNow != "" && pubNow != lastPublicIP
 			staleRegistration := time.Since(lastAnnounceTime) > 25*time.Minute
@@ -640,10 +693,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			mu.Unlock()
 
 			if changed {
-				ka := []byte{0x00}
-				if ip := net.ParseIP(myOverlayIP); ip != nil && ip.To4() != nil {
-					ka = append(ka, ip.To4()...)
-				}
+				ka := buildKeepalive()
 				for _, addr := range GlobalSessions.EstablishedAddrs() {
 					if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() {
 						_ = sendPacket(GlobalConn, addr, s, ka)
@@ -679,4 +729,13 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			mu.Unlock()
 		}
 	}
+}
+
+// buildKeepalive returns the keepalive payload: [0x00][our 4-byte overlay IPv4].
+func buildKeepalive() []byte {
+	keepalive := []byte{0x00}
+	if ip := net.ParseIP(myOverlayIP); ip != nil && ip.To4() != nil {
+		keepalive = append(keepalive, ip.To4()...)
+	}
+	return keepalive
 }

@@ -1,15 +1,22 @@
 package main
 
-// Symlink-safe file writes.
+// Link-safe access to state files.
 //
 // On macOS and Windows desktops the client runs as root / SYSTEM but keeps its
 // state in the logged-in user's ~/.apgo, a directory that any program running
-// as that user can modify. A plain os.WriteFile there follows symlinks, so a
-// user-level process could plant `~/.apgo/provisions.json.tmp -> /etc/...` and
-// have the privileged client overwrite an arbitrary system file. These helpers
-// refuse to write THROUGH a link: an existing link at the path is removed
-// first, and on Unix the open itself uses O_NOFOLLOW, so a link raced
-// back in between fails the write instead of redirecting it.
+// as that user can modify. Plain os.WriteFile and os.ReadFile follow links
+// there, so a user-level process could plant
+// `~/.apgo/provisions.json.tmp -> /etc/...` and have the privileged client
+// overwrite an arbitrary system file, or plant `trackers.txt` as a link to a
+// file only root can read and get its contents back through the panel.
+//
+// Writes never go through a link: openStateFileForWrite (one per platform)
+// opens the file itself, checks what it really opened, and only then lets it
+// be truncated. Hard links count too. They are not links to Lstat or
+// O_NOFOLLOW, but writing to one changes the other file.
+//
+// Reads go through readStateFile, which refuses a file the directory's owner
+// could not have read themselves.
 
 import (
 	"fmt"
@@ -17,16 +24,19 @@ import (
 	"path/filepath"
 )
 
-// writeFileNoFollow is os.WriteFile that never writes through a symlink.
+// writeFileNoFollow is os.WriteFile that never writes through a link.
 func writeFileNoFollow(name string, data []byte, perm os.FileMode) error {
 	if err := removeIfLink(name); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|oNoFollow, perm)
+	f, err := openStateFileForWrite(name, perm)
 	if err != nil {
 		return err
 	}
-	_, werr := f.Write(data)
+	werr := f.Truncate(0)
+	if werr == nil {
+		_, werr = f.Write(data)
+	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}

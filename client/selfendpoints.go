@@ -78,7 +78,7 @@ func loadSelfEndpoints() {
 	if path == "" {
 		return
 	}
-	b, err := os.ReadFile(path)
+	b, err := readStateFile(path)
 	if err != nil {
 		return
 	}

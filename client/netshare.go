@@ -200,7 +200,7 @@ func (s *netShareStore) load() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.path = netSharesFilePath()
-	data, err := os.ReadFile(s.path)
+	data, err := readStateFile(s.path)
 	if err != nil {
 		return
 	}
@@ -344,7 +344,7 @@ func applyStoredNetSharesAtStartup() {
 }
 
 // gossipNetShares floods every stored record to direct peers (heavy tick).
-func gossipNetShares() {
+func gossipNetShares(targets peerAddrs) {
 	if isNetChild() || GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -357,7 +357,7 @@ func gossipNetShares() {
 	if len(frames) == 0 {
 		return
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		s := GlobalSessions.GetByAddr(addr)
 		if s == nil || !s.Established() {
 			continue

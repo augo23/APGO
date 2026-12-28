@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -261,7 +262,7 @@ func Start(tunFD int, configJSON string) error {
 			case <-stop:
 				return
 			case <-t.C:
-				debug.FreeOSMemory()
+				freeIdleMemory()
 			}
 		}
 	}()
@@ -274,6 +275,21 @@ func Start(tunFD int, configJSON string) error {
 		}
 	}()
 	return nil
+}
+
+// idleHeapLimit is how much unused heap may stay mapped before it is returned
+// to the OS. Small next to the ~50 MB cap.
+const idleHeapLimit = 4 << 20
+
+// freeIdleMemory returns unused heap to the OS when there is enough of it to
+// matter. debug.FreeOSMemory forces a full garbage collection, so calling it
+// every 30s regardless was a steady CPU cost on a phone doing nothing.
+func freeIdleMemory() {
+	m := []metrics.Sample{{Name: "/memory/classes/heap/free:bytes"}}
+	metrics.Read(m)
+	if m[0].Value.Kind() != metrics.KindUint64 || m[0].Value.Uint64() > idleHeapLimit {
+		debug.FreeOSMemory()
+	}
 }
 
 // Stop tears the overlay down and closes the tunnel.
@@ -390,6 +406,25 @@ func ApproveDevice(password, pubKeyB64, action string) error {
 	}
 	return nil
 }
+
+// AdminKeyOffersJSON lists the admin keys other devices name while this one
+// trusts none: [{"fingerprint","from",...}], "[]" if there is nothing to
+// confirm. Only a device set up by hand gets here; a join QR names the key.
+func AdminKeyOffersJSON() string {
+	offers := pendingAdminOffers()
+	if len(offers) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(offers)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+// TrustAdminKey trusts the offered admin key with this fingerprint, once the
+// user has compared it with the one an admin panel shows.
+func TrustAdminKey(fingerprint string) error { return trustOfferedAdminKey(fingerprint) }
 
 // --- zero trust (ztcore.go, ztmobile.go) -------------------------------------
 

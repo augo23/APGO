@@ -62,7 +62,7 @@ func saveNodeRelaySettings(dht, useRelays, publicRelay bool, upBps, downBps, quo
 	}
 	nodeSettingsMu.Lock()
 	s := nodeSettings{}
-	if data, err := os.ReadFile(p); err == nil {
+	if data, err := readStateFile(p); err == nil {
 		_ = json.Unmarshal(data, &s)
 	}
 	s.DHT = &dht
@@ -114,7 +114,7 @@ func updateNodeSettings(fn func(*nodeSettings)) error {
 	nodeSettingsMu.Lock()
 	defer nodeSettingsMu.Unlock()
 	s := nodeSettings{}
-	if data, err := os.ReadFile(p); err == nil {
+	if data, err := readStateFile(p); err == nil {
 		_ = json.Unmarshal(data, &s)
 	}
 	fn(&s)
@@ -181,7 +181,7 @@ func loadNodeSettings() nodeSettings {
 	}
 	nodeSettingsMu.Lock()
 	defer nodeSettingsMu.Unlock()
-	if data, err := os.ReadFile(p); err == nil {
+	if data, err := readStateFile(p); err == nil {
 		_ = json.Unmarshal(data, &s)
 	}
 	return s
@@ -197,7 +197,7 @@ func saveNodeIPv6(enabled bool) error {
 	nodeSettingsMu.Lock()
 	defer nodeSettingsMu.Unlock()
 	s := nodeSettings{}
-	if data, err := os.ReadFile(p); err == nil {
+	if data, err := readStateFile(p); err == nil {
 		_ = json.Unmarshal(data, &s)
 	}
 	s.IPv6 = &enabled
@@ -218,7 +218,7 @@ func saveNodeExitPin(pin string) error {
 	nodeSettingsMu.Lock()
 	defer nodeSettingsMu.Unlock()
 	s := nodeSettings{}
-	if data, err := os.ReadFile(p); err == nil {
+	if data, err := readStateFile(p); err == nil {
 		_ = json.Unmarshal(data, &s)
 	}
 	s.ExitPeer = &pin

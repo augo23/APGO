@@ -55,7 +55,7 @@ func selfPubB64() string {
 // applyPolicyFile loads persisted policies at startup and applies whatever
 // targets this node (network-wide entries apply even before the key is loaded).
 func applyPolicyFile() {
-	data, err := os.ReadFile(policyFilePath())
+	data, err := readStateFile(policyFilePath())
 	if err != nil {
 		return
 	}
@@ -182,7 +182,7 @@ func handlePolicyGossip(payload []byte) {
 
 // gossipPolicy re-floods every stored policy so nodes that just came online
 // (and nodes that are the target of a policy but weren't reachable yet) converge.
-func gossipPolicy() {
+func gossipPolicy(targets peerAddrs) {
 	if GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -194,7 +194,7 @@ func gossipPolicy() {
 		}
 	}
 	policyMu.Unlock()
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		s := GlobalSessions.GetByAddr(addr)
 		if s == nil || !s.Established() {
 			continue

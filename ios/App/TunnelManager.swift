@@ -329,6 +329,24 @@ final class TunnelManager: ObservableObject {
         }
     }
 
+    /// An admin key another device names while this one trusts none.
+    struct AdminOffer: Decodable, Identifiable {
+        var fingerprint: String
+        var from: String
+        var id: String { fingerprint }
+    }
+
+    func fetchAdminOffers() async -> [AdminOffer] {
+        let raw = await fetchText("adminoffers")
+        return (try? JSONDecoder().decode([AdminOffer].self, from: Data(raw.utf8))) ?? []
+    }
+
+    /// Trust the offered admin key the user has just compared. Returns nil on
+    /// success, or a message to show.
+    func trustAdminKey(fingerprint: String) async -> String? {
+        await sendCommand(["cmd": "trustadmin", "fingerprint": fingerprint])
+    }
+
     /// Approve or deny a device by its base64 static key.
     ///
     /// There is deliberately no way to approve THIS device from here: an
@@ -338,12 +356,17 @@ final class TunnelManager: ObservableObject {
     /// sent to the extension and used there to unseal the admin key; it is
     /// never persisted on either side.
     func approve(pubkey: String, action: String, password: String) async -> String? {
+        await sendCommand(["cmd": "approve", "pubkey": pubkey,
+                           "action": action, "password": password])
+    }
+
+    /// Send a structured command to the extension, which answers "ok" (nil
+    /// here) or an error message.
+    private func sendCommand(_ req: [String: String]) async -> String? {
         guard status == .connected,
               let session = manager?.connection as? NETunnelProviderSession else {
             return "Not connected."
         }
-        let req: [String: String] = ["cmd": "approve", "pubkey": pubkey,
-                                     "action": action, "password": password]
         guard let body = try? JSONSerialization.data(withJSONObject: req) else {
             return "Could not encode the request."
         }

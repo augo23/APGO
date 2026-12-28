@@ -179,7 +179,7 @@ func (s *provStore) load(path string) {
 	if s.addrSeq == nil {
 		s.addrSeq = map[string]int64{}
 	}
-	if data, err := os.ReadFile(s.ledgerPath()); err == nil {
+	if data, err := readStateFile(s.ledgerPath()); err == nil {
 		var ledger map[string]int64
 		if json.Unmarshal(data, &ledger) == nil {
 			for k, v := range ledger {
@@ -191,7 +191,7 @@ func (s *provStore) load(path string) {
 	}
 	s.mu.Unlock()
 
-	data, err := os.ReadFile(path)
+	data, err := readStateFile(path)
 	if err != nil {
 		return
 	}

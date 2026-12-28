@@ -151,7 +151,7 @@ func (l *bandwidthLimiter) load() {
 		l.counters.PeriodStart = time.Now()
 		return
 	}
-	data, err := os.ReadFile(l.path)
+	data, err := readStateFile(l.path)
 	if err != nil {
 		l.counters.PeriodStart = time.Now()
 		return

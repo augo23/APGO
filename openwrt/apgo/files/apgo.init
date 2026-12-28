@@ -16,9 +16,12 @@ render_config() {
 	local network_name psk friendly overlay_cidr overlay_address ip_binding
 	local port mtu pq pq_auth ipv6 cipher use_exit exit_peer exit_node rendezvous
 	local rendezvous_auth rendezvous_enabled trackers_enabled dht
+	local join_code admin_key_fp
 	local use_public_exits public_exit px_up px_down px_quota px_max
 
 	config_load apgo
+	config_get join_code main join_code
+	config_get admin_key_fp main admin_key_fp
 	config_get network_name main network_name
 	config_get psk main psk
 	config_get friendly main friendly_name 'openwrt-router'
@@ -54,18 +57,25 @@ render_config() {
 		echo "apgo: trackers, DHT and rendezvous are all off (or no rendezvous server is set) — trackers stay on" >&2
 	fi
 
-	[ -n "$network_name" ] && [ -n "$psk" ] || {
-		echo "apgo: set network_name and psk in /etc/config/apgo" >&2
+	[ -n "$join_code" ] || { [ -n "$network_name" ] && [ -n "$psk" ]; } || {
+		echo "apgo: set join_code (or network_name and psk) in /etc/config/apgo" >&2
 		return 1
 	}
 
 	mkdir -p "$STATE_DIR" "$RUN_DIR"
 	{
-		echo "network_name: \"$network_name\""
-		echo "psk: \"$psk\""
+		if [ -n "$join_code" ]; then
+			# Pasted codes can carry line breaks; the code itself has no spaces.
+			echo "join_code: \"$(printf %s "$join_code" | tr -d ' \t\r\n')\""
+		else
+			echo "network_name: \"$network_name\""
+			echo "psk: \"$psk\""
+			echo "overlay_cidr: \"$overlay_cidr\""
+			echo "cipher: \"$cipher\""
+			[ -n "$admin_key_fp" ] && echo "admin_key_fp: \"$admin_key_fp\""
+		fi
 		echo "friendly_name: \"$friendly\""
 		echo "node_private_key: \"$STATE_DIR/node.key\""
-		echo "overlay_cidr: \"$overlay_cidr\""
 		echo "udp_listen_port: $port"
 		echo "keepalive_seconds: 10"
 		echo "tun:"
@@ -75,7 +85,6 @@ render_config() {
 		[ "$pq" = 1 ] && echo "post_quantum: true" || echo "post_quantum: false"
 		[ "$pq_auth" = 1 ] && echo "pq_auth: true" || echo "pq_auth: false"
 		[ "$ipv6" = 1 ] && echo "ipv6: true" || echo "ipv6: false"
-		echo "cipher: \"$cipher\""
 		[ -n "$ip_binding" ] && echo "ip_binding: \"$ip_binding\""
 		[ "$use_exit" = 1 ] && echo "use_exit: true"
 		[ -n "$exit_peer" ] && echo "exit_peer: \"$exit_peer\""

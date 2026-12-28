@@ -145,7 +145,7 @@ func handleNetConfigGossip(payload []byte) {
 
 // gossipNetConfig re-floods the current signed config on the keepalive tick so
 // nodes that just came online converge.
-func gossipNetConfig() {
+func gossipNetConfig(targets peerAddrs) {
 	if GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -153,5 +153,5 @@ func gossipNetConfig() {
 	if !ok {
 		return
 	}
-	sendToAdmittedPeers(buildNetConfigFrame(nc))
+	sendToAdmitted(targets, buildNetConfigFrame(nc))
 }

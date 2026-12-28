@@ -435,6 +435,11 @@ rm -rf "/Applications/APGO.app" 2>/dev/null || sudo rm -rf "/Applications/APGO.a
 log "Installing to /Applications…"
 cp -R "${APP}" /Applications/ 2>/dev/null || sudo cp -R "${APP}" /Applications/
 xattr -dr com.apple.quarantine /Applications/APGO.app 2>/dev/null || true
+# Root-owned, like the .pkg install. Connect copies the overlay-client in this
+# bundle and runs it as root, so a program running as the user must not be able
+# to replace it there. The app never writes to its own bundle.
+sudo chown -R root:wheel /Applications/APGO.app
+sudo chmod -R u+rwX,go+rX,go-w /Applications/APGO.app
 
 # ---------------------------------------------------------------------------
 # 6. Launch the new version (build artifacts are removed by the EXIT trap)

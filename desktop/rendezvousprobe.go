@@ -22,6 +22,7 @@ package main
 // the reply is reduced to one of the fixed messages below.
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -93,11 +94,31 @@ func rendezvousProbeBase(server string) (string, error) {
 	return u.String(), nil
 }
 
+// probeMetadataIPs are instance-metadata services outside the link-local
+// ranges: AWS over IPv6, and Alibaba Cloud. They hand credentials to whoever
+// asks and are never a rendezvous server.
+var probeMetadataIPs = []net.IP{
+	net.ParseIP("fd00:ec2::254"),
+	net.ParseIP("100.100.100.200"),
+}
+
+// probeNAT64Prefix is 64:ff9b::/96 (RFC 6052): on a NAT64 network such an address
+// reaches the IPv4 address in its last four bytes.
+var probeNAT64Prefix = net.ParseIP("64:ff9b::")[:12]
+
 // rendezvousProbeIPAllowed mirrors rendezvousIPAllowed with loopback allowed,
 // as on servers and desktops (a rendezvous may run on the same host).
 func rendezvousProbeIPAllowed(ip net.IP) bool {
+	if len(ip) == net.IPv6len && bytes.HasPrefix(ip, probeNAT64Prefix) {
+		ip = ip[12:] // judge the IPv4 address it leads to
+	}
 	if ip4 := ip.To4(); ip4 != nil {
 		ip = ip4
+	}
+	for _, m := range probeMetadataIPs {
+		if ip.Equal(m) {
+			return false
+		}
 	}
 	return !(ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast())

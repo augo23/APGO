@@ -3,7 +3,7 @@
 **Website: [https://www.apgoverlay.com](https://www.apgoverlay.com)**
 **i2p Website: [http://apgoverlay.i2p](http://apgoverlay.i2p)**
 
-A self-organizing, quantum-resistant, encrypted peer-to-peer overlay network written in Go. Nodes discover each other through public BitTorrent trackers (and LAN broadcast), punch through NAT with STUN-assisted UDP hole punching, and establish end-to-end encrypted tunnels using the Noise XX protocol. Each node exposes a Linux TUN interface (ovl0), so any IP traffic—SSH, HTTP, ping, anything—flows over the overlay as if the machines shared a private LAN.
+**APGO is a quantum-resistant zero-trust network overlay.** It is self-organizing, peer-to-peer and end-to-end encrypted, and written in Go. Knowing the network key is not enough to get in: on a new network each device needs a certificate signed by your admin key before any other device accepts its traffic ([zero trust](docs/zero-trust.md)). Nodes discover each other through public BitTorrent trackers (and LAN broadcast), punch through NAT with STUN-assisted UDP hole punching, and establish end-to-end encrypted tunnels using the Noise XX protocol. Each node exposes a Linux TUN interface (ovl0), so any IP traffic—SSH, HTTP, ping, anything—flows over the overlay as if the machines shared a private LAN.
 
 **No central server. No VPN provider. No port forwarding. No static IP.** Just two or more machines, anywhere on the internet, that find each other and talk privately. The transport is dual-stack and NAT-adaptive: it connects directly over IPv6 where available, auto-opens a router port via NAT-PMP/PCP on IPv4, and falls back to STUN hole punching and peer relay — so it self-heals across home routers, phone hotspots, and CGNAT.
 
@@ -117,11 +117,11 @@ git clone <this-repo> && cd apgo
 ./easy-deploy.sh --down     # stop and remove the stack
 ```
 
-On the **first** run it writes a `.env` with a freshly generated `PSK` and a random dashboard password, and prints them. This `.env` is the network identity — **copy the same `NETWORK_NAME` and `PSK` to every node/device that should join**:
+On the **first** run it writes a `.env` with a freshly generated `PSK` and a random dashboard password, and prints them. This `.env` is the network identity — add every other device with a [join code](#add-a-device-the-join-code):
 
 ```
-NETWORK_NAME=apgo-xxxxxxxx     # same on every node — defines the swarm
-PSK=base64:...                 # same on every node — the membership secret
+NETWORK_NAME=apgo-xxxxxxxx     # defines the swarm
+PSK=base64:...                 # the network key
 OVERLAY_CIDR=10.22.55.0/24     # private subnet for the overlay
 FRIENDLY_NAME=<hostname>
 EXIT_NODE=                      # set to 1 to make this host an internal exit node
@@ -134,6 +134,19 @@ ADMIN_PASSWORD=...             # dashboard login (local to this node)
 The stack comes up **quantum-protected, dual-stack, and NAT-adaptive by default** — you don't configure any of that (see below). The container runs with `network_mode: host` + `NET_ADMIN` + `/dev/net/tun` (all three required for TUN and reliable hole punching).
 
 You must also populate `config/trackers.txt` with public trackers (one per line; an example is included). Lists can be found online — please make sure the trackers you use are okay with this type of use. Peer discovery puts no more stress on a tracker than sharing a personal torrent, but at scale this is a grey area, so be considerate.
+
+### Add a device: the join code
+
+First create the network's admin key on the first node (dashboard → *Admin key*). Then open *Join QR* there:
+
+- **Phone:** scan the QR.
+- **Mac or Windows:** copy the *join code* under the QR and paste it into Settings → Network → *Join code*.
+- **Container:** paste it on the setup page of a node that has no network yet, or set it as `APGO_JOIN`. `overlay-admin joincode` prints it.
+- **Router:** `option join_code` on OpenWrt, `join_code:` in `client.yaml` on pfSense.
+
+The code holds everything the device needs: network name, PSK, subnet, crypto profile, discovery servers, and the fingerprint of the admin key it may trust. It contains the PSK, so treat it like a password. Joining by hand with just the name and PSK still works, but you then have to confirm the admin key on that device.
+
+On a zero-trust network the device then waits until you approve it on an admin panel.
 
 ### 2. Reachability — automatic, no VPS, no static IP
 
@@ -193,7 +206,7 @@ podman rm -f overlay-client overlay-admin 2>/dev/null
 podman volume rm -f overlay-state overlay-shared overlay-adminkey 2>/dev/null
 ```
 
-Two things make a fleet-wide reset actually stick: wipe **every** node in the same sitting (a single un-wiped node re-seeds the old admin key to any unpinned node via trust-on-first-use — and change `ADMIN_KEY_FP` on pinned ones), or simpler — **rotate `NETWORK_NAME` and `PSK`** so any straggler is on a different swarm entirely and physically can't seed to the new one. As a one-shot alternative to deleting volumes, set `APGO_RESET_ADMIN=1` for a single boot to wipe just the admin key/password on that node.
+Two things make a fleet-wide reset actually stick: wipe **every** node in the same sitting (a single un-wiped node keeps offering the old admin key — and change `ADMIN_KEY_FP` on pinned ones), or simpler — **rotate `NETWORK_NAME` and `PSK`** so any straggler is on a different swarm entirely and physically can't seed to the new one. As a one-shot alternative to deleting volumes, set `APGO_RESET_ADMIN=1` for a single boot to wipe just the admin key/password on that node.
 
 ### Discovery on networks that block BitTorrent
 
@@ -337,15 +350,15 @@ Then browse to `http://<node-ip>:8088` and sign in. The page auto-refreshes ever
 
 #### Admin key & password (manage from any node)
 
-**Two different passwords — don't confuse them.** The **dashboard login** (username + password) just protects access to a node's admin web UI; it's local to that device. The **network admin password** is something else: it encrypts the network's Ed25519 *signing key* and is what you type to authorize network actions — revoke/approve a device, set another node's IP or name, rotate the PSK, toggle post-quantum. Every prompt that performs a signed network action is labelled **"Network admin password"** to keep them distinct.
+**Two different passwords — don't confuse them.** The **dashboard login** (username + password) just protects access to a node's admin web UI; it's local to that device. The **network admin password** is something else: it encrypts the network's ML-DSA-65 *signing key* and is what you type to authorize network actions — revoke/approve a device, set another node's IP or name, rotate the PSK, toggle post-quantum. Every prompt that performs a signed network action is labelled **"Network admin password"** to keep them distinct.
 
-Revocations and node changes (assigning a node a new overlay IP or friendly name) are **signed by the admin key** that every node verifies, so no single node can forge one. The admin key is Ed25519, encrypted at rest with the network admin password (PBKDF2 + AES-256-GCM). The plaintext key is never written to disk and never crosses the wire — it's decrypted only in memory, for the instant it signs, then wiped.
+Revocations and node changes (assigning a node a new overlay IP or friendly name) are **signed by the admin key** that every node verifies, so no single node can forge one. The admin key is ML-DSA-65 (post-quantum), encrypted at rest with the network admin password (PBKDF2 + AES-256-GCM). The plaintext key is never written to disk and never crosses the wire — it's decrypted only in memory, for the instant it signs, then wiped.
 
 **The encrypted key is distributed to every approved node.** When you create it, the password-encrypted blob is gossiped across the overlay (only ciphertext ever leaves a node) and superseded by an epoch. That means you can manage the network from **any** node's admin panel: enter the network admin password there and that node decrypts the blob locally to sign — you never have to be on the machine that created the key. The blob is **signed by the admin key itself**; a node only lets a signed blob replace the one it holds, so no peer can flood a fake one that locks the password out. It is only sent to **approved** devices (pending devices never get a copy to attack offline), and the network admin password must be at least 12 characters.
 
-**Pin the admin key (recommended).** Every node can be pinned to the admin key's fingerprint (`admin_key_fp` in the config, or `ADMIN_KEY_FP`), shown on the *Admin key* page as `ADMIN_KEY_FP=sha256:…`. A pinned node refuses any other admin key a peer offers, and drops a previously adopted key that doesn't match. **Devices that join by scanning the join QR are pinned automatically** — the QR carries the fingerprint. For nodes configured by hand (containers, the desktop config file), paste the fingerprint in.
+**Pin the admin key (recommended).** Every node can be pinned to the admin key's fingerprint (`admin_key_fp` in the config, or `ADMIN_KEY_FP`), shown on the *Admin key* page as `ADMIN_KEY_FP=sha256:…`. A pinned node refuses any other admin key a peer offers, and drops a previously adopted key that doesn't match. **Devices that join with the join QR or a join code are pinned automatically**, because both carry the fingerprint.
 
-**Unpinned nodes: trust-on-first-use.** A node with **no** pin and **no** admin key adopts the first one it hears over the tunnel (and, being connected, grandfathers its current peers so nobody is dropped). This is kept for compatibility, but any device that knows the PSK — including one you haven't approved — could win that race, so pin nodes wherever you can; `ADMIN_TOFU=0` turns first-use trust off entirely. Once a node holds a key, **gossip can only update that same key** — e.g. a **password change** (which re-encrypts the *same* signing key under the new password, bumps the epoch, and floods the mesh so every node's copy updates). A *different* key arriving by gossip is refused. The local control socket can replace a *stale* bare public key (one with no encrypted key behind it), but never a live admin key: to change a node's admin key, factory-reset it (`APGO_RESET_ADMIN=1` for one boot) and let it re-adopt (matching its pin, if set).
+**Unpinned nodes ask a person.** A node with **no** pin and **no** admin key never adopts one because a peer named it: any device that knows the PSK, including one you haven't approved, could name its own. The node shows the offered fingerprint on its dashboard (*Admin key* page, or the phone app's main screen), and trusts it once you have compared it with the one on an existing panel and confirmed it there. Until then it can't check approvals, so it accepts any device that has the PSK. `ADMIN_TOFU=1` brings back the old behaviour of trusting the first key offered. A node that already learned its admin key keeps it when you upgrade. Once a node holds a key, **gossip can only update that same key** — e.g. a **password change** (which re-encrypts the *same* signing key under the new password, bumps the epoch, and floods the mesh so every node's copy updates). A *different* key arriving by gossip is refused. The local control socket can replace a *stale* bare public key (one with no encrypted key behind it), but never a live admin key: to change a node's admin key, factory-reset it (`APGO_RESET_ADMIN=1` for one boot), then pin or confirm the new key.
 
 **Every admin action is seeded continuously.** Approvals, revocations, node IP/name changes, network-name/PSK rotation, the post-quantum policy, and the encrypted admin key itself are all re-flooded to peers on every keepalive as well as immediately when you make them — so any node that reconnects or joins later converges on the current state, and **any node holding the key can approve every other node**. The encrypted admin key and PSK rotations only go to **approved** devices, so a rotation really does shut out anyone you haven't approved. The security boundary is still the PSK: only devices already inside the network can gossip anything at all — keep it secret and rotate it (Network → rotate) if it's ever exposed.
 
@@ -353,9 +366,11 @@ Create it once, any of these ways:
 
 - **Container dashboard** — the *Admin key* page → set a password → *Create admin key*.
 - **macOS/Windows app** — Settings → *Create network admin key*.
-- **CLI** — `echo -n 'your-admin-password' | podman exec -i overlay-admin overlay-admin genkey` (prints an `ADMIN_PUBLIC_KEY=...` line).
+- **CLI** — `echo -n 'your-admin-password' | podman exec -i overlay-admin overlay-admin genkey` (prints the key's fingerprint).
 
-Once it exists, both the public key and the encrypted blob auto-seed to every node over the tunnel — no need to hand-copy `ADMIN_PUBLIC_KEY` into each node's env (you still can, and an explicit env value always wins).
+**New networks are zero trust by default.** Creating the key also switches [zero trust](docs/zero-trust.md) on: a device gets in only after you approve it, and other nodes get no copy of the admin key, so back up the machine that made it. Clear the checkbox (or set `ZERO_TRUST_DEFAULT=0` for `genkey`) to opt out. Networks that already have an admin key are not changed. The rest of this section, from the key reaching every node to approval being only a trust marker, describes networks without zero trust.
+
+Without zero trust, once it exists, both the public key and the encrypted blob reach every node over the tunnel; a node that joined with a join code accepts them at once, any other asks you to confirm the fingerprint — no need to hand-copy `ADMIN_PUBLIC_KEY` into each node's env (you still can, and an explicit env value always wins).
 
 With an admin key in place:
 
@@ -379,7 +394,7 @@ This pairs with the PSK/name rotation above: revoke or simply don't approve a de
 
 Enter the admin password only over your encrypted tunnel or TLS — a wrong password simply fails to decrypt. Security trade-off: because the encrypted key now lives on every node, anyone who can read a node's disk **and** knows or brute-forces the password could sign — so use a strong admin password (it's protected by PBKDF2 + AES-256-GCM).
 
-Because you're exposing it on a node port, prefer to reach it over the overlay itself, a trusted LAN, or an SSH tunnel — or set `ADMIN_TLS_CERT` / `ADMIN_TLS_KEY` (paths inside the container) to serve HTTPS. The dashboard is only as private as the network you expose port 8088 on. If `ADMIN_PASSWORD` is unset, the first visit to the dashboard shows a create-login page (username + password, entered twice) — until then, whoever reaches port 8088 first claims the panel, so bring it up on a trusted network.
+Because you're exposing it on a node port, prefer to reach it over the overlay itself, a trusted LAN, or an SSH tunnel — or set `ADMIN_TLS_CERT` / `ADMIN_TLS_KEY` (paths inside the container) to serve HTTPS. The dashboard is only as private as the network you expose port 8088 on. If `ADMIN_PASSWORD` is unset, the first visit to the dashboard shows a create-login page (username + password, entered twice). It also asks for a **setup code** that the panel prints in its log when it starts (`docker logs apgo-admin`, `kubectl logs …`), so reaching the port is not enough to claim the panel.
 
 ## Encryption & post-quantum
 

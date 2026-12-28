@@ -3,6 +3,7 @@ package main
 // ztglue.go adapts the shared zero-trust signer (ztsign.go) to the desktop app.
 
 import (
+	"encoding/json"
 	"net/http"
 	"path/filepath"
 )
@@ -11,6 +12,17 @@ import (
 // device: ~/.apgo is readable by any program running as the user, and a
 // desktop is not always on, so there is no unattended renewal to serve.
 const delegateKeyEncrypted = true
+
+// ztNewNetworkCertDays: long, because renewing takes a person with the password
+// (ztdefault.go).
+const ztNewNetworkCertDays = 90
+
+func ztAlert(msg string) { notify(msg) }
+
+func ztGetJSON(path string, v any) bool {
+	code, body, err := ztCtl(http.MethodGet, path, nil)
+	return err == nil && code == http.StatusOK && json.Unmarshal(body, v) == nil
+}
 
 func delegateKeyFile() string {
 	if testDelegateKeyFile != "" {
@@ -43,5 +55,5 @@ func registerZT(mux *http.ServeMux) {
 		}
 		handleZTAction(w, r)
 	}))
-	startZTRenewer() // idle here: the desktop's key is encrypted
+	startZTRenewer() // only warns here: the desktop's key is encrypted
 }

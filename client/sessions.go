@@ -201,6 +201,7 @@ func (t *SessionTable) LostRouteCovered(addr *net.UDPAddr) bool {
 }
 
 type session struct {
+	greetedAt   atomic.Int64 // unix time of the last greetUncertifiedPeer (control.go)
 	addr        *net.UDPAddr
 	send        *noise.CipherState
 	recv        *noise.CipherState
@@ -247,6 +248,9 @@ type session struct {
 	// when it was measured (UnixNano). Zero = never measured.
 	rttNs atomic.Int64
 	rttAt atomic.Int64
+
+	// quiet is the slower beat agreed with a sleeping phone (quietpeer.go).
+	quiet quietState
 }
 
 // replayCheck returns true if a data packet with this nonce should be
@@ -432,7 +436,7 @@ func (t *SessionTable) evictStale() {
 		// long idle timeout (it has its own retransmit deadlines).
 		limit := sessionIdleTimeout
 		if s.established {
-			limit = sessionStaleTimeout
+			limit = s.staleAfter()
 		}
 		if now.Sub(s.lastSeen) > limit {
 			delete(t.byAddr, addr)
@@ -760,7 +764,7 @@ func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
 			// lastSeen check because t.mu is held (RouteIsLive would
 			// self-deadlock).
 			if isPrivateUDPAddr(old.addr) && !newPrivate &&
-				time.Since(old.lastSeen) <= routeLiveTimeout() {
+				time.Since(old.lastSeen) <= old.routeLiveTimeout() {
 				takeover = false // existing live LAN route stays primary
 			}
 		}
@@ -925,6 +929,12 @@ func routeLiveTimeout() time.Duration {
 	return 2*gKeepaliveInterval + 2*time.Second
 }
 
+// routeLiveTimeout is the same bound for one session: longer while the phone
+// behind it sleeps and has agreed to a slower beat (quietpeer.go).
+func (s *session) routeLiveTimeout() time.Duration {
+	return 2*s.beatInterval() + 2*time.Second
+}
+
 // RouteIsLive reports whether addr's session is not merely ESTABLISHED but
 // PROVEN bidirectional right now.
 //
@@ -950,7 +960,7 @@ func (t *SessionTable) RouteIsLive(addr *net.UDPAddr) bool {
 	if s == nil || !s.established || s.send == nil || s.recv == nil {
 		return false
 	}
-	return time.Since(s.lastSeen) <= routeLiveTimeout()
+	return time.Since(s.lastSeen) <= s.routeLiveTimeout()
 }
 
 // TouchLastSeen bumps lastSeen on the session for addr to now. Called when
@@ -982,16 +992,17 @@ func (t *SessionTable) TouchLastSeen(addr *net.UDPAddr) {
 // One interval plus slack for jitter keeps the spoof guarantee and roughly
 // halves the stall. A teardown costs one re-handshake (~1s), so erring toward
 // detecting sooner is strictly the better trade.
-func desyncQuietPeriod() time.Duration {
+func desyncQuietPeriod(s *session) time.Duration {
 	// Slack is PROPORTIONAL, not a fixed 5s: at a short keepalive a constant
 	// slack is itself another whole interval, which puts us straight back at
 	// the 2x bound this exists to avoid. A floor keeps it sane for very short
 	// intervals.
-	slack := gKeepaliveInterval / 2
+	beat := s.beatInterval()
+	slack := beat / 2
 	if slack < 3*time.Second {
 		slack = 3 * time.Second
 	}
-	return gKeepaliveInterval + slack
+	return beat + slack
 }
 
 // NoteDecryptFailure records a failed decrypt on the established session for
@@ -1014,7 +1025,7 @@ func (t *SessionTable) NoteDecryptFailure(addr *net.UDPAddr) {
 	}
 	s.decryptFails++
 	quiet := time.Since(s.lastSeen)
-	if s.decryptFails < 10 || quiet < desyncQuietPeriod() {
+	if s.decryptFails < 10 || quiet < desyncQuietPeriod(s) {
 		t.mu.Unlock()
 		return
 	}
@@ -1121,7 +1132,7 @@ func (t *SessionTable) DecryptViaPeerRoute(raddr *net.UDPAddr, failed *session, 
 		a.lastSeen = time.Now()
 		a.decryptFails = 0
 		superseded := failed.lastSeen.Before(a.createdAt) ||
-			time.Since(failed.lastSeen) >= desyncQuietPeriod()
+			time.Since(failed.lastSeen) >= desyncQuietPeriod(failed)
 		repointed := false
 		if superseded {
 			if cur := t.byAddr[key]; cur == failed {

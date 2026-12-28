@@ -27,6 +27,9 @@ struct ContentView: View {
     // Admission control state, refreshed on the same poll as the peer list.
     @State private var admission = TunnelManager.AdmissionStatus()
     @State private var ipConflict: TunnelManager.IPConflict?
+    // Admin keys to confirm on a device that was set up by hand.
+    @State private var adminOffers: [TunnelManager.AdminOffer] = []
+    @State private var adminOfferError: String? = nil
     @State private var approveTarget: Peer? = nil     // nil + showApprove = self
     @State private var showApprove = false
     @State private var approvePassword = ""
@@ -234,6 +237,40 @@ struct ContentView: View {
                     }
                 }
 
+                // --- Admin key to confirm --------------------------------------
+                // Only after setting up by hand: a join QR already says which
+                // admin key is the right one.
+                if isConnected && !adminOffers.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("Confirm this network's admin", systemImage: "key.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.orange)
+                            Text("Your other devices name an admin key this phone was never told about. Compare the fingerprint with the one on the Admin key page of a panel that manages this network. Until you confirm, this phone can't check approvals and accepts any device that has the network key. Scanning the join QR instead avoids this step.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if adminOffers.count > 1 {
+                                Text("Your devices name different admin keys, so at least one is wrong. If you did not expect that, confirm none.")
+                                    .font(.caption.weight(.semibold)).foregroundStyle(.red)
+                            }
+                            if let e = adminOfferError {
+                                Text(e).font(.caption).foregroundStyle(.red)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        ForEach(adminOffers) { o in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(o.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                                Text("Named by \(o.from)").font(.caption2).foregroundStyle(.secondary)
+                                Button("It matches: trust this admin key") {
+                                    Task { await confirmAdminKey(o.fingerprint) }
+                                }
+                                .font(.footnote.weight(.semibold))
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
                 // --- Peers ----------------------------------------------------
                 Section("Peers (\(peers.count))") {
                     if !isConnected {
@@ -382,6 +419,20 @@ struct ContentView: View {
                             Text("Approve")
                         } footer: {
                             Text("Signs an approval with the network admin key and sends it to the mesh. Every node accepts it exactly as it would an approval made from the desktop or web dashboard.")
+                        }
+
+                        // The name and overlay IP above are claimed by the
+                        // peer itself. The approval is signed for its KEY, so
+                        // show the fingerprint: the one value the admin can
+                        // confirm out of band. Same as the Android dialog.
+                        Section {
+                            Text(approveTarget.map { $0.keyFP.isEmpty ? "unknown \u{2014} do not approve" : $0.keyFP } ?? "\u{2014}")
+                                .font(.body.monospaced())
+                                .textSelection(.enabled)
+                        } header: {
+                            Text("Key fingerprint")
+                        } footer: {
+                            Text("The IP and name are reported by the device itself and can be spoofed. Confirm this fingerprint with the device\u{2019}s owner before approving.")
                         }
 
                         Section {
@@ -547,6 +598,15 @@ struct ContentView: View {
         // the sealed admin key gossips in, and the Approve button has to become
         // usable when it does without the user reopening anything.
         admission = await tunnel.fetchAdmission()
+        adminOffers = await tunnel.fetchAdminOffers()
+    }
+
+    /// Trust an offered admin key and pin it in this network's settings, so no
+    /// other key is accepted after a reconnect either.
+    private func confirmAdminKey(_ fp: String) async {
+        adminOfferError = await tunnel.trustAdminKey(fingerprint: fp)
+        if adminOfferError == nil { config.adminKeyFP = fp }
+        await refreshPeers()
     }
 
     /// Sign the approval and report the outcome. Kept off the view body so the

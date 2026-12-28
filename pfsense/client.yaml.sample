@@ -3,6 +3,11 @@
 # psk, overlay_cidr. This router gets a stable overlay IP derived from its
 # key (or pin one with tun.address_cidr).
 
+# The easy way to join: put the join code from the Join QR page of an admin
+# panel here and DELETE the network_name, psk, overlay_cidr and cipher lines.
+# It also says which admin key to trust.
+# join_code: "apgo-join:..."
+
 network_name: "CHANGE-ME"
 psk: "base64:CHANGE-ME"
 friendly_name: "pfsense-router"
@@ -29,6 +34,10 @@ pq_auth: true
 # Transport cipher: "chacha" (default) or "aesgcm" (faster with AES-NI).
 # Every node MUST use the same value.
 cipher: "chacha"
+
+# Joining by hand, name the network's admin key too (the fingerprint on the
+# panel's Admin key page). Without it this router trusts no admin.
+# admin_key_fp: "sha256:..."
 
 stun_servers:
   - "stun:stun.l.google.com:19302"

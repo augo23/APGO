@@ -111,6 +111,20 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler()
     }
 
+    // iOS says when the device goes to sleep and wakes up. Asleep, the core runs
+    // one short keepalive round for all peers every 25s and asks them to stay
+    // quiet in between, so the radio can power down (ios/core/power.go).
+    // Neither call blocks. completionHandler must always be called: iOS waits
+    // for it before it lets the device sleep.
+    override func sleep(completionHandler: @escaping () -> Void) {
+        OverlaymobileDeviceSleep()
+        completionHandler()
+    }
+
+    override func wake() {
+        OverlaymobileDeviceWake()
+    }
+
     // The app asks the running extension for live data via sendProviderMessage.
     // "peers"   -> the Go core's current session list as JSON (SessionInfo array).
     // "pending" -> an admin-assigned overlay address (CIDR) waiting to be
@@ -150,6 +164,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         case "zt":
             // Zero-trust status (ios/core ztcore.go ztStatus) as JSON.
             completionHandler?(OverlaymobileZeroTrustStatus().data(using: .utf8))
+        case "adminoffers":
+            // Admin keys other devices name while this one trusts none.
+            completionHandler?(OverlaymobileAdminKeyOffersJSON().data(using: .utf8))
         case "delegatekey":
             // This phone's admin device public key (created on first ask).
             // An admin certifies it on the Zero trust page of an admin panel.
@@ -157,11 +174,17 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             let k = OverlaymobileDelegatePublicKey(&err)
             completionHandler?((err == nil ? k : "").data(using: .utf8))
         default:
-            // Structured commands arrive as JSON. Only "approve" so far; the
-            // plain-string cases above stay for compatibility with an older app
-            // build talking to a newer extension.
-            guard let obj = try? JSONSerialization.jsonObject(with: messageData) as? [String: String],
-                  obj["cmd"] == "approve" else {
+            // Structured commands arrive as JSON: "trustadmin" and "approve".
+            // The plain-string cases above stay for compatibility with an
+            // older app build talking to a newer extension.
+            let parsed = try? JSONSerialization.jsonObject(with: messageData) as? [String: String]
+            if let obj = parsed, obj["cmd"] == "trustadmin" {
+                var err: NSError?
+                _ = OverlaymobileTrustAdminKey(obj["fingerprint"] ?? "", &err)
+                completionHandler?((err?.localizedDescription ?? "ok").data(using: .utf8))
+                return
+            }
+            guard let obj = parsed, obj["cmd"] == "approve" else {
                 completionHandler?(nil)
                 return
             }

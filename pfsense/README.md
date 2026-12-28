@@ -25,9 +25,10 @@ device + ifconfig/route), added alongside the Linux/macOS/Windows ones.
    This installs `/usr/local/bin/overlay-client`, the boot service
    `/usr/local/etc/rc.d/apgo.sh`, and a sample config.
 
-3. **Configure**: edit `/usr/local/etc/apgo/client.yaml` — set `network_name`
-   and `psk` to the same values as your other devices (Diagnostics → Command
-   Prompt → Edit File works too). Then:
+3. **Configure**: edit `/usr/local/etc/apgo/client.yaml` (Diagnostics → Command
+   Prompt → Edit File works too). Set `join_code` to the join code from the
+   *Join QR* page of an admin panel, and delete the `network_name`, `psk`,
+   `overlay_cidr` and `cipher` lines. Then:
 
    ```
    service apgo.sh start

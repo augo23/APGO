@@ -514,6 +514,7 @@ func adminSignB64(password string, msg []byte, rootOnly bool) (string, error) {
 	if !rootOnly && delegateCertified() {
 		sig, err := delegateSignB64(password, msg)
 		if err == nil {
+			ztRenewSoon(password)
 			return sig, nil
 		}
 		if err != errWrongPassphrase || !adminKeyAvailable() {
@@ -529,7 +530,11 @@ func adminSignB64(password string, msg []byte, rootOnly bool) (string, error) {
 		}
 		return "", errors.New("no admin key available on this device")
 	}
-	return rootSignB64(password, msg)
+	sig, err := rootSignB64(password, msg)
+	if err == nil {
+		ztRenewSoon(password)
+	}
+	return sig, err
 }
 
 // passwordNeeded reports whether a request with no password can still sign:
@@ -657,6 +662,7 @@ func startZTRenewer() {
 		t := time.NewTicker(10 * time.Minute)
 		defer t.Stop()
 		for range t.C {
+			ztWarnExpiry()
 			d, ok := loadDelegateRecord()
 			if !ok || d.Encrypted || !delegateCertified() {
 				continue
@@ -886,7 +892,6 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 		}
 		ok(fmt.Sprintf("Published %d access rule(s).", len(rules)))
 	case "mode":
-		now := time.Now()
 		life := req.LifetimeD
 		if life <= 0 {
 			life = 7
@@ -894,17 +899,8 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 		if req.DelayMin < 0 {
 			req.DelayMin = 0
 		}
-		m := SignedZTMode{Net: ztNet(), Enabled: req.Enabled, EnforceAfter: now.Add(time.Duration(req.DelayMin) * time.Minute).Unix(),
-			CertLifetime: int64(life) * 86400, Epoch: now.UnixNano(), Ts: now.Unix()}
-		adminKeyMu.Lock()
-		sig, err := adminSignB64(req.Password, []byte(canonicalZTMode(m)), true)
-		adminKeyMu.Unlock()
+		m, err := publishZTMode(req.Password, req.Enabled, time.Duration(req.DelayMin)*time.Minute, life)
 		if err != nil {
-			fail(err)
-			return
-		}
-		m.Sig = sig
-		if err := ztSubmit("mode", m); err != nil {
 			fail(err)
 			return
 		}
@@ -916,6 +912,21 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "unknown action", http.StatusBadRequest)
 	}
+}
+
+// publishZTMode signs the network-wide mode with the root key and publishes it.
+func publishZTMode(password string, enabled bool, delay time.Duration, lifetimeDays int) (SignedZTMode, error) {
+	now := time.Now()
+	m := SignedZTMode{Net: ztNet(), Enabled: enabled, EnforceAfter: now.Add(delay).Unix(),
+		CertLifetime: int64(lifetimeDays) * 86400, Epoch: now.UnixNano(), Ts: now.Unix()}
+	adminKeyMu.Lock()
+	sig, err := adminSignB64(password, []byte(canonicalZTMode(m)), true)
+	adminKeyMu.Unlock()
+	if err != nil {
+		return m, err
+	}
+	m.Sig = sig
+	return m, ztSubmit("mode", m)
 }
 
 // grantDelegation certifies a delegate key with the root key.

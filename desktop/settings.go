@@ -96,6 +96,51 @@ func serveSettingsForm(initial mConfig) {
 	}()
 }
 
+// applyJoinCodeToForm replaces the form's network fields with what a pasted
+// join code says, so the rest of the save has one source for them. It returns
+// nil when no code was pasted.
+func applyJoinCodeToForm(r *http.Request) (*joinPayload, error) {
+	code := strings.TrimSpace(r.FormValue("join_code"))
+	if code == "" {
+		return nil, nil
+	}
+	jp, err := parseJoinCode(code)
+	if err != nil {
+		return nil, err
+	}
+	set := r.Form.Set
+	set("network_name", jp.NetworkName)
+	set("psk", jp.PSK)
+	set("overlay_cidr", jp.OverlayCIDR)
+	if prev := loadConfig().NetworkName; prev != "" && prev != jp.NetworkName {
+		set("last_octet", "") // the form was showing this computer's address on another network
+	}
+	set("admin_key_fp", jp.AdminKeyFP)
+	set("zero_trust", "")
+	if jp.ZeroTrust {
+		set("zero_trust", "on")
+	}
+	set("rendezvous", strings.Join(jp.RendezvousServers, ","))
+	set("rendezvous_user", "")
+	set("rendezvous_pass", "")
+	set("rendezvous_token", "")
+	if u, p, ok := strings.Cut(jp.RendezvousAuth, ":"); ok {
+		set("rendezvous_kind", "basic")
+		set("rendezvous_user", u)
+		set("rendezvous_pass", p)
+	} else {
+		set("rendezvous_kind", "token")
+		set("rendezvous_token", jp.RendezvousAuth)
+	}
+	if len(jp.RendezvousServers) > 0 {
+		set("rendezvous_enabled", "on")
+	}
+	if len(jp.Trackers) > 0 {
+		set("trackers", strings.Join(jp.Trackers, "\n"))
+	}
+	return &jp, nil
+}
+
 // saveSettingsForm reads the settings form and persists the config. Shared by
 // the standalone Settings window and the "/settings" route in the admin panel.
 //
@@ -104,6 +149,10 @@ func serveSettingsForm(initial mConfig) {
 // immediately. Full VPN itself is set from the dashboard's main page.
 func saveSettingsForm(r *http.Request) (string, error) {
 	_ = r.ParseForm()
+	join, err := applyJoinCodeToForm(r)
+	if err != nil {
+		return "", err
+	}
 	c := loadConfig()
 	prevNet := c.NetworkName
 	prevExitNode := c.ExitNode
@@ -117,6 +166,22 @@ func saveSettingsForm(r *http.Request) (string, error) {
 		// exit mean nothing there. This form used to send use_exit unticked
 		// and so reset it implicitly; the Full VPN panel now owns it.
 		c.UseExit, c.ExitPeer = false, ""
+		// Nor may its admin key be trusted on the new one: the client takes
+		// this as explicit configuration, above any pin.
+		c.AdminPublicKey = ""
+	}
+	if join != nil {
+		if join.Cipher != "" {
+			c.Cipher = join.Cipher
+		}
+		on := true
+		c.PostQuantum = join.PostQuantum == nil || *join.PostQuantum
+		if c.PQAuth = join.PQAuth; c.PQAuth == nil {
+			c.PQAuth = &on
+		}
+		if adminFPFromB64(c.AdminPublicKey) != join.AdminKeyFP {
+			c.AdminPublicKey = ""
+		}
 	}
 	c.PSK = strings.TrimSpace(r.FormValue("psk"))
 	c.FriendlyName = strings.TrimSpace(r.FormValue("friendly_name"))
@@ -239,7 +304,11 @@ func saveSettingsForm(r *http.Request) (string, error) {
 				return "", err
 			}
 			c.AdminPublicKey = pub
-			notify("Admin key created — distributing it to your devices.")
+			if r.FormValue("new_network_zero_trust") == "on" {
+				notify("Admin key created. " + newNetworkZTMessage(pw))
+			} else {
+				notify("Admin key created — distributing it to your devices.")
+			}
 		}
 	} else if np := r.FormValue("admin_new_password"); np != "" {
 		if np != r.FormValue("admin_new_password_confirm") {
@@ -445,7 +514,9 @@ func adminSectionHTML() string {
     <input id="admin_key_password" name="admin_key_password" type="password" spellcheck="false" autocapitalize="off">
     <label for="admin_key_password_confirm">Confirm the network admin password</label>
     <input id="admin_key_password_confirm" name="admin_key_password_confirm" type="password" spellcheck="false" autocapitalize="off">
-    <div class="hint">No network admin key exists yet. Enter a <b>network admin password</b> (min 8 chars) to create one now — it's seeded (encrypted) to all your devices automatically and unlocks network-wide revocation, approvals, and node changes. This is separate from your dashboard login password. Leave blank to skip.</div>`
+    <div class="hint">No network admin key exists yet. Enter a <b>network admin password</b> (min 8 chars) to create one now — it's seeded (encrypted) to all your devices automatically and unlocks network-wide revocation, approvals, and node changes. This is separate from your dashboard login password. Leave blank to skip.</div>
+    <label class="check"><input type="checkbox" name="new_network_zero_trust" checked> Zero trust for this network (recommended)</label>
+    <div class="hint">Applies when you create the key. A device gets in only after you approve it, not just because it knows the network key. Signing stays on this computer: other devices get no copy of the admin key, so back it up, and certify other admin devices on the Zero trust page. Public exit nodes are switched off.</div>`
 }
 
 // dashboardSectionHTML renders the dashboard-login (account) change fields
@@ -565,7 +636,12 @@ const settingsTmpl = `<!DOCTYPE html>
 
     <!-- ===== Network ===== -->
     <section role="tabpanel" id="pane-network" aria-labelledby="tab-network" hidden>
-      <p class="sub">These must be the same on every device in the network.</p>
+      <label for="join_code">Join code</label>
+      <textarea id="join_code" name="join_code" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="apgo-join:…" style="font:12px/1.4 ui-monospace,Menlo,monospace;word-break:break-all"></textarea>
+      <div class="hint">The easy way to join: on a panel of that network open <b>Join QR</b>, copy the join code, paste it here and save. It fills in everything below, including which admin key to trust.</div>
+
+      <h2>Or enter it by hand</h2>
+      <p class="sub">These must be the same on every device in the network. Joining by hand, you confirm the network's admin key on the dashboard after connecting.</p>
 
       <label for="network_name">Network name</label>
       <input id="network_name" name="network_name" type="text" value="{{NETWORK}}" spellcheck="false" autocapitalize="off">

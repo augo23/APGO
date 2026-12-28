@@ -34,8 +34,7 @@ ssh root@router opkg install /tmp/apgo_*.ipk
 
 ssh root@router
 uci set apgo.main.enabled='1'
-uci set apgo.main.network_name='your-network-name'
-uci set apgo.main.psk='base64:...'
+uci set apgo.main.join_code='apgo-join:...'   # from Join QR on an admin panel
 uci commit apgo
 /etc/init.d/apgo enable
 /etc/init.d/apgo start

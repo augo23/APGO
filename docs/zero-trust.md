@@ -1,15 +1,18 @@
 # Zero-trust networks
 
-By default an APGO network trusts every node that knows the PSK, and a node
-learns the network admin key from the first peer that offers one. Zero-trust
-mode removes both kinds of trust:
+Networks are zero trust by default from the moment their admin key is created
+(see [New networks](#new-networks)). Without zero trust, an APGO network trusts
+every node that knows the PSK until an admin says otherwise. Zero-trust mode
+removes that trust:
 
 - **No trust from the PSK.** A peer is admitted only if it holds a valid
   device certificate signed by the network admin. Without one, its data is
   dropped from the first packet, and it may exchange only the control frames
   it needs to get certified.
-- **No trust on first use.** Every node pins the admin key by fingerprint and
-  refuses any other key. Sealed admin keys are no longer gossiped.
+- **The admin key never comes from a peer.** Every node pins it by fingerprint
+  and refuses any other key. Sealed admin keys are no longer gossiped. (Nodes on
+  networks without zero trust don't take a peer's word for it either: see
+  [How a device learns its admin key](#how-a-device-learns-its-admin-key).)
 - **Addresses are bound to certificates.** A certificate names one overlay IP.
   Only its holder may send from that IP, and peers route that IP only to it.
 - **Exit rights are explicit.** A node acts as an exit only if its
@@ -24,6 +27,26 @@ mode removes both kinds of trust:
 Each node enforces the rules on the traffic it receives. That makes a mixed
 network work: older nodes ignore the new records, while upgraded nodes enforce
 them against everyone, older nodes included.
+
+## How a device learns its admin key
+
+Everything here rests on each device knowing the right admin key, so no device
+takes it from a peer by itself:
+
+| Device | Where the admin key comes from |
+|---|---|
+| The first one | It creates the key. |
+| A phone | The join QR, which carries the key's fingerprint. |
+| A computer, container or router | The join code: the same contents as text (`apgo-join:…`), pasted into Settings or the setup page, or set as `APGO_JOIN` / `join_code`. |
+| Any device set up by hand with the name and PSK | It connects and shows the fingerprint its peers name. It trusts that key once a person has compared it with the one on an existing admin panel and confirmed it on this device. |
+
+The last case is the weak one. Until someone confirms the key, the device can't
+check approvals or certificates, so it accepts traffic from any device that has
+the PSK. Anyone with the PSK can name a key, so if a device shows two different
+fingerprints, at least one is wrong. Use a join code where you can.
+
+`ADMIN_TOFU=1` restores the behaviour of older versions, which trusted the first
+key offered. A device that learned its key before upgrading keeps it.
 
 ## Records
 
@@ -49,13 +72,42 @@ while the delegation that signed it does. Revoking an admin device therefore
 voids every certificate it issued, so re-issue those from another admin device
 first.
 
-## Switching it on
+## New networks
+
+Creating the network admin key also switches zero trust on, unless you clear
+the *Zero trust* checkbox next to the password (or run `genkey` with
+`ZERO_TRUST_DEFAULT=0`). The panel that creates the key:
+
+1. certifies itself and every device connected at that moment, with the exit
+   right for those acting as an exit;
+2. publishes the mode, last, and only if its own certificate was accepted. If
+   any step fails, zero trust stays off and the panel says so.
+
+If no other device is connected, the rules are enforced at once. Otherwise
+nodes only warn for the first 24 hours. Approve any device that was offline
+before then.
+
+What differs from a network without zero trust:
+
+- A device gets in only once you approve it. Knowing the PSK is not enough.
+- Other nodes get no copy of the admin key. Back up the machine that created
+  it, and make other panels or phones admin devices on the **Zero trust** page.
+- Public exit nodes are off.
+- Certified devices can still all reach each other until you publish an ACL.
+
+The container panel creates its own admin device key (valid for 5 years) and
+renews certificates by itself, so they last 7 days. The desktop app has no key
+it can use unattended, so there they last 90 days. See [Renewal](#renewal).
+
+Networks that already had an admin key are not changed. Use the steps below.
+
+## Switching it on for an existing network
 
 Do this from the **Zero trust** page of an admin panel (the `overlay-admin`
 dashboard or the desktop app). It is in the navigation bar next to Network.
 
 1. **Pin the admin key everywhere.** Each node needs `admin_key_fp`. Join QRs
-   from the panel already carry it. On a node set up some other way, set
+   and join codes from the panel already carry it. On a node set up some other way, set
    `admin_key_fp` in its config or `ADMIN_KEY_FP` in its environment. In
    zero-trust mode a node with no pin can never learn the admin key.
 2. **Create an admin device.** Click *Make this an admin device* on the panel
@@ -86,8 +138,10 @@ sealed-key gossip, but they stop requiring certificates.
 
 Certificates are short-lived on purpose. A panel renews any certificate that
 is past half its lifetime and not revoked. The container panel does this on
-its own. The desktop panel renews when you click *Renew certificates*, since its
-admin device key is passphrase-protected. A device that stays offline past its expiry is renewed when
+its own. The desktop panel renews whenever you enter the admin password or
+passphrase for any signed action (at most once an hour), or when you click
+*Renew certificates*. It shows a warning when a quarter of a certificate's
+lifetime is left. A device that stays offline past its expiry is renewed when
 it comes back, as long as it has been gone for less than one lifetime. After
 that, issue its certificate again by hand.
 
@@ -150,7 +204,7 @@ administrator and connect again.
 | `ZT_STATE_FILE` | client environment | Where the records are kept. The default is `zt-state.json` beside `APPROVALS_FILE`, or in the trust directory when there is one. |
 | `APGO_TRUST_DIR` | client environment | The root-owned trust directory described above. The desktop app sets it. |
 | `ZT_DELEGATE_KEY_FILE` | mobile core | The phone's admin device key. The apps set it to a file in the per-network state folder. |
-| `zero_trust` | join QR | Set by a panel whose network runs zero trust. A device that scans the QR requires zero trust locally from its first connect. |
+| `zero_trust` | join QR and join code | Set by a panel whose network runs zero trust. A device that scans the QR requires zero trust locally from its first connect. |
 
 ## Control API
 
@@ -166,7 +220,7 @@ signed record. The node checks it, stores it and gossips it.
 ## Limits
 
 - **First contact.** A node trusts the pin it has when it first connects. A
-  join QR shown on a compromised screen can carry the wrong pin. Compare the
+  join QR or code from a compromised panel can carry the wrong pin. Compare the
   fingerprint shown on the panel with the one each device shows.
 - **Duplicate addresses.** If two valid certificates name the same overlay
   IP, no node routes that IP until one of them expires or is revoked. Issue a

@@ -897,7 +897,7 @@ func (d *dhtState) loadNodes() {
 	if p == "" {
 		return
 	}
-	data, err := os.ReadFile(p)
+	data, err := readStateFile(p)
 	if err != nil || len(data) < 20 {
 		return
 	}

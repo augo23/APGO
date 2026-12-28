@@ -244,6 +244,7 @@
     <div id="inboundStatus" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="ipConflict" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="selfApproval" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
+    <div id="adminOffer" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid #e6b400;border-radius:10px;font-size:13px">⚠ This device trusts no network admin yet, so it accepts any device that has the network key. Your other devices name an admin key: <a href="/adminkey" style="color:inherit">compare its fingerprint and confirm it</a>.</div>
     <div id="dataPath" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="exitStatus" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="pubExitStatus" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
@@ -960,6 +961,11 @@ async function loadInfo(){
     // in that peer's list looking healthy while every packet of real traffic
     // is discarded. It presents as "the peer is right there and nothing works",
     // which is indistinguishable from a routing fault from this side.
+    // Peers name an admin key this node was never told to trust. A person has
+    // to confirm it here (adminoffers.go).
+    const offer = document.getElementById("adminOffer");
+    if (offer) offer.style.display = (j.admin_key_offers || []).length ? "" : "none";
+
     const appr = document.getElementById("selfApproval");
     if (appr) {
       const required = j.admission_required;

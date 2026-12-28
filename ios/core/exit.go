@@ -326,15 +326,16 @@ func currentExit() (*net.UDPAddr, *session) {
 // the lowest-latency reachable exit in automatic mode, or the pinned node
 // (and ONLY the pinned node) when exit_peer is set. Runs only when use_exit
 // is on.
-func exitSelectionLoop() {
-	if !useExit {
-		// Do NOT return. This goroutine is started once, at tunnel start, and
-		// returning here retires the only thing that can ever select an exit —
-		// so if full-VPN is turned on later in the session, currentExit() stays
-		// nil forever and every internet-bound packet is dropped by the egress
-		// path while the UI happily shows "connected". Park until it is on.
-		for !useExit {
-			time.Sleep(2 * time.Second)
+func exitSelectionLoop(stop <-chan struct{}) {
+	// Do NOT return while full VPN is off: this goroutine is the only thing that
+	// can ever select an exit. Park until something turns it on and says so on
+	// exitRepick. (It used to poll every 2s, waking the CPU all day for a
+	// setting that on mobile only changes with a reconnect.)
+	for !useExit {
+		select {
+		case <-stop:
+			return
+		case <-exitRepick:
 		}
 	}
 	probe := func() {
@@ -408,14 +409,22 @@ func exitSelectionLoop() {
 		exitMu.Unlock()
 		if haveExit {
 			select {
+			case <-stop:
+				return
 			case <-ticker.C:
 			case <-exitRepick:
 			}
 		} else {
+			wait := 4 * time.Second
+			if deviceAsleep() {
+				wait = time.Minute
+			}
 			select {
+			case <-stop:
+				return
 			case <-ticker.C:
 			case <-exitRepick:
-			case <-time.After(4 * time.Second):
+			case <-time.After(wait):
 			}
 		}
 	}

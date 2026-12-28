@@ -50,6 +50,7 @@ func handleTransportPacket(pkt []byte, raddr *net.UDPAddr, kp keypair, psk []byt
 		return
 	}
 	GlobalSessions.TouchLastSeen(raddr)
+	quietInbound() // asleep: run an overdue keepalive round (power.go)
 	// Post-quantum: peel the ML-KEM AEAD layer FIRST (once up we wrap all
 	// frames on a direct session), so control + data dispatch correctly.
 	if isPQPacket(pt) {

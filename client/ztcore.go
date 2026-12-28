@@ -775,7 +775,7 @@ func loadZTState() {
 	if path == "" {
 		return
 	}
-	data, err := os.ReadFile(path)
+	data, err := readStateFile(path)
 	if err != nil {
 		return
 	}
@@ -860,10 +860,16 @@ func ztFramesFor(peer *[32]byte) [][]byte {
 // ztFlood sends frames to every established peer. A certificate or rule set
 // only goes to peers allowed to see it (see ztFramesFor).
 func ztFlood(frames [][]byte) {
+	if GlobalSessions != nil {
+		ztFloodTo(GlobalSessions.EstablishedAddrs(), frames)
+	}
+}
+
+func ztFloodTo(targets peerAddrs, frames [][]byte) {
 	if GlobalSessions == nil || GlobalConn == nil || len(frames) == 0 {
 		return
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		s := GlobalSessions.GetByAddr(addr)
 		if s == nil || !s.Established() {
 			continue
@@ -894,8 +900,8 @@ func ztFrameForStranger(frame []byte, peer [32]byte) bool {
 	return false
 }
 
-// gossipZT re-floods every record (periodic safety net, and on connect).
-func gossipZT() { ztFlood(ztFrames()) }
+// gossipZT re-floods every record (periodic safety net).
+func gossipZT(targets peerAddrs) { ztFloodTo(targets, ztFrames()) }
 
 // handleZTGossip processes a 'J' frame body (after the 'J').
 func handleZTGossip(body []byte) {

@@ -50,7 +50,7 @@ func netConfigFilePath() string {
 // applySetupFile works. The file lives in the node's protected state dir, so it
 // is trusted here the same way the base config file is.
 func applyNetConfigFile(cfg *ClientConfig) {
-	data, err := os.ReadFile(netConfigFilePath())
+	data, err := readStateFile(netConfigFilePath())
 	if err != nil {
 		return
 	}
@@ -94,7 +94,7 @@ func buildNetConfigFrame(nc SignedNetworkConfig) []byte {
 // persistedNetConfig returns the currently-applied signed config (for gossip), or
 // false if none.
 func persistedNetConfig() (SignedNetworkConfig, bool) {
-	data, err := os.ReadFile(netConfigFilePath())
+	data, err := readStateFile(netConfigFilePath())
 	if err != nil {
 		return SignedNetworkConfig{}, false
 	}
@@ -148,7 +148,7 @@ func handleNetConfigGossip(payload []byte) {
 
 // gossipNetConfig re-floods the current signed config on the keepalive tick so
 // nodes that just came online converge.
-func gossipNetConfig() {
+func gossipNetConfig(targets peerAddrs) {
 	if GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -156,5 +156,5 @@ func gossipNetConfig() {
 	if !ok {
 		return
 	}
-	sendToAdmittedPeers(buildNetConfigFrame(nc))
+	sendToAdmitted(targets, buildNetConfigFrame(nc))
 }

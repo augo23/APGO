@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -40,6 +42,7 @@ func resetAdminState(t *testing.T) {
 		sealedBlob, sealedEpoch, sealedSigned, sealedKeyFile = nil, 0, false, ""
 		sealedMu.Unlock()
 		adminPubFile = ""
+		clearAdminOffers()
 	}
 	clear()
 	t.Setenv("ADMIN_TOFU", "")
@@ -106,22 +109,118 @@ func TestSeededAdminKeyRespectsPin(t *testing.T) {
 	}
 }
 
-func TestSeededAdminKeyTOFUDisabled(t *testing.T) {
-	resetAdminState(t)
-	t.Setenv("ADMIN_TOFU", "0")
-	_, k := newTestAdminKey(t)
-	adoptSeededAdminPub(base64.StdEncoding.EncodeToString(k), "test")
-	if adminKeySet() {
-		t.Fatal("ADMIN_TOFU=0 node adopted an unpinned seeded key")
+// By default a key a peer names is only noted: nobody but a person at this node,
+// a join code or configuration decides who its admin is.
+func TestSeededAdminKeyIsNotTrustedByDefault(t *testing.T) {
+	for _, v := range []string{"", "0", "nonsense"} {
+		resetAdminState(t)
+		t.Setenv("ADMIN_TOFU", v)
+		priv, k := newTestAdminKey(t)
+		adoptSeededAdminPub(base64.StdEncoding.EncodeToString(k), "test")
+		if storeSealedAdminKey(makeBlob(t, priv, k, time.Now().UnixNano(), true, "x"), false) || adminKeySet() {
+			t.Fatalf("ADMIN_TOFU=%q: an unpinned node trusted a key a peer offered", v)
+		}
+		if o := pendingAdminOffers(); len(o) != 1 || o[0].Fingerprint != adminKeyFingerprint(k) {
+			t.Fatalf("ADMIN_TOFU=%q: offers = %+v, want the one offered key", v, o)
+		}
 	}
 }
 
-func TestSeededAdminKeyTOFUCompat(t *testing.T) {
+func TestSeededAdminKeyTOFUOptIn(t *testing.T) {
 	resetAdminState(t)
+	t.Setenv("ADMIN_TOFU", "1")
 	_, k := newTestAdminKey(t)
 	adoptSeededAdminPub(base64.StdEncoding.EncodeToString(k), "test")
 	if !adminSameKey(k) {
-		t.Fatal("unpinned node should keep legacy trust-on-first-use")
+		t.Fatal("ADMIN_TOFU=1 should keep trust-on-first-use")
+	}
+}
+
+func TestConfirmOfferedAdminKey(t *testing.T) {
+	resetAdminState(t)
+	adminPubFile = filepath.Join(t.TempDir(), "admin-pubkey")
+	_, real := newTestAdminKey(t)
+	_, rogue := newTestAdminKey(t)
+	_, never := newTestAdminKey(t)
+	adoptSeededAdminPub(base64.StdEncoding.EncodeToString(rogue), "rogue")
+	adoptSeededAdminPub(base64.StdEncoding.EncodeToString(real), "real")
+	if len(pendingAdminOffers()) != 2 {
+		t.Fatal("both offers should be listed, so a person can see they disagree")
+	}
+	if trustOfferedAdminKey(adminKeyFingerprint(never)) == nil || trustOfferedAdminKey("sha256:junk") == nil || adminKeySet() {
+		t.Fatal("trusted a key nobody offered")
+	}
+	if err := trustOfferedAdminKey(adminKeyFingerprint(real)); err != nil || !adminSameKey(real) {
+		t.Fatalf("confirming the offered key failed: %v", err)
+	}
+	if pendingAdminOffers() != nil {
+		t.Fatal("offers should be gone once a key is trusted")
+	}
+	if trustOfferedAdminKey(adminKeyFingerprint(rogue)) == nil || !adminSameKey(real) {
+		t.Fatal("a second confirmation replaced the trusted key")
+	}
+	// It survives a restart.
+	saved := adminPubFile
+	adminPub, adminPubParsed = nil, nil
+	t.Setenv("ADMIN_PUBKEY_FILE", saved)
+	t.Setenv("ADMIN_PUBLIC_KEY", "")
+	loadAdminPublicKey()
+	if !adminSameKey(real) {
+		t.Fatal("the confirmed key was not kept across a restart")
+	}
+}
+
+// Offers come from anyone with the PSK, so their number is bounded, and a pin
+// leaves nothing to confirm.
+func TestAdminOffersBoundedAndPinned(t *testing.T) {
+	resetAdminState(t)
+	for i := 0; i < maxAdminOffers+4; i++ {
+		_, k := newTestAdminKey(t)
+		adoptSeededAdminPub(base64.StdEncoding.EncodeToString(k), "flood")
+	}
+	if n := len(pendingAdminOffers()); n != maxAdminOffers {
+		t.Fatalf("%d offers kept, want %d", n, maxAdminOffers)
+	}
+	_, pinned := newTestAdminKey(t)
+	applyAdminKeyPin(adminKeyFingerprint(pinned))
+	_, other := newTestAdminKey(t)
+	adoptSeededAdminPub(base64.StdEncoding.EncodeToString(other), "x")
+	if pendingAdminOffers() != nil || trustOfferedAdminKey(adminKeyFingerprint(other)) == nil || adminKeySet() {
+		t.Fatal("a pinned node offered a non-matching key for confirmation")
+	}
+}
+
+// Creating the network's admin key on this node is a local action, not trust
+// in a peer: it must work with trust-on-first-use off, or no container could
+// ever start a network. A pin still rules.
+func TestLocalAdminKeyCreationWithoutTOFU(t *testing.T) {
+	resetAdminState(t)
+	priv, k := newTestAdminKey(t)
+	blob := makeBlob(t, priv, k, time.Now().UnixNano(), true, "mine")
+	if !storeSealedAdminKeyForce(blob, false, true) || !adminSameKey(k) {
+		t.Fatal("the first admin key could not be created locally")
+	}
+	resetAdminState(t)
+	_, pinned := newTestAdminKey(t)
+	applyAdminKeyPin(adminKeyFingerprint(pinned))
+	if storeSealedAdminKeyForce(blob, false, true) || adminKeySet() {
+		t.Fatal("a local action overrode the pin")
+	}
+}
+
+// A node upgraded to this version keeps the admin key it already had, even if
+// only the sealed blob is left on its disk.
+func TestStoredSealedBlobStillLoads(t *testing.T) {
+	resetAdminState(t)
+	priv, k := newTestAdminKey(t)
+	f := filepath.Join(t.TempDir(), "sealed.json")
+	if err := os.WriteFile(f, makeBlob(t, priv, k, time.Now().UnixNano(), true, "kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SEALED_ADMIN_KEY_FILE", f)
+	loadSealedAdminKey()
+	if !adminSameKey(k) {
+		t.Fatal("the stored admin key was dropped")
 	}
 }
 
@@ -144,6 +243,7 @@ func TestSealedBlobRespectsPin(t *testing.T) {
 // real one, and a signed blob must replace an unsigned legacy one.
 func TestSealedBlobSupersession(t *testing.T) {
 	resetAdminState(t)
+	t.Setenv("ADMIN_TOFU", "1") // about which blob wins, not about who is trusted
 	priv, raw := newTestAdminKey(t)
 	now := time.Now().UnixNano()
 

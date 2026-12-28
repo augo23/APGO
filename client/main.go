@@ -58,6 +58,9 @@ type TunConfig struct {
 }
 
 type ClientConfig struct {
+	// JoinCode sets everything a node needs to join a network, copied from the
+	// Join QR page of an admin panel (joincode.go). APGO_JOIN overrides it.
+	JoinCode       string `yaml:"join_code,omitempty"`
 	NetworkName    string `yaml:"network_name"`
 	NodePrivateKey string `yaml:"node_private_key"`
 	PSK            string `yaml:"psk"`
@@ -70,9 +73,12 @@ type ClientConfig struct {
 	// no per-node IP configuration is needed. Overridable per node by
 	// setting tun.address_cidr explicitly, and per deployment with the
 	// OVERLAY_CIDR environment variable.
-	OverlayCIDR   string    `yaml:"overlay_cidr"`
-	Tun           TunConfig `yaml:"tun"`
-	UDPListenPort int       `yaml:"udp_listen_port"`
+	OverlayCIDR string `yaml:"overlay_cidr"`
+	// overlayCIDRDefaulted: nobody chose OverlayCIDR, so the web setup file,
+	// which is read later, may still set it (setup.go).
+	overlayCIDRDefaulted bool
+	Tun                  TunConfig `yaml:"tun"`
+	UDPListenPort        int       `yaml:"udp_listen_port"`
 	// AdvertisePort is a KNOWN-GOOD inbound port that peers can reach this node
 	// at, when that port cannot be discovered by observation. STUN reports the
 	// port your NAT chose for the packet you sent IT — which is the right answer
@@ -548,7 +554,7 @@ func sendControlToward(overlayIP string, frame []byte) {
 			direct = a
 		}
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range signalTargets() {
 		if direct != nil && addr.String() == direct.String() {
 			continue // already sent directly above
 		}
@@ -644,9 +650,8 @@ func loadConfig() (*ClientConfig, error) {
 	// the handshake wire format — every node must run a build that has it (any
 	// recent build does), so keep the whole fleet on the same version.
 	cfg := ClientConfig{PostQuantum: true, PQAuth: true} // IPv6: nil = on (ipv6FromConfig)
-	if f, err := os.Open(p); err == nil {
-		defer f.Close()
-		if err := yaml.NewDecoder(f).Decode(&cfg); err != nil {
+	if b, err := readStateFile(p); err == nil {
+		if err := yaml.NewDecoder(bytes.NewReader(b)).Decode(&cfg); err != nil {
 			return nil, err
 		}
 	} else if !os.IsNotExist(err) {
@@ -670,8 +675,24 @@ func loadConfig() (*ClientConfig, error) {
 	if env := os.Getenv("OVERLAY_CIDR"); env != "" {
 		cfg.OverlayCIDR = env
 	}
+	// A whole join code (joincode.go) in one setting: join_code, or APGO_JOIN.
+	// It fills in what the file and the environment leave out, and is refused
+	// when it contradicts them: guessing which network was meant is worse.
+	if env := strings.TrimSpace(os.Getenv("APGO_JOIN")); env != "" {
+		cfg.JoinCode = env
+	}
+	if cfg.JoinCode != "" {
+		jp, err := parseJoinCode(cfg.JoinCode)
+		if err == nil {
+			err = applyJoinPayload(&cfg, jp)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("join_code / APGO_JOIN: %w", err)
+		}
+	}
 	if cfg.OverlayCIDR == "" {
-		cfg.OverlayCIDR = "10.22.55.0/24"
+		cfg.OverlayCIDR = defaultOverlayCIDR
+		cfg.overlayCIDRDefaulted = true
 	}
 	// --- DHT + public relay environment overrides ---------------------------
 	// Containers are configured by env, not by editing YAML inside an image,
@@ -872,16 +893,8 @@ func loadConfig() (*ClientConfig, error) {
 	if cfg.TrackerMode != "bootstrap" && cfg.TrackerMode != "passive" {
 		return nil, fmt.Errorf("tracker_mode must be \"bootstrap\" or \"passive\", got %q", cfg.TrackerMode)
 	}
-	switch cfg.Cipher {
-	case "", "chacha", "chacha20poly1305":
-		noiseCipher = noise.CipherChaChaPoly
-		gCipherName = "chacha"
-	case "aesgcm", "aes-gcm", "aes":
-		noiseCipher = noise.CipherAESGCM
-		gCipherName = "aesgcm"
-		log.Println("[config] cipher=AES-GCM (hardware accelerated on x86)")
-	default:
-		return nil, fmt.Errorf("cipher must be \"chacha\" or \"aesgcm\", got %q", cfg.Cipher)
+	if err := applyCipher(cfg.Cipher); err != nil {
+		return nil, err
 	}
 	// NAT keepalive cadence: default 25s, clamped 5..120. A healthy session
 	// receives the peer's keepalive every interval, so anything quiet for ~3
@@ -926,6 +939,22 @@ func loadConfig() (*ClientConfig, error) {
 		cfg.MinAnnounceIntervalSeconds = 30
 	}
 	return &cfg, nil
+}
+
+// applyCipher selects the transport AEAD ("" = the default).
+func applyCipher(name string) error {
+	switch name {
+	case "", "chacha", "chacha20poly1305":
+		noiseCipher = noise.CipherChaChaPoly
+		gCipherName = "chacha"
+	case "aesgcm", "aes-gcm", "aes":
+		noiseCipher = noise.CipherAESGCM
+		gCipherName = "aesgcm"
+		log.Println("[config] cipher=AES-GCM (hardware accelerated on x86)")
+	default:
+		return fmt.Errorf("cipher must be \"chacha\" or \"aesgcm\", got %q", name)
+	}
+	return nil
 }
 
 // deriveOverlayIP deterministically maps a node's public key to an address
@@ -2225,7 +2254,7 @@ type keypair struct{ priv, pub [32]byte }
 func loadOrCreateKey(path string) (keypair, error) {
 	var kp keypair
 	if _, err := os.Stat(path); err == nil {
-		b, err := os.ReadFile(path)
+		b, err := readStateFile(path)
 		if err != nil {
 			return kp, err
 		}
@@ -2870,6 +2899,15 @@ func buildAddrAnnounce() []byte {
 	return append(append(append([]byte{}, ctlMagic...), 'A'), []byte(myOverlayIP())...)
 }
 
+// buildKeepalive returns the keepalive payload: [0x00][our 4-byte overlay IPv4].
+func buildKeepalive() []byte {
+	keepalive := []byte{0x00}
+	if ip := net.ParseIP(myOverlayIP()); ip != nil && ip.To4() != nil {
+		keepalive = append(keepalive, ip.To4()...)
+	}
+	return keepalive
+}
+
 // handleControl processes a decrypted control payload from raddr.
 // body is everything after the ctlMagic prefix.
 func handleControl(body []byte, raddr *net.UDPAddr) {
@@ -2895,6 +2933,9 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 			peer = s.peerStatic
 		}
 		if !ztControlAllowed(body[0], peer, s != nil) {
+			if body[0] == 'A' && s != nil {
+				greetUncertifiedPeer(raddr, s) // a device that has just connected
+			}
 			return
 		}
 	}
@@ -2973,6 +3014,9 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 		// Peer advertises its live post-quantum state (for the admin per-node view).
 		if s := GlobalSessions.GetByAddr(raddr); s != nil && len(body) >= 2 {
 			setPeerPQ(s.peerStatic, body[1] == 1)
+			if body[1] == 1 && !pqReady(s.peerStatic) {
+				pqOfferStartOver(s.peerStatic)
+			}
 		}
 		return
 	case 'M':
@@ -2989,6 +3033,10 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 		if s := GlobalSessions.GetByAddr(raddr); s != nil {
 			handlePQReply(s.peerStatic, body[1:])
 		}
+		return
+	case quietFrame:
+		// A sleeping phone asks us to wake it less (quietpeer.go).
+		handleQuietFrame(body[1:], raddr)
 		return
 	case pqResetFrame:
 		// The peer lost our shared ML-KEM key and asks for a fresh exchange.
@@ -3230,18 +3278,22 @@ func loadTrackerList(cfg *ClientConfig) []string {
 	// the managed file is authoritative — it fully replaces the config list so
 	// removals stick.
 	if mf := managedTrackerFile(); mf != "" {
-		if b, err := os.ReadFile(mf); err == nil {
+		if b, err := readStateFile(mf); err == nil {
 			out := []string{}
 			seen := map[string]bool{}
 			for _, line := range strings.Split(string(b), "\n") {
 				s := strings.TrimSpace(line)
-				if s == "" || seen[s] {
+				// Only tracker URLs: this list is shown in the panels, so it
+				// must not echo whatever else the file might contain.
+				if s == "" || seen[s] || !isTrackerURL(s) {
 					continue
 				}
 				seen[s] = true
 				out = append(out, s)
 			}
-			return out // authoritative, even if empty is unlikely (POST guards >0)
+			if len(out) > 0 {
+				return out // authoritative
+			}
 		}
 	}
 	list := make([]string, 0, len(cfg.Trackers)+8)
@@ -4014,6 +4066,14 @@ func sweepTargets() []net.IP {
 	for _, ip := range localInterfaceIPs() {
 		self[ip] = true
 	}
+	// A sleeping phone we already have a session with: don't wake it.
+	if GlobalSessions != nil {
+		for _, a := range GlobalSessions.EstablishedAddrs() {
+			if GlobalSessions.GetByAddr(a).quietEvery() > 0 {
+				self[a.IP.String()] = true
+			}
+		}
+	}
 	var out []net.IP
 	for _, n := range localIPv4Nets() {
 		ones, bits := n.Mask.Size()
@@ -4276,7 +4336,7 @@ func main() {
 	// volume survived a `compose down`. Trigger with APGO_RESET_ADMIN=1 or by
 	// dropping a file named RESET_ADMIN next to the sealed key. NOTE: to start
 	// the whole NETWORK over, reset every node together (or rotate network_name)
-	// — otherwise a peer that still holds the key will re-seed it via TOFU.
+	// — a peer that still holds the old key keeps offering it (adminoffer.go).
 	factoryResetAdminIfRequested()
 
 	// Load the trusted admin public key, then any persisted network-wide
@@ -5266,10 +5326,7 @@ func main() {
 			heavy := slowGossipEvery == 1 || tickN%slowGossipEvery == 1
 			// Rebuild the keepalive payload each tick so a live address change
 			// (admin provision) is reflected immediately.
-			keepalive := []byte{0x00}
-			if ip := net.ParseIP(myOverlayIP()); ip != nil && ip.To4() != nil {
-				keepalive = append(keepalive, ip.To4()...)
-			}
+			keepalive := buildKeepalive()
 			targets := GlobalSessions.EstablishedAddrs()
 			exitAd := buildExitAnnounce() // nil unless we're an exit node
 			// nil unless copies of our service run elsewhere (replicas.go).
@@ -5308,6 +5365,9 @@ func main() {
 				if s == nil || !s.Established() {
 					continue
 				}
+				if s.quietEvery() > 0 {
+					continue // a sleeping phone: it keeps the beat (quietpeer.go)
+				}
 				// Noop through the normal (nonce-framed, locked) send path.
 				_ = sendPacket(GlobalConn, addr, s, keepalive)
 				if seed != nil {
@@ -5344,7 +5404,9 @@ func main() {
 				// Post-quantum NEGOTIATION is not directory state — it gates
 				// encryption coming up and stops by itself once ready, so it
 				// keeps the fast cadence.
-				if pqEnabled && pqInitiator(s.peerStatic) && !pqReady(s.peerStatic) {
+				// A peer that never answered is only asked once a minute
+				// (pqoffer.go).
+				if pqEnabled && pqInitiator(s.peerStatic) && !pqReady(s.peerStatic) && (heavy || pqMayOfferFast(s.peerStatic)) {
 					if offer := buildPQOffer(s.peerStatic); offer != nil {
 						_ = sendPacket(GlobalConn, addr, s, offer)
 					}
@@ -5362,14 +5424,15 @@ func main() {
 			if heavy {
 				// Periodic safety refresh of the signed records (seq-deduped on
 				// receipt); the primary delivery is on-connect + on-change.
-				gossipNameAndProvisions()
-				gossipRevocations()
-				gossipApprovals()
-				gossipNetConfig()
-				gossipPolicy()
-				gossipNodeConfigs()
-				gossipNetShares()
-				gossipZT()
+				refresh := refreshTargets() // sleeping phones only now and then (quietpeer.go)
+				gossipNameAndProvisions(refresh)
+				gossipRevocations(refresh)
+				gossipApprovals(refresh)
+				gossipNetConfig(refresh)
+				gossipPolicy(refresh)
+				gossipNodeConfigs(refresh)
+				gossipNetShares(refresh)
+				gossipZT(refresh)
 			}
 		}
 	}()
@@ -5388,7 +5451,7 @@ func main() {
 		for range t.C {
 			for _, addr := range GlobalSessions.EstablishedAddrs() {
 				s := GlobalSessions.GetByAddr(addr)
-				if s == nil || !s.Established() || !pqInitiator(s.peerStatic) || pqReady(s.peerStatic) {
+				if s == nil || !s.Established() || !pqInitiator(s.peerStatic) || pqReady(s.peerStatic) || !pqMayOfferFast(s.peerStatic) {
 					continue
 				}
 				if offer := buildPQOffer(s.peerStatic); offer != nil {

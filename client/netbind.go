@@ -18,7 +18,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"os"
 	"strings"
 	"sync"
 )
@@ -47,7 +46,7 @@ func loadPastNetworksLocked() {
 	}
 	netBind.loaded = true
 	netBind.past = map[string]bool{}
-	if b, err := os.ReadFile(pastNetworksPath()); err == nil {
+	if b, err := readStateFile(pastNetworksPath()); err == nil {
 		var tags []string
 		if json.Unmarshal(b, &tags) == nil {
 			for _, t := range tags {

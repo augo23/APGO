@@ -46,6 +46,7 @@ interface and routes.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `APGO_JOIN` | — | A join code (config `join_code`): network name, PSK, subnet, crypto profile, discovery and the admin key's fingerprint in one value. Copy it from *Join QR* on a panel, or print it with `overlay-admin joincode`. Settings you also give explicitly are kept, but a different network name, PSK or admin key stops the node with an error. |
 | `NETWORK_NAME` | — | The network. Hashed to the tracker info-hash (`SHA1(network_name)`). |
 | `PSK` | — | Pre-shared key, `base64:…`. Mixed into the Noise prologue: without it a handshake cannot complete even for a peer that finds you. |
 | `OVERLAY_CIDR` | `10.22.55.0/24` | The overlay subnet every node addresses inside. |
@@ -135,10 +136,10 @@ Traffic relayed through another mesh node is **sealed end-to-end** for the desti
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ADMIN_PUBLIC_KEY` | — | Pin the network admin public key instead of learning it on first use. |
+| `ADMIN_PUBLIC_KEY` | — | The network admin public key, set explicitly. |
 | `ADMIN_PUBKEY_FILE` | `/state/admin-pubkey` | Where the learned/pinned key is stored. |
 | `SEALED_ADMIN_KEY_FILE` | `/state/admin-key-sealed.json` | The password-encrypted admin key, gossiped so any node's panel can sign given the password. |
-| `APGO_RESET_ADMIN` | — | One boot with this set wipes the admin key on this node. Reset every node together, or a peer re-seeds the old key. |
+| `APGO_RESET_ADMIN` | — | One boot with this set wipes the admin key on this node. Peers that still hold the old key keep offering it; the node trusts none until you confirm one. |
 | `ADMISSION_ENFORCE` | auto | Force blocking of unapproved peers on or off. Unset, enforcement turns on once this node holds its first approval record. |
 | `APPROVALS_FILE` | `/state/approvals.json` | Signed admission records. |
 | `REVOCATIONS_FILE` | `/state/revocations.json` | Signed revocations. |
@@ -149,7 +150,8 @@ Traffic relayed through another mesh node is **sealed end-to-end** for the desti
 | `NETSHARES_FILE` | `/state/netshares.json` | Shared-subnet records. |
 | `NODE_CONFIG_FILE` / `NODE_SETTINGS_FILE` | `/state/…` | Per-node settings set from a dashboard. |
 | `SETUP_FILE` | `/state/setup.json` | Config captured by the first-run setup server. |
-| `ADMIN_KEY_FP` | — | Pin the admin key by fingerprint (`sha256:…`); config `admin_key_fp`. Any other seeded key is refused. |
+| `ADMIN_KEY_FP` | — | Pin the admin key by fingerprint (`sha256:…`); config `admin_key_fp`. Any other seeded key is refused. Set by a join code. |
+| `ADMIN_TOFU` | off | `1` = a node with no pin trusts the first admin key a peer offers. Off, it shows the offered fingerprint and waits for you to confirm it (*Admin key* page). |
 | `ZERO_TRUST` | — | `1` = require zero trust locally (config `zero_trust: true`): no TOFU, no sealed-key gossip, no public exits. See [zero-trust.md](zero-trust.md). |
 | `ZT_STATE_FILE` | beside `APPROVALS_FILE` | Zero-trust records: delegations, device certificates, mode, ACL. |
 | `APGO_TRUST_DIR` | — | Root-owned trust directory (the pin, admin key and zero-trust state). Set by the desktop app; the client then ignores the config/env pin. |
@@ -201,9 +203,10 @@ see [zero-trust.md](zero-trust.md)).
 ```bash
 overlay-admin              # serve the dashboard
 overlay-admin genkey       # create the network admin key; password on stdin
+overlay-admin joincode     # print the join code for adding a device (contains the PSK)
 ```
 
-`genkey` is the one real subcommand in the project. It reads the password from
+`genkey` reads the password from
 stdin, writes the password-encrypted signing key, and prints the public key:
 
 ```bash
@@ -213,11 +216,15 @@ printf 'my-admin-password' | overlay-admin genkey
 The password cannot be recovered, and every revoke, approve and address
 assignment needs it.
 
+It also switches zero trust on for the new network. To create the key without
+that, set `ZERO_TRUST_DEFAULT=0` for the command (see
+[zero-trust.md](zero-trust.md#new-networks)).
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `ADMIN_LISTEN` | `:8088` | Listen address. Normally pinned to the node's overlay IP so the panel exists only on the overlay. |
 | `ADMIN_USER` | `admin` | Dashboard username. |
-| `ADMIN_PASSWORD` | — | Dashboard password. Blank means the first visitor creates the login. |
+| `ADMIN_PASSWORD` | — | Dashboard password. Blank means the login is created on the first visit, with the setup code printed in the panel's log. |
 | `ADMIN_CREDS_FILE` | `/adminkey/credentials.json` | Stored dashboard login. |
 | `ADMIN_KEY_FILE` | `/adminkey/admin.key` | The encrypted network admin signing key. |
 | `ADMIN_THROTTLE_FILE` | `/adminkey/login-throttle.json` | Brute-force backoff state, kept across restarts. |
@@ -274,8 +281,8 @@ machine; without it, a reinstall rejoins as a new device.
 ```
 
 Auto-detects podman or docker. The first run writes `.env` with a fresh `PSK`
-and a random dashboard password and prints them; **copy `NETWORK_NAME` and `PSK`
-to every other node.** Everything in `.env` is passed through to the containers,
+and a random dashboard password and prints them; **add every other
+node with a join code** (`APGO_JOIN`, see §1). Everything in `.env` is passed through to the containers,
 so any client variable from §1 can be set there.
 
 ```bash

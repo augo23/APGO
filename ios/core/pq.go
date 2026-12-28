@@ -275,6 +275,7 @@ func pqUnwrap(peer [32]byte, pt []byte) ([]byte, bool) {
 // off for a pair that previously had it (and mis-wrapping data under a dead
 // key). Clearing on teardown makes both sides start clean and reconverge.
 func pqForget(peer [32]byte) {
+	pqOfferStartOver(peer)
 	pqMu.Lock()
 	delete(pqPeers, peer)
 	pqMu.Unlock()

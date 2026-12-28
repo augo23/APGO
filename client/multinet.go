@@ -139,7 +139,7 @@ func loadStoredNetworks() []SecondaryNetwork {
 		if !e.IsDir() {
 			continue
 		}
-		data, err := os.ReadFile(netProfilePath(e.Name()))
+		data, err := readStateFile(netProfilePath(e.Name()))
 		if err != nil {
 			continue
 		}
@@ -355,7 +355,7 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 		"POLICY_FILE": true, "NETCONFIG_FILE": true, "REVOCATIONS_FILE": true,
 		"PROVISIONS_FILE": true, "APPROVALS_FILE": true, "NODE_SETTINGS_FILE": true,
 		"SEALED_ADMIN_KEY_FILE": true, "ADMIN_PUBKEY_FILE": true, "NETSHARES_FILE": true,
-		"SETUP_FILE": true, "APGO_NETWORKS_DIR": true,
+		"SETUP_FILE": true, "APGO_NETWORKS_DIR": true, "APGO_JOIN": true,
 	}
 	var env []string
 	for _, kv := range os.Environ() {

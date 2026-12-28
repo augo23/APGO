@@ -31,7 +31,7 @@ install -m 0755 /tmp/apgo.sh /usr/local/etc/rc.d/apgo.sh
 touch /etc/rc.conf.local
 grep -q '^apgo_enable=' /etc/rc.conf.local || echo 'apgo_enable="YES"' >> /etc/rc.conf.local
 rm -f /tmp/overlay-client /tmp/apgo.sh /tmp/client.yaml.sample
-echo "Installed. Edit /usr/local/etc/apgo/client.yaml (network_name + psk),"
+echo "Installed. Edit /usr/local/etc/apgo/client.yaml (join_code, or network_name + psk),"
 echo "then: service apgo.sh start   (log: /var/log/apgo.log)"
 EOF
 

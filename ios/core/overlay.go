@@ -202,6 +202,7 @@ func shouldTryConnect(dstIP string) bool {
 		return false
 	}
 	connectAttempt[dstIP] = time.Now()
+	natWanted.Store(true)
 	return true
 }
 
@@ -231,7 +232,7 @@ func sendControlToward(overlayIP string, frame []byte) {
 			return
 		}
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range signalTargets() {
 		if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() {
 			_ = sendPacket(GlobalConn, addr, s, frame)
 		}
@@ -837,6 +838,9 @@ func probeNAT(conn *net.UDPConn, stunServers []string, timeout time.Duration) (n
 	return m, nil
 }
 
+// natWanted is set when our punch candidates were sent to a peer.
+var natWanted atomic.Bool
+
 // startNATProbing keeps natInfo fresh in the background so connect signaling
 // always advertises current predictions. Runs on the overlay socket.
 //
@@ -850,7 +854,7 @@ func probeNAT(conn *net.UDPConn, stunServers []string, timeout time.Duration) (n
 // single STUN endpoint we would otherwise advertise is valid only toward the
 // STUN server, so a peer punching it always misses; predicted ports are the
 // only candidates with any chance.
-func startNATProbing(conn *net.UDPConn, stunServers []string) {
+func startNATProbing(conn *net.UDPConn, stunServers []string, stop <-chan struct{}) {
 	var lastLabel string
 	update := func() {
 		m, err := probeNAT(conn, stunServers, 6*time.Second)
@@ -894,10 +898,29 @@ func startNATProbing(conn *net.UDPConn, stunServers []string) {
 		// resolver right now, and the NAT classification is not urgent.
 		time.Sleep(5 * time.Second)
 		update()
+		last := time.Now()
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
+		for n := 1; ; n++ {
+			select {
+			case <-stop:
+				return
+			case <-natKick: // the phone changed network (power.go)
+				n = 0
+			case <-ticker.C:
+				if deviceAsleep() {
+					continue
+				}
+				// BATTERY: a probe is a DNS lookup and a STUN exchange per
+				// server. Its result is only used to tell a peer where to punch,
+				// so after the first minutes keep it fresh only while we are
+				// actually asking peers to; otherwise every 10 minutes.
+				if n > 5 && !natWanted.Swap(false) && time.Since(last) < 10*time.Minute {
+					continue
+				}
+			}
 			update()
+			last = time.Now()
 		}
 	}()
 }
@@ -1823,6 +1846,9 @@ func handleControl(body []byte, raddr *net.UDPAddr) {
 			peer = s.peerStatic
 		}
 		if !ztControlAllowed(body[0], peer, s != nil) {
+			if body[0] == 'A' && s != nil {
+				greetUncertifiedPeer(raddr, s) // a device that has just connected
+			}
 			return
 		}
 	}
@@ -1892,6 +1918,9 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 	case 'p':
 		if s := GlobalSessions.GetByAddr(raddr); s != nil && len(body) >= 2 {
 			setPeerPQ(s.peerStatic, body[1] == 1)
+			if body[1] == 1 && !pqReady(s.peerStatic) {
+				pqOfferStartOver(s.peerStatic)
+			}
 		}
 		return
 	case 'M':
@@ -1905,6 +1934,10 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 		if s := GlobalSessions.GetByAddr(raddr); s != nil {
 			handlePQReply(s.peerStatic, body[1:])
 		}
+		return
+	case quietFrame:
+		// A sleeping phone asks us to wake it less (quietpeer.go).
+		handleQuietFrame(body[1:], raddr)
 		return
 	case pqResetFrame:
 		// Peer lost our shared ML-KEM key (pqheal.go).
@@ -2106,14 +2139,19 @@ func defaultTrackers() []string {
 	}
 }
 
-func controllerHeartbeatLoop(baseURL, peerID string) {
+func controllerHeartbeatLoop(baseURL, peerID string, stop <-chan struct{}) {
 	if baseURL == "" {
 		return
 	}
 	log.Printf("Heartbeat enabled, URL: %s", baseURL)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
 		mu.Lock()
 		pub := lastPublicIP
 		mu.Unlock()
@@ -2171,10 +2209,20 @@ func knownPeerList() []string {
 // retransmits (300ms for 8s per attempt) and the peer running the same
 // loop, the two sides' windows overlap within a few cycles and the NAT
 // pinholes open.
-func holePunchRetryLoop(kp keypair, psk []byte) {
+func holePunchRetryLoop(kp keypair, psk []byte, stop <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	for range ticker.C {
+	for n := 0; ; n++ {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		// Asleep: with a session up, the rest can wait until the phone wakes.
+		// With none, try every 2 minutes so it stays reachable.
+		if deviceAsleep() && (n%12 != 0 || len(GlobalSessions.EstablishedAddrs()) > 0) {
+			continue
+		}
 		for _, p := range knownPeerList() {
 			addr, _ := net.ResolveUDPAddr("udp", p)
 			if addr == nil {
@@ -2468,7 +2516,7 @@ func localDiscoveryPort(infoHash []byte) int {
 // authentication):
 //
 //	OVLY1:<hex_infohash>:<udp_port>\n
-func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
+func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, stop <-chan struct{}) {
 	discPort := localDiscoveryPort(infoHash)
 	infoHashHex := hex.EncodeToString(infoHash)
 	beacon := fmt.Sprintf("OVLY1:%s:%d\n", infoHashHex, udpPort)
@@ -2481,6 +2529,13 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 		return
 	}
 	log.Printf("[local-discovery] listening on :%d (infohash %s)", discPort, infoHashHex[:8])
+	// Release the port with the tunnel. The process can outlive it (Android,
+	// a network switch on iOS), and a listener left behind made LAN discovery
+	// fail on the next connect, with the old one still sweeping.
+	go func() {
+		<-stop
+		ln.Close()
+	}()
 
 	// Receiver goroutine.
 	go func() {
@@ -2559,7 +2614,12 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 		}
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+			}
 			// Use a fresh socket per broadcast to avoid send/recv
 			// collision on the same fd.
 			bc, err := net.DialUDP("udp4", nil, broadcastAddr)
@@ -2626,6 +2686,16 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 		time.Sleep(2 * time.Second)
 		sweepNo := 0
 		for {
+			// Not while the phone sleeps: a sweep keeps the Wi-Fi radio busy for
+			// about 3s. Waking up sweeps at once (power.go), and other nodes'
+			// sweeps still find us.
+			for deviceAsleep() {
+				select {
+				case <-stop:
+					return
+				case <-sweepKick:
+				}
+			}
 			sweepNo++
 			targets := sweepTargets()
 			sweep()
@@ -2646,7 +2716,12 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 			if sweepNo < 12 {
 				wait = 5 * time.Second
 			}
-			time.Sleep(wait)
+			select {
+			case <-stop:
+				return
+			case <-time.After(wait):
+			case <-sweepKick: // woke up, or on another network: sweep now
+			}
 		}
 	}()
 }

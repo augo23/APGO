@@ -69,7 +69,7 @@ func factoryResetAdminIfRequested() {
 	if sentinel != "" {
 		_ = os.Remove(sentinel)
 	}
-	log.Printf("[reset] admin key/password wiped on this node. NOTE: reset every node together (or rotate network_name) or a peer will re-seed the old key via TOFU.")
+	log.Printf("[reset] admin key/password wiped on this node. NOTE: peers that still hold the old key will offer it again; it is not trusted unless you confirm it here (or ADMIN_TOFU=1 is set).")
 }
 
 func loadSealedAdminKey() {
@@ -77,8 +77,11 @@ func loadSealedAdminKey() {
 	if sealedKeyFile == "" {
 		return
 	}
-	if data, err := os.ReadFile(sealedKeyFile); err == nil {
-		storeSealedAdminKey(data, false)
+	if data, err := readStateFile(sealedKeyFile); err == nil {
+		// A blob on this node's own disk was accepted before, so it needs no
+		// confirming even if the public key beside it was lost. The pin and
+		// zero trust still apply.
+		storeSealedAdminKeyForce(data, false, !adminKeySet() && !ztRequired())
 	}
 }
 
@@ -100,7 +103,9 @@ func storeSealedAdminKey(blob []byte, persist bool) bool {
 //
 // Acceptance rules (see adminpin.go for why):
 //   - the blob's key must be the trusted key, or — if none is trusted — one the
-//     admin_key_fp pin (or TOFU policy) allows;
+//     admin_key_fp pin (or TOFU policy) allows. A local action needs only not
+//     to contradict a pin: creating the network's admin key on this node is
+//     not trusting a peer;
 //   - a blob with an implausibly far-future epoch is refused;
 //   - a SIGNED blob (signed by the key it contains) supersedes an unsigned one
 //     regardless of epoch, and an older signed blob by newer epoch;
@@ -137,6 +142,9 @@ func storeSealedAdminKeyForce(blob []byte, persist, force bool) bool {
 		case sameKey:
 			// Same admin key: a password change, a signature upgrade, or a replay.
 		case !trusted:
+			if pin := adminKeyPinned(); force && (pin == "" || adminKeyFingerprint(raw) == pin) {
+				break
+			}
 			if !adminKeyPinAllows(raw) {
 				noteAdminSeedRefused(raw, "sealed-key blob")
 				return false

@@ -91,6 +91,10 @@ type pxClient struct {
 
 var gPxClient *pxClient
 
+// pxIdleTick is the tick while full VPN is off. The mobile core raises it: there
+// full VPN only changes with a reconnect.
+var pxIdleTick = pxClientTick
+
 func startPubExitClient() *pxClient {
 	c := &pxClient{
 		cands:    map[string]*pxCand{},
@@ -99,9 +103,16 @@ func startPubExitClient() *pxClient {
 	}
 	gPxClient = c
 	go func() {
-		t := time.NewTicker(pxClientTick)
-		defer t.Stop()
-		for range t.C {
+		for {
+			// Idle unless this node routes its internet traffic through an exit.
+			wait := pxClientTick
+			if !usingExit() {
+				wait = pxIdleTick
+			}
+			time.Sleep(wait)
+			if gPxClient != c {
+				return // replaced by a restart (mobile)
+			}
 			c.tick()
 		}
 	}()

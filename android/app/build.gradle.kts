@@ -96,11 +96,20 @@ dependencyLocking {
 // module together -- they must stay on one version -- to the patched 4.1 line.
 // netty 4.1.x is API-compatible within the line, so grpc-netty keeps working.
 val nettyVersion = "4.1.142.Final"
+val protobufVersion = "3.25.5"
 configurations.configureEach {
     resolutionStrategy.eachDependency {
         if (requested.group == "io.netty" && requested.name.startsWith("netty-")) {
             useVersion(nettyVersion)
             because("CVE fixes; netty is build tooling only (AGP test platform)")
+        }
+        // Same story for protobuf-java: only the AGP test platform uses it, at
+        // 3.22.3, which overflows the stack on deeply nested groups
+        // (CVE-2024-7254, fixed in 3.25.5). Stay on the 3.x line, which the
+        // test platform's generated code was built for.
+        if (requested.group == "com.google.protobuf" && requested.name == "protobuf-java") {
+            useVersion(protobufVersion)
+            because("CVE-2024-7254; protobuf-java is build tooling only (AGP test platform)")
         }
     }
 }

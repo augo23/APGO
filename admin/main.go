@@ -54,13 +54,20 @@ func main() {
 		runGenKey()
 		return
 	}
+	// `overlay-admin joincode` prints the join code for adding a machine.
+	if len(os.Args) > 1 && os.Args[1] == "joincode" {
+		runJoinCode()
+		return
+	}
 
 	loadLoginThrottle() // restore brute-force backoff state across restarts
 	if mustSetup() {
+		setupCode = newSetupCode()
 		log.Println("============================================================")
 		log.Println("[admin] No dashboard login is configured yet.")
 		log.Printf("[admin]   Open the dashboard (port %s) to create your", listenAddr)
-		log.Println("[admin]   username and password — first visit claims the panel.")
+		log.Println("[admin]   username and password. It asks for this setup code:")
+		log.Printf("[admin]       %s", setupCode)
 		log.Println("============================================================")
 	}
 
@@ -352,6 +359,18 @@ func handleNetworkSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
+		// All in one request: the client saves it and exits, so there is no
+		// second chance to hand it anything.
+		servers := []string{}
+		for _, v := range strings.Split(r.FormValue("rendezvous"), ",") {
+			if v = strings.TrimSpace(v); v != "" {
+				servers = append(servers, v)
+			}
+		}
+		rvAuth := strings.TrimSpace(r.FormValue("rendezvous_user"))
+		if p := strings.TrimSpace(r.FormValue("rendezvous_pass")); p != "" {
+			rvAuth += ":" + p
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"network_name":  strings.TrimSpace(r.FormValue("network_name")),
 			"psk":           strings.TrimSpace(r.FormValue("psk")),
@@ -359,6 +378,10 @@ func handleNetworkSetup(w http.ResponseWriter, r *http.Request) {
 			"friendly_name": strings.TrimSpace(r.FormValue("friendly_name")),
 			"address":       strings.TrimSpace(r.FormValue("address")),
 			"post_quantum":  r.FormValue("post_quantum") == "on",
+			"join_code":     strings.TrimSpace(r.FormValue("join_code")),
+
+			"rendezvous_servers": servers,
+			"rendezvous_auth":    rvAuth,
 		})
 		code, body, err := ctlPost("/api/setup", payload)
 		if err != nil || code != 200 {
@@ -369,32 +392,17 @@ func handleNetworkSetup(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, networkSetupPage("Setup failed: "+msg))
 			return
 		}
-		// Rendezvous discovery, if the operator filled it in. Sent as a
-		// SEPARATE call because it is persisted in node settings (not the
-		// network identity), and deliberately best-effort: a discovery
-		// mis-entry must not fail an otherwise-successful network setup —
-		// it is editable afterwards in Settings.
-		if rv := strings.TrimSpace(r.FormValue("rendezvous")); rv != "" {
-			servers := []string{}
-			for _, s := range strings.Split(rv, ",") {
-				if s = strings.TrimSpace(s); s != "" {
-					servers = append(servers, s)
-				}
-			}
-			rvPayload, _ := json.Marshal(map[string]any{
-				"servers": servers,
-				"user":    strings.TrimSpace(r.FormValue("rendezvous_user")),
-				"pass":    strings.TrimSpace(r.FormValue("rendezvous_pass")),
-			})
-			if _, _, rerr := ctlPost("/api/rendezvous-config", rvPayload); rerr != nil {
-				log.Printf("[setup] rendezvous config could not be saved: %v", rerr)
-			}
+		// The client persists the config and restarts; move on shortly. Without
+		// a join code this is a new network (which needs its admin key made now,
+		// before other devices join) or one joined by hand (whose admin key
+		// needs confirming). Both happen on the Admin key page.
+		next, what := "/", "Returning to the dashboard…"
+		if strings.TrimSpace(r.FormValue("join_code")) == "" {
+			next, what = "/adminkey", "Next: the network's admin key…"
 		}
-		// The client persists the config and restarts; bounce back to the
-		// dashboard shortly.
-		fmt.Fprint(w, `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="6;url=/">
+		fmt.Fprint(w, `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="6;url=`+next+`">
 <body style="background:#000;color:#fff;font:15px/1.6 system-ui;display:flex;height:100vh;margin:0;align-items:center;justify-content:center;text-align:center">
-<div><h2>Network configured ✓</h2><p>The node is restarting to apply it. Returning to the dashboard…</p></div></body>`)
+<div><h2>Network configured ✓</h2><p>The node is restarting to apply it. `+what+`</p></div></body>`)
 		return
 	}
 	fmt.Fprint(w, networkSetupPage(""))
@@ -420,13 +428,22 @@ func networkSetupPage(msg string) string {
   input:focus{border-color:var(--accent)}.hint{color:var(--muted);font-size:12px;margin-top:6px}
   button{width:100%;margin-top:22px;padding:12px;border:0;border-radius:10px;background:var(--accent);color:var(--bg);font-size:15px;font-weight:600;cursor:pointer}
   .msg{color:#e6b400;font-size:13px;text-align:center;margin-top:10px}
+  h2{font-size:15px;margin:22px 0 0;padding-top:16px;border-top:1px solid var(--line)}
+  textarea{width:100%;padding:10px 12px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;font:12px/1.4 ui-monospace,Menlo,monospace;word-break:break-all}
 </style></head><body>
-<form method="POST" autocomplete="off">
+<form method="POST" autocomplete="off">` + banner + `
   <div class="brand"><img src="/static/logo.svg" alt="APGO"><h1>Set up this node</h1></div>
-  <p class="sub">Use the SAME network name and PSK on every device in your network.</p>
+  <h2>Join a network</h2>
+  <label for="join_code">Join code</label>
+  <textarea id="join_code" name="join_code" rows="4" spellcheck="false" autocapitalize="off" autofocus placeholder="apgo-join:…"></textarea>
+  <div class="hint">From <b>Join QR</b> on a panel of that network. It brings every setting, including which admin key to trust, so the network fields below are ignored.</div>
+  <button type="submit">Join</button>
+
+  <h2>Or create a network</h2>
+  <p class="sub" style="text-align:left">Also use this to join by hand, with the same name and key as your other devices. You then confirm the network's admin key on the next page.</p>
 
   <label for="network_name">Network name</label>
-  <input id="network_name" name="network_name" type="text" spellcheck="false" autocapitalize="off" autofocus>
+  <input id="network_name" name="network_name" type="text" spellcheck="false" autocapitalize="off">
 
   <label for="psk">Pre-shared key</label>
   <div style="display:flex;gap:8px">
@@ -474,7 +491,7 @@ func networkSetupPage(msg string) string {
   </script>
 
   <button type="submit">Save &amp; connect</button>
-</form>` + banner + `</body></html>`
+</form></body></html>`
 }
 
 func handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -526,8 +543,14 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 func handleSetup(w http.ResponseWriter, r *http.Request) {
 	// First-run: no saved credentials and no compose ADMIN_PASSWORD — the
 	// setup page is reachable WITHOUT auth so the operator can create the
-	// login on first visit (there is no password to sign in with yet).
+	// login on first visit (there is no password to sign in with yet). It
+	// takes the one-time code from this panel's log instead (setupcode.go).
 	// The moment credentials exist, this page is gone for good.
+	// Read the body before taking the lock: a slow sender must not hold it.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+	_ = r.ParseForm()
+	setupMu.Lock()
+	defer setupMu.Unlock()
 	if !mustSetup() {
 		if !authed(r) {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -539,6 +562,16 @@ func handleSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
+		ip := clientIP(r)
+		if ok, wait := loginBegin(ip); !ok {
+			fmt.Fprint(w, setupPage(fmt.Sprintf("Too many attempts. Try again in %d seconds.", int(wait.Seconds())+1)))
+			return
+		}
+		if !setupCodeOK(r.FormValue("code")) {
+			fmt.Fprint(w, setupPage("That setup code is not right. Use the one from this panel's latest start."))
+			return
+		}
+		loginSucceeded(ip)
 		u := strings.TrimSpace(r.FormValue("username"))
 		p := r.FormValue("password")
 		if u == "" || len(p) < 6 {
@@ -589,7 +622,9 @@ func setupPage(msg string) string {
 <form method="POST" autocomplete="off">
   <div class="brand"><img src="/static/logo.svg" alt="APGO"><h1>Create dashboard login</h1></div>
   <p class="sub">First-time setup: choose the username and password for this dashboard.</p>
-  <label>Username</label><input name="username" value="` + html.EscapeString(adminUser) + `" autofocus spellcheck="false" autocapitalize="off">
+  <label>Setup code</label><input name="code" autofocus spellcheck="false" autocapitalize="characters" placeholder="XXXX-XXXX-XXXX">
+  <p class="sub" style="margin-top:6px">Printed in this panel's log when it started, for example <code>docker logs apgo-admin</code>.</p>
+  <label>Username</label><input name="username" value="` + html.EscapeString(adminUser) + `" spellcheck="false" autocapitalize="off">
   <label>Password</label><input name="password" type="password">
   <label>Confirm password</label><input name="password2" type="password">
   <button type="submit">Create</button>` + banner + `
@@ -607,6 +642,15 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
+		// Confirm the admin key peers offer (adminoffers.go).
+		if fp := r.FormValue("trust_fp"); fp != "" {
+			if err := confirmAdminOffer(fp); err != nil {
+				fmt.Fprint(w, adminKeyPage(err.Error()))
+				return
+			}
+			fmt.Fprint(w, adminKeyPage("This node now trusts the network's admin key. If the network admits devices by approval, approve this node on an admin's panel next."))
+			return
+		}
 		// Binding a key and changing its password both check the admin key
 		// password. Same backoff as /login, or a stolen session could guess
 		// that password here as fast as the KDF allows.
@@ -650,7 +694,13 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, adminKeyPage(err.Error()))
 			return
 		}
-		fmt.Fprint(w, adminKeyPage("Admin key created — the encrypted key is being distributed to every node."))
+		msg := "Admin key created. "
+		if r.FormValue("zero_trust") == "on" {
+			msg += newNetworkZTMessage(r.FormValue("password"))
+		} else {
+			msg += "Zero trust is off, as you chose: any device with the network key can connect. The encrypted admin key is being distributed to every node."
+		}
+		fmt.Fprint(w, adminKeyPage(msg))
 		return
 	}
 	fmt.Fprint(w, adminKeyPage(""))
@@ -661,7 +711,7 @@ func adminKeyPage(msg string) string {
 	if msg != "" {
 		banner = `<p class="msg">` + html.EscapeString(msg) + `</p>`
 	}
-	inner := ""
+	inner, offers := "", ""
 	if akf, ok := currentAdminKeyFile(); ok && akf.PublicKey != "" {
 		inner = `<p class="sub">The network admin key is set up and distributed (encrypted) to every node, so you can sign from any node with the network admin password. Its public key:</p>
   <textarea readonly onclick="this.select()">ADMIN_PUBLIC_KEY=` + html.EscapeString(akf.PublicKey) + `</textarea>
@@ -674,6 +724,7 @@ func adminKeyPage(msg string) string {
   <button type="submit">Change network admin password</button>`
 	} else {
 		note := ""
+		offers = adminOffersHTML(adminKeyOffers())
 		if networkHasAdminKey() {
 			// A public key is trusted but the encrypted signing key isn't here.
 			note = `<p class="msg">This node trusts an admin key but the encrypted signing key hasn't reached it. If the network already has one, it should sync within a few keepalive cycles once connected. If this is a fresh network (or a leftover key from a previous one), create a new key below — it will replace the trusted one.</p>`
@@ -684,9 +735,15 @@ func adminKeyPage(msg string) string {
   <label>Password of the existing admin key</label><input name="bind_password" type="password">
   <button type="submit">Use the existing key on this network</button>`
 		}
-		inner = `<p class="sub">No network admin key here yet. Create one to enable signed, network-wide revocations, approvals, and IP/name changes — the encrypted key is distributed to every node so you can manage from anywhere with the <b>network admin password</b>. This is separate from your dashboard login.</p>
+		if offers != "" {
+			inner = `<h2 style="font-size:16px;margin:26px 0 6px;padding-top:18px;border-top:1px solid var(--line)">Or create a new one</h2>
+  <p class="msg" style="text-align:left">Only if you are sure this network has no admin yet. A second admin key splits the network.</p>`
+		}
+		inner += `<p class="sub">No network admin key here yet. Create one to enable signed, network-wide revocations, approvals, and IP/name changes — the encrypted key is distributed to every node so you can manage from anywhere with the <b>network admin password</b>. This is separate from your dashboard login.</p>
   <label>Set the network admin password (min 12 characters)</label><input name="password" type="password" autofocus>
   <label>Confirm the network admin password</label><input name="confirm_password" type="password">
+  <label style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" name="zero_trust" checked style="width:auto;margin-top:4px"> <span>Zero trust (recommended)</span></label>
+  <p class="sub">A device gets in only after you approve it, not just because it knows the network key. Signing stays on this machine: other nodes get no copy of the admin key, so back up this one, and certify other admin devices on the Zero trust page. Public exit nodes are switched off.</p>
   <button type="submit">Create network admin key</button>` + note
 	}
 	return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
@@ -708,7 +765,7 @@ func adminKeyPage(msg string) string {
 <div class="card">
   <a class="backtop" href="/">← Back</a>
   <div class="brand"><img src="/static/logo.svg" alt="APGO"><h1>Admin key</h1></div>
-  <form method="POST" autocomplete="off">` + inner + `</form>` + banner + `
+  ` + banner + offers + `<form method="POST" autocomplete="off">` + inner + `</form>
   <p style="margin-top:14px;text-align:center"><a href="/">← Back to dashboard</a></p>
 </div></body></html>`
 }

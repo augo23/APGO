@@ -18,9 +18,10 @@ package main
 // A fingerprint pin fixes it. When a pin is configured, a seeded key is only
 // adopted if SHA-256 of its marshaled bytes matches the pin, and a previously
 // adopted key that does not match is discarded at startup. The join QR now
-// carries the pin, so every device that joins by QR is protected from its
-// first packet. With NO pin, the old trust-on-first-use behaviour remains for
-// compatibility (logged loudly); ADMIN_TOFU=0 turns it off entirely.
+// carries the pin, so every device that joins by QR or join code is protected
+// from its first packet. With NO pin, a key a peer offers is only noted, and
+// trusted once a person confirms it on this node (adminoffer.go). ADMIN_TOFU=1
+// brings the old trust-on-first-use behaviour back.
 //
 // SEALED-BLOB SIGNATURES
 //
@@ -102,6 +103,7 @@ func normalizeAdminKeyFP(v string) string {
 
 // applyAdminKeyPin sets the pin from config, overridden by ADMIN_KEY_FP.
 func applyAdminKeyPin(fromConfig string) {
+	clearAdminOffers() // a restarted core (mobile) may be on another network now
 	v := fromConfig
 	if e := os.Getenv("ADMIN_KEY_FP"); strings.TrimSpace(e) != "" {
 		v = e
@@ -149,16 +151,18 @@ func adminKeyPinned() string {
 	return adminPin
 }
 
-// adminTOFUAllowed reports whether an UNPINNED node may adopt a seeded key.
+// adminTOFUAllowed reports whether an UNPINNED node may adopt a seeded key
+// without anyone confirming it. Off unless ADMIN_TOFU asks for it. A key the
+// node already learned stays trusted either way (loadAdminPublicKey).
 func adminTOFUAllowed() bool {
 	if ztRequired() {
 		return false // zero trust: the admin key comes from enrollment, never a peer
 	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_TOFU"))) {
-	case "0", "false", "no", "off":
-		return false
+	case "1", "true", "yes", "on":
+		return true
 	}
-	return true
+	return false
 }
 
 // adminKeyPinAllows reports whether raw may become this node's trusted admin
@@ -182,8 +186,10 @@ var (
 	tofuWarnLast time.Time
 )
 
-// noteAdminSeedRefused logs a refused seed, damped to once a minute.
+// noteAdminSeedRefused keeps a refused key for confirmation (unless a pin rules
+// it out) and logs the refusal, damped to once a minute.
 func noteAdminSeedRefused(raw []byte, source string) {
+	recordAdminOffer(raw, source)
 	tofuWarnMu.Lock()
 	defer tofuWarnMu.Unlock()
 	if time.Since(tofuWarnLast) < time.Minute {
@@ -194,8 +200,8 @@ func noteAdminSeedRefused(raw []byte, source string) {
 		log.Printf("[adminkey] REFUSED admin key %s from %s: does not match pinned fingerprint %s",
 			adminKeyFingerprint(raw), source, pin)
 	} else {
-		log.Printf("[adminkey] REFUSED admin key %s from %s: trust-on-first-use disabled (ADMIN_TOFU=0) and no admin_key_fp pinned",
-			adminKeyFingerprint(raw), source)
+		log.Printf("[adminkey] peer %s offers admin key %s. NOT trusted: compare the fingerprint with an existing admin panel "+
+			"and confirm it on this device, or join with a join code", source, adminKeyFingerprint(raw))
 	}
 }
 

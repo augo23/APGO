@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -75,7 +76,9 @@ func startAdminServer() {
 		if r.Method == http.MethodPost {
 			// Bind another network's key file to this one (adminkeybind.go).
 			_ = r.ParseForm()
-			if err := desktopPasswordGate(); err != nil {
+			if fp := r.FormValue("trust_fp"); fp != "" {
+				msg = trustOfferedKey(fp)
+			} else if err := desktopPasswordGate(); err != nil {
 				msg = err.Error()
 			} else if err := bindForeignAdminKey(r.FormValue("bind_password")); err != nil {
 				msg = err.Error()
@@ -209,14 +212,14 @@ func openAdminPanel() {
 		notify("Admin panel isn't ready yet.")
 		return
 	}
-	openBrowser("http://" + adminAddr + "/")
+	openPanel("/")
 }
 
 func openAdminKeyPage() {
 	if adminAddr == "" {
 		return
 	}
-	openBrowser("http://" + adminAddr + "/adminkey")
+	openPanel("/adminkey")
 }
 
 // pushAdminPubKey tells the local running client the admin public key so it
@@ -257,7 +260,7 @@ func setupAdminKey() {
 	c.AdminPublicKey = pub
 	_ = saveConfig(c)
 	safeGo("push-admin-pubkey", func() { pushAdminPubKey(pub) })
-	notify("Admin key created — it will be seeded to your peers.")
+	notify("Admin key created. " + newNetworkZTMessage(pw))
 	openAdminKeyPage()
 }
 
@@ -343,11 +346,20 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleSetup(w http.ResponseWriter, r *http.Request) {
+	// Read the body before taking the lock: a slow sender must not hold it.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+	_ = r.ParseForm()
+	setupMu.Lock()
+	defer setupMu.Unlock()
 	if credsConfigured() {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if !setupTokenOK(r.FormValue("k")) {
+		setupBlocked(w) // not opened from the app (setuptoken.go)
+		return
+	}
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
 		u := strings.TrimSpace(r.FormValue("username"))
@@ -368,6 +380,7 @@ func handleSetup(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, setupPage("Could not save: "+err.Error()))
 			return
 		}
+		_ = os.Remove(setupRedirectPath())
 		setSessionCookie(w)
 		// First-run: after creating the admin username/password, go straight to
 		// network Settings so the user configures the network before the dashboard.
@@ -450,7 +463,8 @@ func setupPage(msg string) string {
 		m = `<p class="msg">` + htmlEsc(msg) + `</p>`
 	}
 	return authCard("Create dashboard login",
-		`<p style="color:var(--muted);font-size:13px;text-align:center;margin:0 0 6px">Set a username and password for this Mac's admin panel.</p>
+		`<input type="hidden" name="k" value="`+htmlEsc(setupToken)+`">
+		<p style="color:var(--muted);font-size:13px;text-align:center;margin:0 0 6px">Set a username and password for this Mac's admin panel.</p>
 		<label>Username</label><input name="username" autofocus spellcheck="false" autocapitalize="off">
 		<label>Password</label><input name="password" type="password">
 		<label>Confirm password</label><input name="password2" type="password">
@@ -672,6 +686,21 @@ func ctlDo(method, path string, body []byte) (int, []byte, error) {
 
 // --- admin key page ------------------------------------------------------
 
+// trustOfferedKey confirms an admin key a peer offered (adminoffers.go) and
+// pins it in this computer's config, so no other key is accepted later. It
+// returns a line for the page.
+func trustOfferedKey(fp string) string {
+	if err := confirmAdminOffer(fp); err != nil {
+		return err.Error()
+	}
+	c := loadConfig()
+	c.AdminKeyFP = fp
+	if err := saveConfig(c); err != nil {
+		return "This computer trusts the admin key, but its fingerprint could not be saved to Settings: " + err.Error()
+	}
+	return "This computer now trusts the network's admin key. If the network admits devices by approval, approve this computer on an admin's panel next."
+}
+
 func adminKeyPageHTML(msg string) string {
 	pub := adminPublicKeyB64()
 	body := `<p>No admin key is set up on this Mac yet. Use the menu-bar item
@@ -682,6 +711,9 @@ func adminKeyPageHTML(msg string) string {
 		kept). To use it on this network instead, enter its password:</p>
 		<form method="POST" autocomplete="off"><input name="bind_password" type="password">
 		<button type="submit">Use the existing key on this network</button></form>`
+	}
+	if pub == "" {
+		body = adminOffersHTML(adminKeyOffers()) + body
 	}
 	if msg != "" {
 		body = `<p><b>` + htmlEsc(msg) + `</b></p>` + body

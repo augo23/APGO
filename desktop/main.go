@@ -211,7 +211,7 @@ func doAddNetwork() {
 		openNewNetworkWindow()
 		return
 	}
-	openBrowser("http://" + adminAddr + "/settings?new=1")
+	openPanel("/settings?new=1")
 }
 
 // --- status --------------------------------------------------------------
@@ -356,7 +356,7 @@ func doSettings() {
 		openSettingsWindow()
 		return
 	}
-	openBrowser("http://" + adminAddr + "/settings")
+	openPanel("/settings")
 }
 
 // networkHasAdminKey reports whether this device already knows a network admin
@@ -408,6 +408,9 @@ type mConfig struct {
 	UDPListenPort  int    `yaml:"udp_listen_port"`
 	Cipher         string `yaml:"cipher"`
 	PostQuantum    bool   `yaml:"post_quantum"`
+	// PQAuth is only written when a join code says so; nil leaves the file's
+	// value, or the client's default (on). It must match on every node.
+	PQAuth *bool `yaml:"pq_auth,omitempty"`
 	// IPv6 enables the dual-stack transport (on by default). Overlay stays IPv4.
 	IPv6 bool `yaml:"ipv6"`
 	// PortPrediction forces symmetric-NAT port prediction on. The client also

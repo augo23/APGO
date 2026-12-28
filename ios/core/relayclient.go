@@ -135,10 +135,11 @@ type relayPeerState struct {
 }
 
 type relayClientState struct {
-	enabled atomic.Bool
-	conn    *net.UDPConn
-	group   [20]byte
-	port    int
+	enabled   atomic.Bool
+	refreshed atomic.Int64 // last reservation refresh (UnixNano)
+	conn      *net.UDPConn
+	group     [20]byte
+	port      int
 
 	mu sync.RWMutex
 	// relays we hold (or are seeking) a reservation on.
@@ -271,6 +272,13 @@ func (c *relayClientState) handleClient(sub byte, body []byte, raddr *net.UDPAdd
 	if !c.enabled.Load() {
 		return
 	}
+	// Relay control frames carry no authentication, so only a relay we asked
+	// for a slot may send them. Accepted from anyone, a ReserveOK made us
+	// answer with our group key (which is all a relay needs to be paired with
+	// this network), and the rest let a stranger open and close circuits.
+	if !c.knownRelay(raddr) {
+		return
+	}
 	switch sub {
 	case relayReserveOK:
 		c.mu.Lock()
@@ -321,8 +329,49 @@ func (c *relayClientState) handleClient(sub byte, body []byte, raddr *net.UDPAdd
 		if len(body) < 4 {
 			return
 		}
-		c.closeCircuit(binary.BigEndian.Uint32(body[:4]))
+		c.closeCircuit(binary.BigEndian.Uint32(body[:4]), raddr)
 	}
+}
+
+// knownRelay reports whether addr is a relay we asked for a slot.
+func (c *relayClientState) knownRelay(addr *net.UDPAddr) bool {
+	if addr == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.relays[addr.String()] != nil
+}
+
+const (
+	// relayClientMaxCircuits bounds the circuits relays may open to us. Each
+	// one costs a handshake and a session, and relays are strangers. It is
+	// above what relayClientMaxRelays relays offer at their default limits.
+	relayClientMaxCircuits = 256
+	// relayClientCircuitIdle is how long a circuit must have been silent
+	// before a new one may take its place. Relays drop idle circuits after
+	// the same time, and the Close they send can get lost.
+	relayClientCircuitIdle = 2 * time.Minute
+)
+
+// makeRoomLocked reports whether another circuit may be registered. At the
+// limit it first drops the longest-silent circuit, if that one is idle, and
+// returns it so the caller can evict its session. Caller holds c.mu.
+func (c *relayClientState) makeRoomLocked(now time.Time) (evicted *relayCircuitClient, ok bool) {
+	if len(c.circuits) < relayClientMaxCircuits {
+		return nil, true
+	}
+	for _, cc := range c.circuits {
+		if evicted == nil || cc.lastRx.Before(evicted.lastRx) {
+			evicted = cc
+		}
+	}
+	if evicted == nil || now.Sub(evicted.lastRx) < relayClientCircuitIdle {
+		return nil, false
+	}
+	delete(c.circuits, evicted.id)
+	delete(c.bySynth, evicted.synth.String())
+	return evicted, true
 }
 
 // openCircuit registers a new circuit and starts a handshake over it. Both
@@ -335,10 +384,18 @@ func (c *relayClientState) openCircuit(cid uint32, relay *net.UDPAddr) {
 		c.mu.Unlock()
 		return
 	}
+	evicted, room := c.makeRoomLocked(time.Now())
+	if !room {
+		c.mu.Unlock()
+		return
+	}
 	cc := &relayCircuitClient{id: cid, relay: relay, synth: synth, created: time.Now(), lastRx: time.Now()}
 	c.circuits[cid] = cc
 	c.bySynth[synth.String()] = cc
 	c.mu.Unlock()
+	if evicted != nil && GlobalSessions != nil {
+		GlobalSessions.Evict(evicted.synth)
+	}
 	c.statOpened.Add(1)
 	log.Printf("[relay] circuit %d open via %s (peer appears as %s)", cid, relay, synth)
 
@@ -348,9 +405,13 @@ func (c *relayClientState) openCircuit(cid uint32, relay *net.UDPAddr) {
 	go connectToPeer(synth.String(), c.kp, c.psk)
 }
 
-func (c *relayClientState) closeCircuit(cid uint32) {
+// closeCircuit drops circuit cid, if it is one that relay from switches for us.
+func (c *relayClientState) closeCircuit(cid uint32, from *net.UDPAddr) {
 	c.mu.Lock()
 	cc := c.circuits[cid]
+	if cc != nil && cc.relay.String() != from.String() {
+		cc = nil // another relay's circuit: ids are only meaningful per relay
+	}
 	if cc != nil {
 		delete(c.circuits, cid)
 		delete(c.bySynth, cc.synth.String())
@@ -435,6 +496,37 @@ func (c *relayClientState) deliver(cid uint32, payload []byte, from *net.UDPAddr
 	}
 }
 
+// refresh renews every reservation and asks again to be paired.
+func (c *relayClientState) refresh() {
+	if !c.enabled.Load() {
+		return
+	}
+	c.refreshed.Store(time.Now().UnixNano())
+	c.mu.RLock()
+	var addrs []*net.UDPAddr
+	for _, st := range c.relays {
+		addrs = append(addrs, st.addr)
+	}
+	c.mu.RUnlock()
+	for _, a := range addrs {
+		c.send(a, relayKeepalive, c.group[:])
+		// Re-ask for pairing each cycle: a member that joined since
+		// our last connect is otherwise invisible to us until one of
+		// us restarts.
+		c.send(a, relayConnect, c.group[:])
+	}
+}
+
+// refreshDue renews the reservations if they are nearly due. While the phone
+// sleeps this rides on the keepalive round (power.go) instead of its own timer,
+// so it costs no extra radio wake-up. Every second 25s round is 50s, well
+// inside the relay's 120s TTL.
+func (c *relayClientState) refreshDue() {
+	if time.Now().Round(0).Sub(time.Unix(0, c.refreshed.Load())) >= relayClientReserveEvery-quietRoundSlack {
+		c.refresh()
+	}
+}
+
 // loop maintains reservations and rediscovers relays.
 func (c *relayClientState) loop() {
 	resT := time.NewTicker(relayClientReserveEvery)
@@ -445,24 +537,16 @@ func (c *relayClientState) loop() {
 	for {
 		select {
 		case <-resT.C:
-			if !c.enabled.Load() {
-				continue
+			if gRelayClient != c {
+				return // replaced by a restart
 			}
-			c.mu.RLock()
-			var addrs []*net.UDPAddr
-			for _, st := range c.relays {
-				addrs = append(addrs, st.addr)
-			}
-			c.mu.RUnlock()
-			for _, a := range addrs {
-				c.send(a, relayKeepalive, c.group[:])
-				// Re-ask for pairing each cycle: a member that joined since
-				// our last connect is otherwise invisible to us until one of
-				// us restarts.
-				c.send(a, relayConnect, c.group[:])
+			if !deviceAsleep() {
+				c.refresh()
 			}
 		case <-discT.C:
-			c.discover()
+			if !deviceAsleep() {
+				c.discover()
+			}
 		}
 	}
 }

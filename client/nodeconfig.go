@@ -274,7 +274,7 @@ func saveNodeConfigs() {
 // until the mesh re-gossiped, which is the kind of gap nobody notices until the
 // relay is needed.
 func loadNodeConfigs() {
-	data, err := os.ReadFile(nodeConfigFilePath())
+	data, err := readStateFile(nodeConfigFilePath())
 	if err != nil {
 		return
 	}
@@ -431,7 +431,7 @@ func handleNodeConfigGossip(payload []byte) {
 
 // gossipNodeConfigs re-floods every stored record, so a node that was offline
 // when it was configured converges once it returns.
-func gossipNodeConfigs() {
+func gossipNodeConfigs(targets peerAddrs) {
 	if GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -443,7 +443,7 @@ func gossipNodeConfigs() {
 		}
 	}
 	nodeCfgMu.Unlock()
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		s := GlobalSessions.GetByAddr(addr)
 		if s == nil || !s.Established() {
 			continue

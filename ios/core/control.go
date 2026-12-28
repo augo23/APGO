@@ -167,12 +167,38 @@ func mayReceiveAdminSecrets(pub [32]byte) bool {
 // unapproved device must not receive: the sealed admin key and rotated
 // network configs.
 func sendToAdmittedPeers(frame []byte) {
+	if GlobalSessions != nil {
+		sendToAdmitted(GlobalSessions.EstablishedAddrs(), frame)
+	}
+}
+
+func sendToAdmitted(targets peerAddrs, frame []byte) {
 	if frame == nil || GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() && mayReceiveAdminSecrets(s.peerStatic) {
 			_ = sendPacket(GlobalConn, addr, s, frame)
+		}
+	}
+}
+
+// greetUncertifiedPeer answers a newly connected device that zero trust does not
+// admit yet with the two things it needs to become a member: the public admin
+// key, which it checks against its pin or shows for confirmation, and its own
+// certificate records. Without this it would wait up to a minute for the slow
+// gossip. The replies are bigger than the frame that asks for them, so a
+// device gets them at most every 10 seconds.
+func greetUncertifiedPeer(raddr *net.UDPAddr, s *session) {
+	now := time.Now().Unix()
+	last := s.greetedAt.Load()
+	if now-last < 10 || !s.greetedAt.CompareAndSwap(last, now) || GlobalConn == nil || !s.Established() {
+		return
+	}
+	peer := s.peerStatic
+	for _, f := range append([][]byte{buildAdminSeed()}, ztFramesFor(&peer)...) {
+		if f != nil {
+			_ = sendPacket(GlobalConn, raddr, s, f)
 		}
 	}
 }
@@ -947,6 +973,7 @@ func startControlServer(socketPath string) {
 			// hasn't synced here yet.
 			"admin_trusted":  adminKeySet(),
 			"admin_key_fp":   trustedAdminKeyFP(),
+			"admin_key_offers": pendingAdminOffers(),
 			// Admission control: whether the network gates new devices, and whether
 			// THIS node has been approved (used by the mobile "pending" banner).
 			"admission_required": admissionRequired(),
@@ -1296,9 +1323,30 @@ func startControlServer(socketPath string) {
 		}
 	})
 
+	// Confirm an admin key a peer offered (adminoffer.go). The caller names the
+	// fingerprint a person compared; only a key on offer right now qualifies.
+	mux.HandleFunc("/api/trust-admin-key", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Fingerprint string `json:"fingerprint"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req) != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if err := trustOfferedAdminKey(req.Fingerprint); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
 	// Set (and auto-seed to peers) the trusted admin public key. The local
-	// admin app calls this after `genkey`, so nodes without an admin key learn
-	// it automatically over the tunnel (trust-on-first-use).
+	// admin app calls this after `genkey`, so nodes that pinned it learn the
+	// key itself over the tunnel, and others are offered it.
 	mux.HandleFunc("/api/set-admin-pubkey", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)

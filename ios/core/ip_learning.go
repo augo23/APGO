@@ -103,7 +103,7 @@ func routeProbeLive(a *net.UDPAddr) bool {
 	GlobalSessions.mu.RLock()
 	seen := s.lastSeen
 	GlobalSessions.mu.RUnlock()
-	return time.Since(seen) <= 2*gKeepaliveInterval+2*time.Second
+	return time.Since(seen) <= 2*s.beatInterval()+2*time.Second
 }
 
 // RoutesVia reports whether any overlay IP currently routes to addr.

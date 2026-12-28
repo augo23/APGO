@@ -35,6 +35,19 @@ func managedTrackerFile() string {
 	return ""
 }
 
+// isTrackerURL reports whether s has the scheme of a BitTorrent tracker.
+func isTrackerURL(s string) bool {
+	scheme, rest, ok := strings.Cut(s, "://")
+	if !ok || rest == "" {
+		return false
+	}
+	switch strings.ToLower(scheme) {
+	case "udp", "http", "https", "ws", "wss":
+		return true
+	}
+	return false
+}
+
 // currentTrackers returns the effective tracker list shown in the admin UI.
 func currentTrackers() []string {
 	return loadTrackerList(&ClientConfig{Trackers: gConfigTrackers})

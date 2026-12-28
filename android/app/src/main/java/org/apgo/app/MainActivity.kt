@@ -595,6 +595,10 @@ fun MainScreen(
     var admissionRequired by remember { mutableStateOf(false) }
     var selfApproved by remember { mutableStateOf(true) }
     var canSignApprovals by remember { mutableStateOf(false) }
+    // Admin keys other devices name while this phone trusts none (fingerprint
+    // to source). Only after setting up by hand: a join QR names the key.
+    var adminOffers by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var adminOfferError by remember { mutableStateOf<String?>(null) }
     // isAdminDevice: this phone holds a delegate key the network's root admin
     // key certifies (zero trust), so it signs approvals without the password.
     var isAdminDevice by remember { mutableStateOf(false) }
@@ -643,8 +647,15 @@ fun MainScreen(
                 isAdminDevice = try { Overlaymobile.delegateActive() } catch (e: Throwable) { false }
                 canSignApprovals = isAdminDevice ||
                     try { Overlaymobile.adminKeyAvailable() } catch (e: Throwable) { false }
+                adminOffers = try {
+                    val a = org.json.JSONArray(Overlaymobile.adminKeyOffersJSON())
+                    (0 until a.length()).map { i ->
+                        a.getJSONObject(i).let { it.optString("fingerprint") to it.optString("from") }
+                    }
+                } catch (e: Throwable) { emptyList() }
             } else {
                 admissionRequired = false; selfApproved = true; canSignApprovals = false
+                adminOffers = emptyList()
             }
             exits = if (connected && state.useExit) {
                 try { JSONObject(Overlaymobile.exitsJSON()) } catch (e: Throwable) { null }
@@ -994,6 +1005,47 @@ fun MainScreen(
                          "reachable. Approve it from the admin panel of another node that holds " +
                          "the network admin key — a device cannot approve itself.",
                         style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
+            // CONFIRM THE ADMIN KEY. This phone was set up with only the network
+            // name and key, so nothing tells it which admin key is the real one.
+            if (connected && adminOffers.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Confirm this network's admin",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFE6A400))
+                    Text("Your other devices name an admin key this phone was never told about. " +
+                         "Compare the fingerprint with the one on the Admin key page of a panel " +
+                         "that manages this network. Until you confirm, this phone can't check " +
+                         "approvals and accepts any device that has the network key. Scanning the " +
+                         "join QR instead avoids this step.",
+                        style = MaterialTheme.typography.bodySmall)
+                    if (adminOffers.size > 1) {
+                        Text("Your devices name different admin keys, so at least one is wrong. " +
+                             "If you did not expect that, confirm none.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    adminOfferError?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    adminOffers.forEach { (fp, from) ->
+                        Text(fp, style = MaterialTheme.typography.bodySmall,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                        Text("Named by $from", style = MaterialTheme.typography.labelSmall)
+                        TextButton(onClick = {
+                            adminOfferError = try {
+                                Overlaymobile.trustAdminKey(fp)
+                                state.adminKeyFp = fp // pinned from the next connect on
+                                adminOffers = emptyList()
+                                null
+                            } catch (e: Throwable) { e.message ?: "The key could not be confirmed." }
+                        }) { Text("It matches: trust this admin key") }
+                    }
                 }
             }
 

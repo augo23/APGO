@@ -398,7 +398,7 @@ func handleApprovalGossip(payload []byte) {
 }
 
 // gossipApprovals floods every stored signed approval to peers.
-func gossipApprovals() {
+func gossipApprovals(targets peerAddrs) {
 	if GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -413,7 +413,7 @@ func gossipApprovals() {
 	if len(frames) == 0 {
 		return
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		s := GlobalSessions.GetByAddr(addr)
 		if s == nil || !s.Established() {
 			continue

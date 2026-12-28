@@ -103,6 +103,7 @@ type backoffState struct {
 }
 
 type session struct {
+	greetedAt   atomic.Int64 // unix time of the last greetUncertifiedPeer (control.go)
 	addr        *net.UDPAddr
 	send        *noise.CipherState
 	recv        *noise.CipherState
@@ -144,6 +145,9 @@ type session struct {
 	// when it was measured (UnixNano). Zero = never measured.
 	rttNs atomic.Int64
 	rttAt atomic.Int64
+
+	// quiet is the slower beat agreed with a sleeping phone (quietpeer.go).
+	quiet quietState
 }
 
 // replayCheck returns true if a data packet with this nonce should be
@@ -265,7 +269,7 @@ func (t *SessionTable) evictStale() {
 		// long idle timeout (it has its own retransmit deadlines).
 		limit := sessionIdleTimeout
 		if s.established {
-			limit = sessionStaleTimeout
+			limit = s.staleAfter()
 		}
 		if now.Sub(s.lastSeen) > limit {
 			delete(t.byAddr, addr)
@@ -393,6 +397,7 @@ func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
 	s.lastSeen = time.Now()
 	key := addr.String()
 	t.byAddr[key] = s
+	kick(pqKick)
 
 	// MULTI-ROUTE PEERS. Discovery is multi-path (tracker, PEX, LAN beacon),
 	// so the same peer can legitimately hold sessions at SEVERAL addresses —
@@ -605,7 +610,7 @@ func (t *SessionTable) NoteDecryptFailure(addr *net.UDPAddr) {
 	}
 	s.decryptFails++
 	quiet := time.Since(s.lastSeen)
-	if s.decryptFails < 10 || quiet < 2*gKeepaliveInterval+2*time.Second {
+	if s.decryptFails < 10 || quiet < 2*s.beatInterval()+2*time.Second {
 		t.mu.Unlock()
 		return
 	}

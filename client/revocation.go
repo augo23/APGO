@@ -91,7 +91,7 @@ func loadAdminPublicKey() {
 	// if it matches the pinned fingerprint. A node that adopted a rogue key
 	// before a pin was configured drops it here and relearns the right one.
 	if adminPubFile != "" {
-		if data, err := os.ReadFile(adminPubFile); err == nil {
+		if data, err := readStateFile(adminPubFile); err == nil {
 			if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data))); err == nil && adminPubValid(raw) {
 				if pin := adminKeyPinned(); pin == adminKeyPinInvalid {
 					// Refuse it but keep the file: the pin is a typo, and fixing
@@ -107,9 +107,12 @@ func loadAdminPublicKey() {
 			}
 		}
 	}
-	if adminKeyPinned() == "" && !adminKeySet() && adminTOFUAllowed() {
-		log.Printf("[revocation] WARNING: no admin key and no admin_key_fp pin — this node will trust the FIRST admin key a peer offers. " +
-			"Join by QR from an updated admin panel, or set ADMIN_KEY_FP, to pin it.")
+	if adminKeyPinned() == "" && !adminKeySet() {
+		if adminTOFUAllowed() {
+			log.Printf("[revocation] WARNING: ADMIN_TOFU=1, no admin key and no admin_key_fp pin — this node will trust the FIRST admin key a peer offers.")
+		} else {
+			log.Printf("[revocation] no admin key yet. A key a peer offers must be confirmed on this node first; joining with a join code or QR sets it up front.")
+		}
 	}
 }
 
@@ -126,9 +129,10 @@ func setAdminPub(raw []byte, persist bool) {
 	}
 }
 
-// adoptSeededAdminPub implements trust-on-first-use: if this node has no admin
-// key yet, adopt the one a peer seeded, persist it, and re-check stored
-// revocations against it. Once set (by config or an earlier seed) it is locked.
+// adoptSeededAdminPub handles an admin key named by a peer. It is adopted only
+// if it matches the pin, or if ADMIN_TOFU=1 allows trust-on-first-use;
+// otherwise it waits for a person to confirm it (adminoffer.go). Once a key is
+// set, by whatever route, it is locked.
 func adoptSeededAdminPub(b64, source string) {
 	if adminKeySet() {
 		return // already trust a key — first-seed / config wins
@@ -147,10 +151,7 @@ func adoptSeededAdminPub(b64, source string) {
 		how = "matches pinned fingerprint"
 	}
 	log.Printf("[revocation] adopted seeded admin public key %s from peer %s (%s)", adminKeyFingerprint(raw), source, how)
-	if rf := os.Getenv("REVOCATIONS_FILE"); rf != "" {
-		revocations.load(rf) // re-verify any persisted records now that we trust a key
-	}
-	loadZTState()
+	adminKeyLearned() // re-verify any persisted records now that we trust a key
 }
 
 // buildAdminSeed returns an "OVLYCTL1P<base64 pubkey>" control payload that
@@ -349,7 +350,7 @@ func (s *revStore) load(path string) {
 	s.mu.Lock()
 	s.path = path
 	s.mu.Unlock()
-	data, err := os.ReadFile(path)
+	data, err := readStateFile(path)
 	if err != nil {
 		return
 	}
@@ -419,7 +420,7 @@ func handleRevocationGossip(payload []byte) {
 
 // gossipRevocations broadcasts every stored SIGNED revoke/restore to peers so a
 // revocation applied on one node reaches (and is enforced + shown on) all nodes.
-func gossipRevocations() {
+func gossipRevocations(targets peerAddrs) {
 	if GlobalSessions == nil || GlobalConn == nil {
 		return
 	}
@@ -434,7 +435,7 @@ func gossipRevocations() {
 	if len(frames) == 0 {
 		return
 	}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
+	for _, addr := range targets {
 		s := GlobalSessions.GetByAddr(addr)
 		if s == nil || !s.Established() {
 			continue

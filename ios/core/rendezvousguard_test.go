@@ -33,6 +33,9 @@ func TestRendezvousURLPolicy(t *testing.T) {
 		"http://0.0.0.0:80",            // unspecified
 		"http://224.0.0.1",             // multicast
 		"http://[::ffff:169.254.1.1]/", // v4-mapped link-local
+		"http://[64:ff9b::a9fe:a9fe]/", // cloud metadata through NAT64
+		"http://[fd00:ec2::254]/",      // AWS metadata over IPv6
+		"http://100.100.100.200/",      // Alibaba Cloud metadata
 		"https://",
 		"mailto:x@example.com",
 	} {

@@ -83,6 +83,9 @@ func routeProbeLoop() {
 		if cur != table {
 			return
 		}
+		if quietSelf.Load() > 0 {
+			continue // this phone is asleep (quietpeer.go)
+		}
 		for pub := range cur.multiRoutePeers() {
 			routeProbePeer(pub)
 		}
@@ -227,6 +230,9 @@ func (t *SessionTable) multiRoutePeers() map[[32]byte]bool {
 	n := map[[32]byte]int{}
 	for _, s := range t.byAddr {
 		if s.established && s.peerStatic != ([32]byte{}) && s.addr != nil && !isSyntheticRelayAddr(s.addr) {
+			if s.quietEvery() > 0 {
+				continue // asleep: measuring its routes would wake it (quietpeer.go)
+			}
 			n[s.peerStatic]++
 		}
 	}

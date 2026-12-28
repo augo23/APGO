@@ -17,35 +17,6 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
-// joinPayload is the exact JSON the mobile apps parse when they scan the QR.
-// It carries the full crypto profile (cipher + post-quantum settings), not just
-// the PSK — every one of these must match on all nodes or handshakes fail
-// silently, so joining by QR configures all of them at once.
-type joinPayload struct {
-	Kind              string   `json:"kind"` // "apgo-join" — lets the scanner sanity-check
-	NetworkName       string   `json:"network_name"`
-	PSK               string   `json:"psk"`
-	OverlayCIDR       string   `json:"overlay_cidr"`
-	RendezvousServers []string `json:"rendezvous_servers,omitempty"`
-	// RendezvousAuth travels with the servers: a rendezvous that requires a
-	// credential is useless to a phone that scanned only the URL, and asking
-	// people to retype a token on a phone keyboard is how networks end up
-	// with discovery quietly broken. "user:pass" or a bare token.
-	RendezvousAuth string   `json:"rendezvous_auth,omitempty"`
-	Trackers       []string `json:"trackers,omitempty"` // top trackers so a scanned device shares this network's discovery
-	Cipher         string   `json:"cipher,omitempty"`   // "chacha" or "aesgcm"
-	PostQuantum    *bool    `json:"post_quantum,omitempty"`
-	PQAuth         *bool    `json:"pq_auth,omitempty"`
-	// AdminKeyFP pins the network admin key ("sha256:..." of its public key).
-	// A device that joins with it refuses any other admin key a peer seeds,
-	// so a PSK holder that isn't approved can't make itself the new device's
-	// admin. Omitted until the network has an admin key.
-	AdminKeyFP string `json:"admin_key_fp,omitempty"`
-	// ZeroTrust: the network admits devices by certificate only; the joining
-	// device applies those rules from its first packet. Requires AdminKeyFP.
-	ZeroTrust bool `json:"zero_trust,omitempty"`
-}
-
 // buildJoinPayload fetches the join details from the local client control socket
 // and returns the compact JSON that goes into the QR.
 func buildJoinPayload() ([]byte, joinPayload, error) {
@@ -123,17 +94,17 @@ func handleQR(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			msg = html.EscapeString(err.Error())
 		}
-		fmt.Fprint(w, qrPage("", "", "", msg))
+		fmt.Fprint(w, qrPage("", "", "", "", msg))
 		return
 	}
 
 	png, err := qrcode.Encode(string(payload), qrcode.Medium, 512)
 	if err != nil {
-		fmt.Fprint(w, qrPage("", "", "", "could not render the QR code: "+html.EscapeString(err.Error())))
+		fmt.Fprint(w, qrPage("", "", "", "", "could not render the QR code: "+html.EscapeString(err.Error())))
 		return
 	}
 	dataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
-	fmt.Fprint(w, qrPage(dataURI, html.EscapeString(jp.NetworkName), html.EscapeString(joinSecurityNote(jp)), ""))
+	fmt.Fprint(w, qrPage(dataURI, html.EscapeString(jp.NetworkName), html.EscapeString(joinSecurityNote(jp)), encodeJoinCode(payload), ""))
 }
 
 // qrAuthForm asks for the admin username + password before the QR is shown.
@@ -156,13 +127,18 @@ func qrAuthForm(msg string) string {
 `, ``)
 }
 
-func qrPage(dataURI, network, security, msg string) string {
+func qrPage(dataURI, network, security, code, msg string) string {
 	body := ""
 	if dataURI != "" {
 		body = `<img class="qr" src="` + dataURI + `" alt="Join QR code" width="300" height="300">
     <p class="net">Network: <strong>` + network + `</strong></p>
     <p class="sec">` + security + `</p>
-    <p class="warn">Anyone who scans this joins your network. Treat it like a password — don't screenshot or share it.</p>`
+    <p class="warn">Anyone who has this QR or join code has your network key. Treat it like a password.</p>
+    <details class="code"><summary>No camera? Use the join code</summary>
+      <p class="sub">On a computer: Settings, Network, <b>Join code</b>. On a container: paste it on the setup page, or set it as <code>APGO_JOIN</code>.</p>
+      <textarea id="joincode" readonly rows="5" onclick="this.select()">` + code + `</textarea>
+      <button type="button" onclick="var t=document.getElementById('joincode'),b=this;t.select();(navigator.clipboard?navigator.clipboard.writeText(t.value):Promise.reject()).catch(function(){document.execCommand('copy')}).then(function(){b.textContent='Copied'})">Copy join code</button>
+    </details>`
 	} else {
 		body = `<p class="msg">` + msg + `</p>`
 	}
@@ -179,6 +155,9 @@ func qrPage(dataURI, network, security, msg string) string {
   .qr{background:#fff;border-radius:12px;padding:12px;width:300px;height:300px;image-rendering:pixelated}
   .net{margin:14px 0 4px;font-size:14px}.warn{color:#e6b400;font-size:12px;margin:8px 0 0}
   .msg{color:#e6b400;font-size:14px}.sec{color:var(--muted);font-size:12px;margin:6px 0 0}
+  details.code{margin-top:18px;text-align:left;border-top:1px solid var(--line);padding-top:14px}details.code summary{cursor:pointer;font-size:14px;font-weight:600}
+  details.code textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px;font:12px/1.4 ui-monospace,Menlo,monospace;word-break:break-all}
+  details.code button{width:100%;margin-top:8px;padding:10px;border:0;border-radius:10px;background:var(--accent);color:var(--bg);font-weight:600;cursor:pointer}
   a.back{display:inline-block;margin-top:18px;color:var(--muted);font-size:13px;text-decoration:none;border:1px solid var(--line);padding:9px 16px;border-radius:10px}
 </style></head><body>
   <div class="card">
@@ -204,6 +183,6 @@ func joinSecurityNote(jp joinPayload) string {
 	case jp.AdminKeyFP != "":
 		return "Admin key pinned (" + fp + "). Zero trust is off on this network; devices that join switch to it on their own when the network does."
 	default:
-		return "This network has no admin key yet, so a device that scans this trusts the first admin key a peer offers. Set one up before using zero trust."
+		return "This network has no admin key yet. Create it first (Admin key page): devices that join before then trust no admin until someone confirms the key on each of them."
 	}
 }
