@@ -820,8 +820,8 @@ async function loadInfo(){
     // out, hole punching does the rest, and everything works. Showing this
     // there told people to open a firewall port they do not need — noise,
     // and wrong. If advertise_port is unset, stay quiet.
-    const sym = (j.nat_type || "").toLowerCase().includes("symmetric") ||
-                (j.nat || "").toLowerCase().includes("symmetric");
+    // nat_type is the text; j.nat is an object of details (see natSummary).
+    const sym = String(j.nat_type || "").toLowerCase().includes("symmetric");
     // ABSENT vs EMPTY. my_candidates is a newer client field: an older client
     // simply omits it. Treating "missing" as "empty" made this banner assert
     // that STUN had failed while the SAME response carried a valid public_ip —
@@ -1759,7 +1759,7 @@ async function tick(){
     document.getElementById("status").textContent = "updated " + new Date().toLocaleTimeString();
     document.getElementById("status").classList.remove("stale");
   }catch(err){
-    document.getElementById("status").textContent = "connection error — retrying";
+    document.getElementById("status").textContent = "could not update — retrying (" + ((err && err.message) || err) + ")";
     document.getElementById("status").classList.add("stale");
   }
 }

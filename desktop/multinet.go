@@ -144,6 +144,9 @@ func ctlDoOn(socket, method, path string, body []byte) (int, []byte, error) {
 	cl := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
+			// The client is made per call, so a kept-alive connection could never
+			// be reused and stayed open on both ends for good.
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 			},

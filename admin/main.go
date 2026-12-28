@@ -254,6 +254,9 @@ func ctlClient() *http.Client {
 	return &http.Client{
 		Timeout: 6 * time.Second,
 		Transport: &http.Transport{
+			// The client is made per call, so a kept-alive connection could never
+			// be reused and stayed open on both ends for good.
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", controlSocket)
 			},

@@ -14,7 +14,7 @@ import (
 // derivation independently so a change to either copy fails loudly here.
 func TestRelayGroupKeyMatchesDesktopDHTKey(t *testing.T) {
 	psk := []byte("a-test-preshared-key")
-	name := "example.com"
+	name := "example-81ty5e5s-clean"
 
 	m := hmac.New(sha1.New, psk)
 	m.Write([]byte("apgo-dht-v1|"))

@@ -1148,6 +1148,7 @@ func anotherClientIsLive(socketPath string) bool {
 		return false
 	}
 	tr := &http.Transport{
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", socketPath)
@@ -2293,7 +2294,9 @@ func startControlServer(socketPath string) {
 		})
 	})
 
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	// IdleTimeout: older panels never close their connections, and polled every
+	// 3s they piled up by the thousand.
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
 	log.Printf("[control] admin control socket listening at %s", socketPath)
 	if err := srv.Serve(ln); err != nil {
 		log.Printf("[control] server stopped: %v", err)
