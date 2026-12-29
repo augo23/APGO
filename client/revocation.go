@@ -107,6 +107,7 @@ func loadAdminPublicKey() {
 			}
 		}
 	}
+	importAdminPubIntoTrustDir()
 	if adminKeyPinned() == "" && !adminKeySet() {
 		if adminTOFUAllowed() {
 			log.Printf("[revocation] WARNING: ADMIN_TOFU=1, no admin key and no admin_key_fp pin — this node will trust the FIRST admin key a peer offers.")
@@ -114,6 +115,28 @@ func loadAdminPublicKey() {
 			log.Printf("[revocation] no admin key yet. A key a peer offers must be confirmed on this node first; joining with a join code or QR sets it up front.")
 		}
 	}
+}
+
+// importAdminPubIntoTrustDir carries the admin key this node learned before it
+// had a trust directory into the new directory. The old copy is in a place the
+// user can write to, so it counts only if it is the pinned key. Without this,
+// the first node of a network (nobody else can send it the key) would start its
+// first zero-trust connection with no admin key at all.
+func importAdminPubIntoTrustDir() {
+	if ztTrustDir() == "" || adminKeySet() || adminPubMirror == "" {
+		return
+	}
+	pin := adminKeyPinned()
+	data, err := readPlainStateFile(adminPubMirror)
+	if err != nil || pin == "" || pin == adminKeyPinInvalid {
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+	if err != nil || !adminPubValid(raw) || adminKeyFingerprint(raw) != pin {
+		return
+	}
+	setAdminPub(raw, true)
+	log.Printf("[trust] admin key %s carried over into the trust directory (it matches the pin)", pin)
 }
 
 // setAdminPub sets the trusted admin key, optionally persisting it to disk.

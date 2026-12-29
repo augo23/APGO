@@ -38,6 +38,9 @@ func ztCtl(method, path string, body []byte) (int, []byte, error) { return ctlDo
 
 func ztBackLink() string { return "/settings#network" }
 
+// ztKeyLink is the page where the network admin password is created.
+func ztKeyLink() string { return "/settings#admin" }
+
 // ctlOn calls the control API of the client on sock.
 func ctlOn(sock, method, path string, body []byte) (int, []byte, error) {
 	return ctlDoOn(sock, method, path, body)

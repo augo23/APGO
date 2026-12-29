@@ -278,7 +278,7 @@ func handleRoster(payload []byte, sender [32]byte) {
 }
 
 // connectRosterNodes fires coordinated-connect signaling at every roster node
-// we have no direct established session to. The roster makes such nodes
+// we have no direct established session to, or only a poor one (betterpath.go). The roster makes such nodes
 // VISIBLE; this makes them DIRECT: the 'C' frame is relayed to the target,
 // which punches back at our candidate endpoints (including our LAN address),
 // so two devices on the same Wi-Fi — or two containers on the same host —
@@ -291,29 +291,14 @@ func connectRosterNodes() {
 	if cands == "" || myOverlayIP() == "" {
 		return
 	}
-	direct := map[string]bool{}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
-		s := GlobalSessions.GetByAddr(addr)
-		if s == nil || !s.Established() {
-			continue
-		}
-		// Only a PROVEN-LIVE session counts as "already direct". An
-		// established session with a dead return path used to land in this
-		// map and suppress the punch signaling for its whole 45s stale
-		// window — the one mechanism that could have rebuilt the route was
-		// held off by the corpse of the route it would have replaced.
-		// Letting the punch fire alongside a dead session is harmless: if
-		// the session is actually fine, the peer just ignores a redundant
-		// punch-ack (throttled to one per 15s by shouldTryConnect anyway).
-		if !GlobalSessions.RouteIsLive(addr) {
-			continue
-		}
-		if ip := peerOverlayIPByPub(s.peerStatic); ip != "" {
-			direct[ip] = true
-		}
-	}
+	noteOwnAddresses(cands)
+	routes, now := bestLiveRoutes(), time.Now()
 	for _, e := range rosterSnapshot() {
-		if e.IP == myOverlayIP() || direct[e.IP] || isOverlayIPRevoked(e.IP) {
+		if e.IP == myOverlayIP() || isOverlayIPRevoked(e.IP) {
+			continue
+		}
+		// A live path ends the search only when it is a good one.
+		if r := routes[e.IP]; r != nil && !betterPathDue(e.IP, r, now) {
 			continue
 		}
 		if !shouldTryConnect(e.IP) {

@@ -72,6 +72,7 @@ func refreshRoutes(source string) {
 	if GlobalSessions != nil {
 		GlobalSessions.ResetBackoff()
 	}
+	resetBetterPath()
 	select {
 	case natReprobe <- struct{}{}:
 	default:

@@ -195,9 +195,21 @@ struct OverlayConfig: Codable, Equatable {
         networkName.isEmpty ? "New network" : networkName
     }
 
+    /// loadAll without holding up the caller: the Keychain answers from another
+    /// process, once per network.
+    static func loadInBackground() async -> [OverlayConfig] {
+        await Task.detached(priority: .userInitiated) { loadAll() }.value
+    }
+
+    /// Guards unreadableIDs and keychainHolds, and keeps a load and a save
+    /// apart. Recursive: loadAll saves what it migrated.
+    private static let storeLock = NSRecursiveLock()
+
     /// Load all saved network profiles (never empty — creates/migrates one),
     /// with their secrets filled in from the Keychain.
     static func loadAll() -> [OverlayConfig] {
+        storeLock.lock()
+        defer { storeLock.unlock() }
         var list: [OverlayConfig]
         if let data = UserDefaults.standard.data(forKey: listKey),
            let decoded = try? JSONDecoder().decode([OverlayConfig].self, from: data),
@@ -228,10 +240,13 @@ struct OverlayConfig: Codable, Equatable {
             switch SecretStore.read(service: SecretStore.profileService, account: list[i].id!) {
             case .found(let s):
                 list[i].secrets = s
+                keychainHolds[list[i].id!] = s
                 unreadableIDs.remove(list[i].id!)
             case .notFound:
+                keychainHolds[list[i].id!] = OverlaySecrets()
                 unreadableIDs.remove(list[i].id!)
             case .failed:
+                keychainHolds[list[i].id!] = nil
                 unreadableIDs.insert(list[i].id!)
             }
         }
@@ -244,6 +259,11 @@ struct OverlayConfig: Codable, Equatable {
     /// take the blank for "cleared" and delete the item.
     private static var unreadableIDs = Set<String>()
 
+    /// What each profile's Keychain item is known to hold (empty = no item).
+    /// Only this app writes them, so saveAll, which runs on every keystroke in
+    /// Settings, need not ask the Keychain about a key that did not change.
+    private static var keychainHolds: [String: OverlaySecrets] = [:]
+
     /// The secret fields, as one value.
     var secrets: OverlaySecrets {
         get { OverlaySecrets(psk: psk, rendezvousAuth: rendezvousAuth ?? "") }
@@ -255,6 +275,8 @@ struct OverlayConfig: Codable, Equatable {
 
     /// Persist all profiles: secrets to the Keychain, the rest to UserDefaults.
     static func saveAll(_ list: [OverlayConfig]) {
+        storeLock.lock()
+        defer { storeLock.unlock() }
         var stored = list
         var keep = Set<String>()
         for i in stored.indices {
@@ -267,6 +289,8 @@ struct OverlayConfig: Codable, Equatable {
             var safe: Bool
             if s.isEmpty && unreadableIDs.contains(id) {
                 safe = true   // unknown, not cleared: leave the item alone
+            } else if keychainHolds[id] == s {
+                safe = true
             } else {
                 switch SecretStore.read(service: SecretStore.profileService, account: id) {
                 case .found(let old) where old == s:
@@ -280,6 +304,7 @@ struct OverlayConfig: Codable, Equatable {
                     safe = s.isEmpty || SecretStore.write(s, service: SecretStore.profileService, account: id)
                     if safe { unreadableIDs.remove(id) }
                 }
+                keychainHolds[id] = safe ? s : nil
             }
             // Blank the secrets in the UserDefaults copy only once the
             // Keychain holds them: losing the network key to a failed write
@@ -295,10 +320,15 @@ struct OverlayConfig: Codable, Equatable {
         // Items of deleted profiles. Skipped while any item was unreadable:
         // listing would likely fail the same way, and a partial list must not
         // look like "everything else is orphaned".
-        if unreadableIDs.isEmpty {
+        if unreadableIDs.isEmpty && keep != sweptFor {
             SecretStore.deleteAll(service: SecretStore.profileService, except: keep)
+            sweptFor = keep
+            keychainHolds = keychainHolds.filter { keep.contains($0.key) }
         }
     }
+
+    /// The profiles the last clean-up in saveAll was made for.
+    private static var sweptFor: Set<String>?
 
     /// Selected profile index (clamped by the caller against the list count).
     static func loadSelectedIndex() -> Int {
@@ -307,21 +337,6 @@ struct OverlayConfig: Codable, Equatable {
 
     static func saveSelectedIndex(_ i: Int) {
         UserDefaults.standard.set(i, forKey: selectedKey)
-    }
-
-    /// Load the selected config (legacy single-config API, kept for callers).
-    static func load() -> OverlayConfig {
-        let all = loadAll()
-        let i = min(max(0, loadSelectedIndex()), all.count - 1)
-        return all[i]
-    }
-
-    /// Persist the current config into its slot in the profile list.
-    func save() {
-        var all = Self.loadAll()
-        let i = min(max(0, Self.loadSelectedIndex()), all.count - 1)
-        all[i] = self
-        Self.saveAll(all)
     }
 
     /// Network address (no host bits) for routing, e.g. "10.22.55.0".

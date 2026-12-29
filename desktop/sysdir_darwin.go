@@ -29,12 +29,12 @@ import (
 
 const sysDirPath = "/Library/Application Support/APGO"
 
-func sysDir() string          { return sysDirPath }
-func sysBinDir() string       { return filepath.Join(sysDir(), "bin") }
+func sysDir() string               { return sysDirPath }
+func sysBinDir() string            { return filepath.Join(sysDir(), "bin") }
 func defaultControlSocket() string { return filepath.Join(sysDir(), "control.sock") }
-func logPath() string         { return filepath.Join(sysDir(), "overlay-client.log") }
-func pidPath() string         { return filepath.Join(sysDir(), "client.pid") }
-func installedClient() string { return filepath.Join(sysBinDir(), clientExeName) }
+func logPath() string              { return filepath.Join(sysDir(), "overlay-client.log") }
+func pidPath() string              { return filepath.Join(sysDir(), "client.pid") }
+func installedClient() string      { return filepath.Join(sysBinDir(), clientExeName) }
 
 // socketOwnerEnv tells the root client which user may use the control socket.
 // It chowns the socket to this uid:gid instead of to the directory's owner
@@ -60,17 +60,11 @@ func prepareSysDirScript() string {
 		d, bin, dst, tmp, q(clientBinary()), q(logPath()), q(pidPath()), os.Getuid(), os.Getgid())
 }
 
-// trustDirScript returns a root shell fragment that creates the trust
-// directory (root-owned, not writable by anyone else) and writes the admin-key
-// pin into it if it has none. pin has already been validated against pinRE, so
-// it contains nothing the shell could interpret.
-func trustDirScript(pin string) string {
-	t := q(trustDirPath())
-	f := q(filepath.Join(trustDirPath(), "admin_key_fp"))
-	tmp := q(filepath.Join(trustDirPath(), "admin_key_fp.new"))
+// trustBaseScript returns a root shell fragment that creates the folder for the
+// trust directories (trustdir.go): owned by root, writable by nobody else.
+func trustBaseScript() string {
 	return fmt.Sprintf(
 		"if [ -L %[1]s ] || { [ -e %[1]s ] && [ ! -d %[1]s ]; }; then rm -f %[1]s; fi; "+
-			"mkdir -p %[1]s && chown root:wheel %[1]s && chmod 755 %[1]s; "+
-			"if [ ! -s %[2]s ]; then rm -f %[3]s; printf '%%s\\n' %[4]s > %[3]s && chown root:wheel %[3]s && chmod 644 %[3]s && mv -f %[3]s %[2]s; fi; ",
-		t, f, tmp, q(pin))
+			"mkdir -p %[1]s && chown root:wheel %[1]s && chmod 755 %[1]s; ",
+		q(trustBasePath()))
 }

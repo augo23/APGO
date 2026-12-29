@@ -62,16 +62,18 @@ func handleAdminApprove(w http.ResponseWriter, r *http.Request) {
 		pushAdminPubKey(pub)
 	}
 	recBytes, _ := json.Marshal(rec)
-	proxyCtlOn(w, sock, "POST", "/api/approve-signed", recBytes)
+	code, resp, err := ctlDoOn(sock, "POST", "/api/approve-signed", recBytes)
 	// The key is unlocked now: migrate this network's older, unbound
 	// approvals so they can no longer be replayed elsewhere.
 	go resignUnboundApprovals(req.Password, sock, netTag)
 	// Zero trust: an approval admits nobody by itself; certify the device too.
-	if req.Action == "approve" && (req.Net == "" || req.Net == "main") {
+	if err == nil && code == http.StatusOK && req.Action == "approve" && (req.Net == "" || req.Net == "main") {
 		if msg := ztCertifyApproved(req.Password, req.PubKey); msg != "" {
 			log.Printf("[zt] device %s: %s", req.PubKey, msg)
+			resp, _ = json.Marshal(map[string]any{"ok": true, "message": msg})
 		}
 	}
+	writeCtlReply(w, code, resp, err)
 }
 
 func handleAdminNetwork(w http.ResponseWriter, r *http.Request) {
@@ -538,7 +540,9 @@ func handleAdminNodeConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recBytes, _ := json.Marshal(rec)
-	proxyCtl(w, "POST", "/api/node-config", recBytes)
+	if proxyCtl(w, "POST", "/api/node-config", recBytes) {
+		ztFollowExit(req.Password, req.PubKey, req.ExitNode) // zero trust: the certificate has to allow it
+	}
 }
 
 // handleAPINodeConfigGet proxies the read side through to the local client.

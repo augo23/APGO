@@ -447,6 +447,12 @@ func dhtHandlePacket(data []byte, raddr *net.UDPAddr) {
 		if !ok {
 			return
 		}
+		// Not through a machine that lends us an address of its own: the node
+		// behind it would store that as an address of this network
+		// (forwarder.go). Unanswered, it leaves the table.
+		if ip, _ := bdictStr(msg, "ip"); dhtReplyForwarded(ip) {
+			return
+		}
 		if idStr, ok := bdictStr(r, "id"); ok && len(idStr) == 20 {
 			var id [20]byte
 			copy(id[:], idStr)

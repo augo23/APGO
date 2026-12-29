@@ -155,8 +155,6 @@ func genAdminKey(password string) (string, error) {
 	if len(password) < minAdminPasswordLen {
 		return "", fmt.Errorf("password must be at least %d characters", minAdminPasswordLen)
 	}
-	// Post-quantum admin key: a random seed, from which the ML-DSA-65 keypair is
-	// derived deterministically. Only the 32-byte seed is encrypted at rest.
 	// The key is bound to the network the local client is on (see
 	// adminkeybind.go), so that network must be known, and another
 	// network's key file must not be overwritten.
@@ -166,35 +164,10 @@ func genAdminKey(password string) (string, error) {
 	if err := moveAsideForeignAdminKey(); err != nil {
 		return "", err
 	}
-	seed := make([]byte, adminSignSeedSize())
-	if _, err := rand.Read(seed); err != nil {
-		return "", err
-	}
-	pubBytes, err := adminPubFromSeed(seed)
+	akf, err := makeAdminKey(password)
 	if err != nil {
 		return "", err
 	}
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		return "", err
-	}
-	dk := pbkdf2SHA256([]byte(password), salt, pbkdfIter, 32)
-	nonce, sealed, err := aesgcmSeal(dk, seed)
-	if err != nil {
-		zero(seed)
-		return "", err
-	}
-	akf := adminKeyFile{
-		Version:   1,
-		PublicKey: base64.StdEncoding.EncodeToString(pubBytes),
-		Salt:      base64.StdEncoding.EncodeToString(salt),
-		Iter:      pbkdfIter,
-		Nonce:     base64.StdEncoding.EncodeToString(nonce),
-		Sealed:    base64.StdEncoding.EncodeToString(sealed),
-		Epoch:     time.Now().UnixNano(),
-	}
-	signSealedBlob(&akf, seed)
-	zero(seed)
 	if err := saveAdminKeyFile(akf); err != nil {
 		return "", err
 	}

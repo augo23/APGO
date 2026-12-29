@@ -101,11 +101,11 @@ struct SettingsView: View {
                         get: { appLock.enabled },
                         set: { on in Task { await appLock.setEnabled(on) } }
                     )) {
-                        Label("Require \(AppLock.biometryLabel)", systemImage: AppLock.biometrySymbol)
+                        Label("Require \(appLock.biometry.label)", systemImage: appLock.biometry.symbol)
                     }
-                    .disabled(!AppLock.available)
-                    Text(AppLock.available
-                         ? "Locks the app (settings, PSK, and peer list) behind \(AppLock.biometryLabel) when you leave it. The VPN itself keeps running while locked."
+                    .disabled(!appLock.biometry.available)
+                    Text(appLock.biometry.available
+                         ? "Locks the app (settings, PSK, and peer list) behind \(appLock.biometry.label) when you leave it. The VPN itself keeps running while locked."
                          : "Set up Face ID, Touch ID, or a passcode on this device to use the app lock.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }

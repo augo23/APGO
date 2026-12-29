@@ -123,7 +123,8 @@ func forgetRecordsSent(pub [32]byte) {
 
 // sendRecord sends one signed record to a peer unless it is known to have it.
 func sendRecord(addr *net.UDPAddr, s *session, frame []byte) {
-	if s != nil && frame != nil && recordDue(s.peerStatic, frame) {
+	// Withheld ones (ztcore.go) must not count as sent.
+	if s != nil && frame != nil && ztMayTell(frame, s.peerStatic) && recordDue(s.peerStatic, frame) {
 		_ = sendPacket(GlobalConn, addr, s, frame)
 	}
 }
@@ -164,6 +165,29 @@ func requestRecords() {
 		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() {
 			_ = sendPacket(GlobalConn, a, s, buildQuietFrame(quietNeed, 0))
 		}
+	}
+}
+
+// requestRecordsFrom is requestRecords for one peer.
+func requestRecordsFrom(pub [32]byte) {
+	if GlobalSessions == nil || GlobalConn == nil {
+		return
+	}
+	for _, a := range GlobalSessions.EstablishedAddrs() {
+		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() && s.peerStatic == pub {
+			_ = sendPacket(GlobalConn, a, s, buildQuietFrame(quietNeed, 0))
+			return
+		}
+	}
+}
+
+// requestMissingCert runs with the periodic refresh. A device that is cut off
+// because its own certificate never arrived asks for it, instead of waiting for
+// a repeat that may be hours away. Peers that know it is admitted answer;
+// the others ignore it, so a device still waiting for approval costs nothing.
+func requestMissingCert() {
+	if ztActive() && !ztCertValid(gKP.pub) {
+		requestRecords()
 	}
 }
 

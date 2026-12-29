@@ -58,7 +58,7 @@ func doConnect() {
 		notify("Connect failed: " + err.Error())
 		return
 	}
-	script := prepareSysDirPS() + trustDirPS(c) + writeSysFilePS(connectLauncherPath(), bat) +
+	script := prepareSysDirPS() + trustBasePS() + writeSysFilePS(connectLauncherPath(), bat) +
 		"Start-Process -FilePath " + psQuote(system32("cmd.exe")) + " -ArgumentList '/c', ('\"' + " + psQuote(connectLauncherPath()) + " + '\"') -WindowStyle Hidden\n"
 	if bootStartEnabled() {
 		// Migrate a boot task left by an older version (it ran a batch in the
@@ -143,13 +143,10 @@ func clientLaunchBatch(c mConfig) (string, error) {
 		{"APGO_NETWORKS_DIR", networksStateDir()},
 		{"NODE_CONFIG_FILE", nodeConfigPath()},
 		{"NODE_SETTINGS_IN_CONFIG", "1"},
+		{"APGO_TRUST_BASE", trustBasePath()}, // trustdir.go
 	}
 	if c.AdminPublicKey != "" {
 		vars = append(vars, [2]string{"ADMIN_PUBLIC_KEY", c.AdminPublicKey})
-	}
-	// Zero trust: run with the protected trust directory (trustdir.go).
-	if _, ok := trustEnrollment(c); ok {
-		vars = append(vars, [2]string{"APGO_TRUST_DIR", trustDirPath()})
 	}
 	var b strings.Builder
 	b.WriteString("@echo off\r\n")
@@ -201,19 +198,11 @@ func prepareSysDirPS() string {
 		"if (-not (Test-Path -LiteralPath " + psQuote(installedClient()) + ")) { throw 'overlay-client.exe not found next to APGO.exe' }\n"
 }
 
-// trustDirPS returns elevated PowerShell that creates the trust directory
-// (it inherits the system dir's SYSTEM/Administrators-only write ACL) and
-// writes the admin-key pin if it has none. Run after prepareSysDirPS.
-func trustDirPS(c mConfig) string {
-	pin, ok := trustEnrollment(c)
-	if !ok {
-		return ""
-	}
-	t := trustDirPath()
-	f := filepath.Join(t, "admin_key_fp")
-	return "New-Item -ItemType Directory -Force -Path " + psQuote(t) + " | Out-Null\n" +
-		"if (-not (Test-Path -LiteralPath " + psQuote(f) + ") -or (Get-Item -LiteralPath " + psQuote(f) + ").Length -eq 0) {\n  " +
-		writeSysFilePS(f, pin+"\n") + "}\n"
+// trustBasePS returns elevated PowerShell that creates the folder for the trust
+// directories (trustdir.go). It inherits the system dir's ACL, which only
+// SYSTEM and Administrators can write to. Run after prepareSysDirPS.
+func trustBasePS() string {
+	return "New-Item -ItemType Directory -Force -Path " + psQuote(trustBasePath()) + " | Out-Null\n"
 }
 
 // writeSysFilePS writes content to path from INSIDE the elevated script. The

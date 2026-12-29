@@ -357,6 +357,11 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 		"SEALED_ADMIN_KEY_FILE": true, "ADMIN_PUBKEY_FILE": true, "NETSHARES_FILE": true,
 		"SETUP_FILE": true, "APGO_NETWORKS_DIR": true, "APGO_JOIN": true,
 		"NODE_CONFIG_FILE": true,
+		// Zero trust is a property of ONE network. Inherited, these made a
+		// guest network share and overwrite the main network's certificates,
+		// and refuse every guest for lacking one. The pin the trust directory
+		// holds reaches the child as ADMIN_KEY_FP below.
+		"ZERO_TRUST": true, "ZT_STATE_FILE": true, "APGO_TRUST_DIR": true, "APGO_TRUST_BASE": true,
 	}
 	var env []string
 	for _, kv := range os.Environ() {
@@ -380,6 +385,7 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 		"SEALED_ADMIN_KEY_FILE="+filepath.Join(dir, "sealed-admin.json"),
 		"ADMIN_PUBKEY_FILE="+filepath.Join(dir, "admin.pub"),
 		"SETUP_FILE="+filepath.Join(dir, "setup.json"),
+		"ZT_STATE_FILE="+filepath.Join(dir, "zt-state.json"),
 	)
 	if sock := childControlSocket(id); sock != "" {
 		env = append(env, "CONTROL_SOCKET="+sock)
@@ -387,8 +393,8 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 	// The same admin key governs secondary networks (see below), so the
 	// child inherits this node's admin-key pin even when it came from the
 	// config file rather than the environment.
-	if pin := adminKeyPinned(); pin != "" && os.Getenv("ADMIN_KEY_FP") == "" {
-		env = append(env, "ADMIN_KEY_FP="+pin)
+	if pin := adminKeyPinned(); pin != "" && (os.Getenv("ADMIN_KEY_FP") == "" || ztTrustDir() != "") {
+		env = append(env, "ADMIN_KEY_FP="+pin) // the last one given counts
 	}
 	cmd.Env = env
 

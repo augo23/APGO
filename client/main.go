@@ -1302,6 +1302,7 @@ func stunQueryOnSocket(conn *net.UDPConn, stunServer string, timeout time.Durati
 
 	select {
 	case reflexive := <-resultCh:
+		noteOwnPublicEndpoint(reflexive)
 		return reflexive, nil
 	case <-time.After(timeout):
 		return "", fmt.Errorf("stun timeout to %s", stunServer)
@@ -1823,6 +1824,7 @@ func punchCandidates(peerOverlayIP, candidateList string, kp keypair, psk []byte
 	// a phone that joins Wi-Fi is promoted within the minute.
 	punchDirect := true
 	if peerOverlayIP != "" {
+		rememberCandidates(peerOverlayIP, candidateList)
 		punchDirect = noteConnectCandidates(peerOverlayIP, candidateList)
 		if !punchDirect && !shouldProbeDirect(peerOverlayIP) {
 			return
@@ -2273,7 +2275,10 @@ type keypair struct{ priv, pub [32]byte }
 
 func loadOrCreateKey(path string) (keypair, error) {
 	var kp keypair
-	if _, err := os.Stat(path); err == nil {
+	// An empty file is a creation that was cut short. It holds no identity, so
+	// nothing is lost by starting over; refusing it left the node unable to
+	// start at all.
+	if fi, err := os.Stat(path); err == nil && fi.Size() > 0 {
 		b, err := readStateFile(path)
 		if err != nil {
 			return kp, err
@@ -2301,7 +2306,11 @@ func loadOrCreateKey(path string) (keypair, error) {
 		if _, err := io.ReadFull(crand.Reader, kp.priv[:]); err != nil {
 			return kp, err
 		}
-		if err := writeFileNoFollow(path, kp.priv[:], 0600); err != nil {
+		// Whole or not at all: this file is who the device is.
+		if err := writeFileNoFollow(path+".tmp", kp.priv[:], 0600); err != nil {
+			return kp, err
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
 			return kp, err
 		}
 		log.Printf("Generated new X25519 key at %s", path)
@@ -2685,6 +2694,10 @@ func decompressAndUnframe(data []byte) ([]byte, error) {
 // nonce lets the receiver decrypt out-of-order and lossy UDP streams: both
 // sides no longer depend on counting packets in lockstep.
 func sendPacket(conn *net.UDPConn, addr *net.UDPAddr, s *session, payload []byte) error {
+	// An IPv4 packet never starts with 'O', so this costs data packets nothing.
+	if len(payload) > 0 && payload[0] == ctlMagic[0] && s != nil && !ztMayTell(payload, s.peerStatic) {
+		return nil
+	}
 	// Post-quantum: once the ML-KEM layer is established for this peer, wrap EVERY
 	// frame in the ML-KEM AEAD — data, relayed packets, exit traffic, and the
 	// control frames that gossip the admin key — so nothing on a direct session is
@@ -2976,6 +2989,7 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 		// Zero-trust record: delegation, device certificate, mode, or access
 		// rules — verified against the admin key, newest wins, re-flooded.
 		handleZTGossip(body[1:])
+		noteZTModeFrom(raddr, body[1:])
 		return
 	case 'P':
 		// Peer seeds the network admin public key (trust-on-first-use). Adopted
@@ -2995,7 +3009,7 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 	case 'N':
 		// Peer announces its friendly name; record it against its static key.
 		if s := GlobalSessions.GetByAddr(raddr); s != nil {
-			setPeerName(s.peerStatic, string(body[1:]))
+			ztNotePeerName(s.peerStatic, string(body[1:]))
 		}
 		return
 	case 'V':
@@ -3061,6 +3075,9 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 	case pqResetFrame:
 		// The peer lost our shared ML-KEM key and asks for a fresh exchange.
 		handlePQResetRequest(raddr)
+		return
+	case pathFrame:
+		handlePathReport(raddr, body[1:]) // forwarder.go
 		return
 	case 'X':
 		// Peer exchange: dial any public peers we're told about.
@@ -3552,7 +3569,7 @@ const (
 // device can't sweep — the hairpin is the ONLY route to a DIRECT session;
 // without it the peer stays relay-only and never appears in the peer list. We
 // then allow one attempt per retry window so a misbehaving router can't churn.
-func allowSameSiteHairpin(key string) bool {
+func allowSameSiteHairpin(key string) (firstTry, ok bool) {
 	now := time.Now()
 	sameSiteMu.Lock()
 	defer sameSiteMu.Unlock()
@@ -3568,13 +3585,13 @@ func allowSameSiteHairpin(key string) bool {
 			}
 		}
 	}
-	first, ok := sameSiteFirstSeen[key]
-	if !ok {
+	first, seen := sameSiteFirstSeen[key]
+	if !seen {
 		sameSiteFirstSeen[key] = now
-		return false
+		return false, false
 	}
 	if now.Sub(first) < sameSiteHairpinGrace {
-		return false
+		return false, false
 	}
 	// Exponential ladder: 1m, 2m, 4m, 8m, then every 10m. Fast enough to
 	// surface a same-site peer within a couple of minutes when a single
@@ -3585,11 +3602,11 @@ func allowSameSiteHairpin(key string) bool {
 		wait = sameSiteHairpinRetryMax
 	}
 	if last, ok := sameSiteLastTry[key]; ok && now.Sub(last) < wait {
-		return false
+		return false, false
 	}
 	sameSiteTries[key]++
 	sameSiteLastTry[key] = now
-	return true
+	return sameSiteTries[key] == 1, true
 }
 
 // connectToPeer is the worker spawned per tracker-discovered candidate.
@@ -3632,10 +3649,19 @@ func connectToPeer(annPeer string, kp keypair, psk []byte) {
 			// do we fall back to a hairpin dial so the peer can still form a
 			// DIRECT session and show up, instead of staying relay-only and
 			// invisible in the peer list.
-			if !allowSameSiteHairpin(addr.String()) {
+			if lanMateReached(addr.String()) {
 				return
 			}
-			log.Printf("[same-site] no LAN path to %s after grace — trying a last-resort hairpin dial", annPeer)
+			first, ok := allowSameSiteHairpin(addr.String())
+			if !ok {
+				return
+			}
+			// Said once. This is mostly an old public address of a device that
+			// is connected over the LAN already, so it is no sign of trouble.
+			if first {
+				log.Printf("[same-site] %s is a public address of a device behind our own internet address, probably one "+
+					"already connected over the LAN: trying it once in a while", annPeer)
+			}
 		}
 	}
 	if GlobalSessions.ShouldSkip(addr) {
@@ -4324,11 +4350,15 @@ func main() {
 		log.Printf("[handshake] quantum-resistant PSK authentication ENABLED (XXpsk0) — all nodes must match")
 	}
 	applyIPBindingConfig(cfg.IPBinding)
-	if cfg.ZeroTrust || envTruthy(os.Getenv("ZERO_TRUST")) {
+	zeroTrustSet := cfg.ZeroTrust || envTruthy(os.Getenv("ZERO_TRUST"))
+	selectTrustDir(cfg.NetworkName, cfg.AdminKeyFP, zeroTrustSet)
+	applyAdminKeyPin(cfg.AdminKeyFP)
+	// After the pin: a trust directory may say "follow the network", and a node
+	// told to require zero trust itself still does.
+	if zeroTrustSet {
 		ztLocalRequired.Store(true)
 		log.Printf("[zt] zero-trust rules required by local configuration")
 	}
-	applyAdminKeyPin(cfg.AdminKeyFP)
 	// Dual-stack IPv6 transport (on by default). Must be set BEFORE udpListener.
 	ipv6Enabled = ipv6FromConfig(cfg.IPv6, os.Getenv("IPV6"))
 	// A panel-set persisted override (NODE_SETTINGS_FILE) is authoritative and
@@ -4346,6 +4376,7 @@ func main() {
 	// Keeps an automatically-budgeted public relay at 80% of this node's
 	// estimated capacity (relayshare.go). Harmless when no relay is running.
 	startRelayShareGovernor()
+	go warnOpenNetwork()
 	if pqEnabled {
 		log.Printf("[pq] hybrid post-quantum layer ENABLED (ML-KEM-768 over classical Noise)")
 	}
@@ -4374,6 +4405,7 @@ func main() {
 		_ = os.Setenv("ZT_STATE_FILE", filepath.Join(filepath.Dir(approvalsFile), "zt-state.json"))
 	}
 	loadZTState()
+	startTrustEnroller(cfg.NetworkName)
 	if rf := os.Getenv("REVOCATIONS_FILE"); rf != "" {
 		revocations.load(rf)
 	}
@@ -5267,7 +5299,10 @@ func main() {
 	for _, p := range cfg.StaticPeers {
 		peer := p
 		addKnownPeer(peer)
-		go connectToPeer(peer, kp, psk)
+		go func() {
+			wantPath(peer) // a name may take a while to look up
+			connectToPeer(peer, kp, psk)
+		}()
 	}
 
 	// Persistent hole-punch retries: without this, a peer discovered while
@@ -5404,6 +5439,9 @@ func main() {
 				if mayReceiveAdminSecrets(s.peerStatic) {
 					sendRecord(addr, s, sealed)
 				}
+				if heavy {
+					sendRecord(addr, s, buildPathReport(addr))
+				}
 				if exitAd != nil {
 					_ = sendPacket(GlobalConn, addr, s, exitAd)
 				}
@@ -5451,6 +5489,7 @@ func main() {
 				// Periodic safety refresh of the signed records (seq-deduped on
 				// receipt); the primary delivery is on-connect + on-change.
 				gossipSignedRecords(refreshTargets())
+				requestMissingCert()
 			}
 		}
 	}()

@@ -83,6 +83,7 @@ func handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 	if err == nil && code == http.StatusOK && req.Action == "approve" && (req.Net == "" || req.Net == "main") {
 		if msg := ztCertifyApproved(req.Password, req.PubKey); msg != "" {
 			log.Printf("[zt] device %s: %s", req.PubKey, msg)
+			resp, _ = json.Marshal(map[string]any{"ok": true, "message": msg})
 		}
 	}
 	proxyJSON(w, code, resp, err)
@@ -1240,6 +1241,9 @@ func handleAPINodeConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	recBytes, _ := json.Marshal(rec)
 	code, resp, err := ctlPost("/api/node-config", recBytes)
+	if err == nil && code == http.StatusOK {
+		ztFollowExit(req.Password, req.PubKey, req.ExitNode) // zero trust: the certificate has to allow it
+	}
 	proxyJSON(w, code, resp, err)
 }
 

@@ -111,10 +111,10 @@ var (
 // where is a short label ("ingress", "relay-in", "egress", …) so the log says
 // which path a peer is being blocked on.
 func admissionOK(pub [32]byte, where string) bool {
+	if ztWarnOnly() && pub != gKP.pub && !ztCertValid(pub) {
+		ztNoteUncertified(pub, where) // approved or not: it will be cut off
+	}
 	if admitted(pub) {
-		if ztWarnOnly() && pub != gKP.pub && !ztCertValid(pub) {
-			ztNoteUncertified(pub, where)
-		}
 		return true
 	}
 	enforcing := admissionEnforced()

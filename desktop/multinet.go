@@ -176,6 +176,11 @@ func ctlDoOn(socket, method, path string, body []byte) (int, []byte, error) {
 
 func proxyCtlOn(w http.ResponseWriter, socket, method, path string, body []byte) {
 	code, resp, err := ctlDoOn(socket, method, path, body)
+	writeCtlReply(w, code, resp, err)
+}
+
+// writeCtlReply passes a network instance's answer on.
+func writeCtlReply(w http.ResponseWriter, code int, resp []byte, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)

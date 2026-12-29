@@ -212,7 +212,7 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 		return
 	}
 	send := func(f []byte) {
-		if f != nil {
+		if f != nil && ztMayTell(f, s.peerStatic) {
 			recordPushed(s.peerStatic, f) // no need to repeat it soon (recordsync.go)
 			_ = sendPacket(GlobalConn, raddr, s, f)
 		}
@@ -220,6 +220,7 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	// The admin PUBLIC key is public; the sealed (password-encrypted) private
 	// key and rotated network configs go only to ADMITTED peers.
 	peerAdmitted := mayReceiveAdminSecrets(s.peerStatic)
+	send(buildPathReport(raddr)) // is there a machine in between? (forwarder.go)
 	send(buildAdminSeed())
 	// Zero-trust records first (delegations before what delegates signed);
 	// an unadmitted peer gets only its own certificate (ztcore.go).

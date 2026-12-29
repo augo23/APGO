@@ -359,6 +359,10 @@ func handleNetworkSetup(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
+	if !clientNeedsSetup() {
+		http.Redirect(w, r, "/", http.StatusSeeOther) // it has a network already
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if r.Method == http.MethodPost {
 		_ = r.ParseForm()
@@ -374,38 +378,76 @@ func handleNetworkSetup(w http.ResponseWriter, r *http.Request) {
 		if p := strings.TrimSpace(r.FormValue("rendezvous_pass")); p != "" {
 			rvAuth += ":" + p
 		}
-		payload, _ := json.Marshal(map[string]any{
-			"network_name":  strings.TrimSpace(r.FormValue("network_name")),
-			"psk":           strings.TrimSpace(r.FormValue("psk")),
+		setup := map[string]any{
 			"overlay_cidr":  strings.TrimSpace(r.FormValue("overlay_cidr")),
 			"friendly_name": strings.TrimSpace(r.FormValue("friendly_name")),
 			"address":       strings.TrimSpace(r.FormValue("address")),
-			"post_quantum":  r.FormValue("post_quantum") == "on",
-			"join_code":     strings.TrimSpace(r.FormValue("join_code")),
+			"post_quantum":  true,
 
 			"rendezvous_servers": servers,
 			"rendezvous_auth":    rvAuth,
-		})
+		}
+		fail := func(msg string) { fmt.Fprint(w, networkSetupPage("Setup failed: "+msg)) }
+		next, what := "/", "Returning to the dashboard…"
+		var created newNetwork
+		action := r.FormValue("net_action")
+		switch action {
+		case "create":
+			// The admin key first, so that the node is closed from its first
+			// packet (securestart.go).
+			var err error
+			created, err = createNetwork(r.FormValue("new_network_name"), r.FormValue("new_admin_password"), r.FormValue("new_admin_password_confirm"))
+			if err != nil {
+				fail(err.Error())
+				return
+			}
+			setup["network_name"], setup["psk"] = created.Name, created.PSK
+			setup["admin_key_fp"], setup["zero_trust"] = created.adminFP(), true
+			what = "It lets nobody in until you approve them. It is ready in about a minute; then add devices with <b>Join QR</b> on the dashboard."
+		case "join":
+			code := strings.TrimSpace(r.FormValue("join_code"))
+			if code == "" {
+				fail("paste the join code, or choose another way to get a network")
+				return
+			}
+			setup["join_code"] = code
+			what = "Now approve this node on a panel that manages the network."
+		case "manual":
+			fp := strings.TrimSpace(r.FormValue("admin_key_fp"))
+			setup["network_name"], setup["psk"] = strings.TrimSpace(r.FormValue("network_name")), strings.TrimSpace(r.FormValue("psk"))
+			setup["admin_key_fp"] = fp
+			if fmt.Sprint(setup["psk"]) == "" {
+				fail("enter the network's key. To make a new network, choose Create a new network")
+				return
+			}
+			if fp == "" {
+				// Which admin to trust is a person's decision, on that page.
+				next, what = "/adminkey", "Next: the network's admin key…"
+			}
+		default:
+			fail("choose how this node gets its network")
+			return
+		}
+		payload, _ := json.Marshal(setup)
 		code, body, err := ctlPost("/api/setup", payload)
 		if err != nil || code != 200 {
+			if action == "create" {
+				created.discard()
+			}
 			msg := "the client isn't reachable"
 			if err == nil {
 				msg = strings.TrimSpace(string(body))
 			}
-			fmt.Fprint(w, networkSetupPage("Setup failed: "+msg))
+			fail(msg)
 			return
 		}
-		// The client persists the config and restarts; move on shortly. Without
-		// a join code this is a new network (which needs its admin key made now,
-		// before other devices join) or one joined by hand (whose admin key
-		// needs confirming). Both happen on the Admin key page.
-		next, what := "/", "Returning to the dashboard…"
-		if strings.TrimSpace(r.FormValue("join_code")) == "" {
-			next, what = "/adminkey", "Next: the network's admin key…"
+		if action == "create" {
+			created.finishWhenConnected(r.FormValue("new_admin_password"))
 		}
-		fmt.Fprint(w, `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="6;url=`+next+`">
+		// The client saves the settings and restarts; move on shortly.
+		fmt.Fprint(w, `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="8;url=`+next+`">
 <body style="background:#000;color:#fff;font:15px/1.6 system-ui;display:flex;height:100vh;margin:0;align-items:center;justify-content:center;text-align:center">
-<div><h2>Network configured ✓</h2><p>The node is restarting to apply it. `+what+`</p></div></body>`)
+<div style="max-width:440px;padding:20px"><h2>Network configured ✓</h2><p>The node is restarting to apply it. `+what+`</p></div></body>`)
 		return
 	}
 	fmt.Fprint(w, networkSetupPage(""))
@@ -433,29 +475,42 @@ func networkSetupPage(msg string) string {
   .msg{color:#e6b400;font-size:13px;text-align:center;margin-top:10px}
   h2{font-size:15px;margin:22px 0 0;padding-top:16px;border-top:1px solid var(--line)}
   textarea{width:100%;padding:10px 12px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;font:12px/1.4 ui-monospace,Menlo,monospace;word-break:break-all}
+  label.way{display:flex;gap:10px;align-items:flex-start;text-transform:none;letter-spacing:0;font-size:15px;color:var(--fg);cursor:pointer}label.way input{width:auto;margin-top:5px}label.way small{color:var(--muted)}
 </style></head><body>
 <form method="POST" autocomplete="off">` + banner + `
   <div class="brand"><img src="/static/logo.svg" alt="APGO"><h1>Set up this node</h1></div>
-  <h2>Join a network</h2>
-  <label for="join_code">Join code</label>
-  <textarea id="join_code" name="join_code" rows="4" spellcheck="false" autocapitalize="off" autofocus placeholder="apgo-join:…"></textarea>
-  <div class="hint">From <b>Join QR</b> on a panel of that network. It brings every setting, including which admin key to trust, so the network fields below are ignored.</div>
-  <button type="submit">Join</button>
+  <label class="way"><input type="radio" name="net_action" value="create" checked> <span>Create a new network<br><small>This is the first device. It lets nobody in until you approve them.</small></span></label>
+  <label class="way"><input type="radio" name="net_action" value="join"> <span>Join a network with a code<br><small>From <b>Join QR</b> on a device that is already in it.</small></span></label>
+  <label class="way"><input type="radio" name="net_action" value="manual"> <span>Join a network by hand<br><small>With its name and key.</small></span></label>
 
-  <h2>Or create a network</h2>
-  <p class="sub" style="text-align:left">Also use this to join by hand, with the same name and key as your other devices. You then confirm the network's admin key on the next page.</p>
-
-  <label for="network_name">Network name</label>
-  <input id="network_name" name="network_name" type="text" spellcheck="false" autocapitalize="off">
-
-  <label for="psk">Pre-shared key</label>
-  <div style="display:flex;gap:8px">
-    <input id="psk" name="psk" type="text" spellcheck="false" autocapitalize="off" placeholder="base64:…  (leave blank to generate one)" style="flex:1">
-    <button type="button" onclick="genPsk()" style="width:auto;margin-top:0;padding:0 16px;background:var(--field);color:var(--fg);border:1px solid var(--line)">Generate</button>
+  <div data-net="create">
+    <label for="new_network_name">Network name</label>
+    <input id="new_network_name" name="new_network_name" type="text" spellcheck="false" autocapitalize="off" placeholder="e.g. home">
+    <label for="new_admin_password">Network admin password (min 12 characters)</label>
+    <input id="new_admin_password" name="new_admin_password" type="password" autocomplete="new-password">
+    <label for="new_admin_password_confirm">Confirm the network admin password</label>
+    <input id="new_admin_password_confirm" name="new_admin_password_confirm" type="password" autocomplete="new-password">
+    <div class="hint">You need it to approve, change and remove devices. It cannot be recovered, and it is not your dashboard login. The network key is generated for you; other devices get everything they need from the join QR.</div>
   </div>
-  <div class="hint">Paste your existing <code>base64:</code> key, click Generate to make one, or leave blank to auto-generate. Use the SAME key on every device.</div>
-  <script>function genPsk(){var b=new Uint8Array(32);crypto.getRandomValues(b);document.getElementById('psk').value='base64:'+btoa(String.fromCharCode.apply(null,b));}</script>
 
+  <div data-net="join">
+    <label for="join_code">Join code</label>
+    <textarea id="join_code" name="join_code" rows="4" spellcheck="false" autocapitalize="off" placeholder="apgo-join:…"></textarea>
+    <div class="hint">It brings every setting, including which admin key to trust.</div>
+  </div>
+
+  <div data-net="manual">
+    <label for="network_name">Network name</label>
+    <input id="network_name" name="network_name" type="text" spellcheck="false" autocapitalize="off">
+    <label for="psk">Pre-shared key</label>
+    <input id="psk" name="psk" type="password" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="base64:…">
+    <div class="hint">The key your other devices use.</div>
+    <label for="admin_key_fp">Admin key fingerprint (recommended)</label>
+    <input id="admin_key_fp" name="admin_key_fp" type="text" spellcheck="false" autocapitalize="off" placeholder="sha256:… (Admin key page of another panel)">
+    <div class="hint">This node then trusts that admin and no other. Without it you confirm the admin key on the next page.</div>
+  </div>
+
+  <div data-net="create manual">
   <label for="overlay_cidr">Overlay subnet (CIDR)</label>
   <input id="overlay_cidr" name="overlay_cidr" type="text" value="10.22.55.0/24" spellcheck="false">
 
@@ -463,14 +518,12 @@ func networkSetupPage(msg string) string {
   <input id="address" name="address" type="text" spellcheck="false" placeholder="blank = auto-assign, or e.g. 10.22.55.5/24">
   <div class="hint">Blank is recommended. Other devices give a manual address to the first device that uses it; assign it from the admin panel to make it permanent.</div>
 
-  <label for="friendly_name">Friendly name (optional)</label>
+  </div>
+
+  <label for="friendly_name">Device name (optional)</label>
   <input id="friendly_name" name="friendly_name" type="text" spellcheck="false">
 
-  <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;margin-top:14px">
-    <input type="checkbox" name="post_quantum" style="width:auto"> Post-quantum encryption (hybrid ML-KEM-768)
-  </label>
-  <div class="hint">Future-proofs against quantum computers. Slightly slower; enable on every device.</div>
-
+  <div data-net="create manual">
   <label for="rendezvous">Rendezvous server URL (optional)</label>
   <input id="rendezvous" name="rendezvous" type="text" spellcheck="false" autocapitalize="off" placeholder="https://rv.example.com">
   <div class="hint">HTTP(S) discovery for networks that block BitTorrent. Leave blank to use trackers. You can add or change this later in Settings.</div>
@@ -491,9 +544,18 @@ func networkSetupPage(msg string) string {
   }
   rvTestWatch(document.getElementById('rvTestBtn'), document.getElementById('rvTestOut'),
     document.getElementById('rendezvous'), [document.getElementById('rendezvous_user'), document.getElementById('rendezvous_pass')]);
+  var ways=[].slice.call(document.querySelectorAll('input[name=net_action]'));
+  function way(){
+    var v=ways.filter(function(w){ return w.checked; })[0].value;
+    [].forEach.call(document.querySelectorAll('[data-net]'), function(d){ d.style.display = d.getAttribute('data-net').split(' ').indexOf(v)>=0 ? '' : 'none'; });
+    document.getElementById('go').textContent = v==='create' ? 'Create network' : 'Join network';
+  }
+  ways.forEach(function(w){ w.addEventListener('change', way); });
+  way();
   </script>
+  </div>
 
-  <button type="submit">Save &amp; connect</button>
+  <button type="submit" id="go">Save &amp; connect</button>
 </form></body></html>`
 }
 
@@ -1051,6 +1113,10 @@ func handleAPIProvision(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nothing to change (provide an address, a name, or both)", http.StatusBadRequest)
 		return
 	}
+	if why := ztRefuseAddress(req.PubKey, req.Address); why != "" {
+		http.Error(w, why, http.StatusConflict)
+		return
+	}
 	rec, err := signProvision(req.Password, req.PubKey, strings.TrimSpace(req.Address), strings.TrimSpace(req.Name))
 	if err == errWrongPassword {
 		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
@@ -1067,6 +1133,9 @@ func handleAPIProvision(w http.ResponseWriter, r *http.Request) {
 	}
 	recBytes, _ := json.Marshal(rec)
 	code, resp, err := ctlPost("/api/provision-signed", recBytes)
+	if err == nil && code == http.StatusOK {
+		ztFollowProvision(req.Password, req.PubKey, req.Address, req.Name)
+	}
 	proxyJSON(w, code, resp, err)
 }
 

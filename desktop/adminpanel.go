@@ -239,7 +239,7 @@ func setupAdminKey() {
 		openAdminKeyPage()
 		return
 	}
-	pw := promptPassword("Set a password for the network admin signing key (min 8 chars):")
+	pw := promptPassword("Set a password for the network admin signing key (min 12 characters):")
 	if pw == "" {
 		return
 	}
@@ -618,6 +618,10 @@ func handleAdminProvision(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nothing to change", http.StatusBadRequest)
 		return
 	}
+	if why := ztRefuseAddress(req.PubKey, req.Address); why != "" {
+		http.Error(w, why, http.StatusConflict)
+		return
+	}
 	rec, err := signProvision(req.Password, req.PubKey, strings.TrimSpace(req.Address), strings.TrimSpace(req.Name))
 	if err == errWrongPassword {
 		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
@@ -633,24 +637,29 @@ func handleAdminProvision(w http.ResponseWriter, r *http.Request) {
 		pushAdminPubKey(pub)
 	}
 	recBytes, _ := json.Marshal(rec)
-	proxyCtl(w, "POST", "/api/provision-signed", recBytes)
+	if proxyCtl(w, "POST", "/api/provision-signed", recBytes) {
+		ztFollowProvision(req.Password, req.PubKey, req.Address, req.Name)
+	}
 }
 
 // --- control socket proxy ------------------------------------------------
 
-func proxyCtl(w http.ResponseWriter, method, path string, body []byte) {
+// proxyCtl passes a request on to the client and its answer back. It reports
+// whether the client accepted it.
+func proxyCtl(w http.ResponseWriter, method, path string, body []byte) bool {
 	code, resp, err := ctlDo(method, path, body)
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`{"error":"client not running"}`))
-		return
+		return false
 	}
 	if code == 0 {
 		code = http.StatusOK
 	}
 	w.WriteHeader(code)
 	_, _ = w.Write(resp)
+	return code == http.StatusOK
 }
 
 func ctlDo(method, path string, body []byte) (int, []byte, error) {

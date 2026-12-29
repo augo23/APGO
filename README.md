@@ -137,7 +137,7 @@ You must also populate `config/trackers.txt` with public trackers (one per line;
 
 ### Add a device: the join code
 
-First create the network's admin key on the first node (dashboard → *Admin key*). Then open *Join QR* there:
+If you created the network in the app or on a container's setup page, it already has its admin password. With `easy-deploy.sh` or environment variables it does not: create it on the first node (dashboard → *Admin key*) **before** you add devices, because until then any device with the PSK gets in. Then open *Join QR* there:
 
 - **Phone:** scan the QR.
 - **Mac or Windows:** copy the *join code* under the QR and paste it into Settings → Network → *Join code*.
@@ -146,7 +146,7 @@ First create the network's admin key on the first node (dashboard → *Admin key
 
 The code holds everything the device needs: network name, PSK, subnet, crypto profile, discovery servers, and the fingerprint of the admin key it may trust. It contains the PSK, so treat it like a password. Joining by hand with just the name and PSK still works, but you then have to confirm the admin key on that device.
 
-On a zero-trust network the device then waits until you approve it on an admin panel.
+On a zero-trust network the device then waits until you approve it on an admin panel. Compare the device code shown there with the one on the device.
 
 ### 2. Reachability — automatic, no VPS, no static IP
 
@@ -374,7 +374,7 @@ Create it once, any of these ways:
 - **macOS/Windows app** — Settings → *Create network admin key*.
 - **CLI** — `echo -n 'your-admin-password' | podman exec -i overlay-admin overlay-admin genkey` (prints the key's fingerprint).
 
-**New networks are zero trust by default.** Creating the key also switches [zero trust](docs/zero-trust.md) on: a device gets in only after you approve it, and other nodes get no copy of the admin key, so back up the machine that made it. Clear the checkbox (or set `ZERO_TRUST_DEFAULT=0` for `genkey`) to opt out. Networks that already have an admin key are not changed. The rest of this section, from the key reaching every node to approval being only a trust marker, describes networks without zero trust.
+**New networks are zero trust by default.** A network created in the app or on the setup page is [zero trust](docs/zero-trust.md) from its first packet, and creating the key on a network that has none switches it on too: a device gets in only after you approve it, and other nodes get no copy of the admin key, so back up the machine that made it. Clear the checkbox (or set `ZERO_TRUST_DEFAULT=0` for `genkey`) to opt out. A network that already has an admin key is not changed until you click **Upgrade this network** on its *Zero trust* page, which certifies the devices you have and [blocks nothing during a trial period](docs/zero-trust.md#upgrading-an-existing-network). The rest of this section, from the key reaching every node to approval being only a trust marker, describes networks without zero trust.
 
 Without zero trust, once it exists, both the public key and the encrypted blob reach every node over the tunnel; a node that joined with a join code accepts them at once, any other asks you to confirm the fingerprint — no need to hand-copy `ADMIN_PUBLIC_KEY` into each node's env (you still can, and an explicit env value always wins).
 

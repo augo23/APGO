@@ -24,6 +24,7 @@ func setMappedEndpoint(ep string) {
 	mappedEndpointMu.Lock()
 	mappedEndpoint = ep
 	mappedEndpointMu.Unlock()
+	noteOwnPublicEndpoint(ep)
 }
 
 // MappedEndpoint returns the router-mapped external ip:port, or "".

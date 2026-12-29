@@ -93,7 +93,7 @@ type SignedACL struct {
 
 var ztSigEnvelope = []byte("OVLYDLG1")
 
-const ztDefaultCertLifetime = 7 * 24 * time.Hour
+const ztDefaultCertLifetime = ztNewNetworkCertDays * 24 * time.Hour
 
 func ztField(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "%", "%25"), "|", "%7C")
@@ -378,6 +378,17 @@ type ztRemote struct {
 	Delegations []ztRemoteDelegation `json:"delegations"`
 	SelfPubKey  string               `json:"self_pubkey"`
 	Drops       uint64               `json:"drops"`
+
+	// LocalRequired: this node enforces zero trust on its own account.
+	LocalRequired bool `json:"local_required"`
+	// Trial lists what this node would have blocked so far (client/ztacl.go).
+	Trial []struct {
+		PubKey string `json:"pubkey"`
+		Why    string `json:"why"`
+		Last   int64  `json:"last"`
+	} `json:"trial"`
+	// ModeHolders are the devices known to hold the current mode.
+	ModeHolders []string `json:"mode_holders"`
 }
 
 func fetchZT() (ztRemote, error) {
@@ -576,6 +587,14 @@ type ztDevice struct {
 	Name      string `json:"name"`
 	Approved  bool   `json:"approved"`
 	Self      bool   `json:"self"`
+	Code      string `json:"code"` // the device code, to compare with what the device shows
+	Exit      bool   `json:"exit"` // acts as an exit now
+	Relayed   bool   `json:"relayed"`
+	// ApprovedAt is when an admin approved it. Under zero trust Approved means
+	// that it has a valid certificate.
+	ApprovedAt int64 `json:"approved_at"`
+	// Claimed is the name a device that is not approved gave itself.
+	Claimed string `json:"claimed_name"`
 }
 
 // listDevices returns this node and every peer it has a session with.
@@ -586,25 +605,24 @@ func listDevices() []ztDevice {
 			PubKey    string `json:"public_key"`
 			OverlayIP string `json:"overlay_ip"`
 			Name      string `json:"friendly_name"`
+			Code      string `json:"device_code"`
+			Exit      bool   `json:"exit_node"`
 		}
 		if json.Unmarshal(body, &m) == nil && m.PubKey != "" {
-			out[m.PubKey] = ztDevice{PubKey: m.PubKey, OverlayIP: m.OverlayIP, Name: m.Name, Approved: true, Self: true}
+			out[m.PubKey] = ztDevice{PubKey: m.PubKey, OverlayIP: m.OverlayIP, Name: m.Name, Approved: true, Self: true,
+				Code: m.Code, Exit: m.Exit}
 		}
 	}
 	if code, body, err := ztCtl("GET", "/api/sessions", nil); err == nil && code == 200 {
-		var ss []struct {
-			PubKey    string `json:"pubkey"`
-			OverlayIP string `json:"overlay_ip"`
-			Name      string `json:"name"`
-			Approved  bool   `json:"approved"`
-		}
+		var ss []ztDevice
 		if json.Unmarshal(body, &ss) == nil {
 			for _, s := range ss {
 				if s.PubKey == "" {
 					continue
 				}
 				if _, have := out[s.PubKey]; !have {
-					out[s.PubKey] = ztDevice{PubKey: s.PubKey, OverlayIP: s.OverlayIP, Name: s.Name, Approved: s.Approved}
+					s.Self = false
+					out[s.PubKey] = s
 				}
 			}
 		}
@@ -654,6 +672,7 @@ func renewCerts(password string) (int, error) {
 // startZTRenewer renews certificates every 10 minutes, but only where that
 // needs no person: a certified delegate key stored unencrypted (the container).
 func startZTRenewer() {
+	startZTCertifier()
 	go func() {
 		t := time.NewTicker(10 * time.Minute)
 		defer t.Stop()
@@ -697,10 +716,12 @@ func handleZTStatus(w http.ResponseWriter, r *http.Request) {
 	if z.ACL != nil {
 		acl = aclText(z.ACL.Rules)
 	}
+	devs := listDevices()
 	ztJSON(w, http.StatusOK, map[string]any{
 		"zt":                 z,
 		"acl_text":           acl,
-		"devices":            listDevices(),
+		"devices":            devs,
+		"summary":            summarizeZT(z, devs, networkTrustedAdminFP() != "" || adminKeyAvailable()),
 		"root_here":          adminKeyAvailable(),
 		"delegate":           haveD,
 		"delegate_pub":       d.PublicKey,
@@ -738,6 +759,7 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 		Enabled     bool     `json:"enabled"`
 		DelayMin    int      `json:"delay_minutes"`
 		LifetimeD   int      `json:"lifetime_days"`
+		GraceHours  int      `json:"grace_hours"`
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	if json.Unmarshal(body, &req) != nil {
@@ -804,6 +826,10 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 			fail(err)
 			return
 		}
+		if owner, taken := ztAddressTaken(z, addressIP(req.IP), req.PubKey); taken {
+			fail(fmt.Errorf("%s belongs to %s: two devices with one address would both be cut off", owner.OverlayIP, certLabel(owner)))
+			return
+		}
 		adminKeyMu.Lock()
 		c, err := signDeviceCert(req.Password, req.PubKey, req.IP, req.Name, req.Tags, req.Exit, ztLifetime(z))
 		adminKeyMu.Unlock()
@@ -818,44 +844,56 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 		ok("Certificate issued, valid until " + time.Unix(c.NotAfter, 0).Format("2006-01-02 15:04") + ".")
 	case "certify-all":
 		// Certify this node and every APPROVED peer that has no valid
-		// certificate yet, at the address each is using now. Run before
-		// switching zero trust on so nothing that belongs is cut off.
+		// certificate yet, as it works now (ztCertWork).
 		z, err := fetchZT()
 		if err != nil {
 			fail(err)
 			return
 		}
-		have := map[string]bool{}
-		for _, c := range z.Certs {
-			if c.Valid {
-				have[c.PubKey] = true
+		jobs, skipped := ztCertWork(z, listDevices())
+		n, err := ztSignJobs(req.Password, jobs, req.Tags, ztLifetime(z))
+		if err != nil {
+			fail(err)
+			return
+		}
+		ok(fmt.Sprintf("Issued %d certificate(s); skipped %d device(s).", n, len(skipped)))
+	case "upgrade":
+		msg, err := upgradeNetwork(req.Password, time.Duration(req.GraceHours)*time.Hour)
+		if err != nil {
+			fail(err)
+			return
+		}
+		ok(msg)
+	case "certify-waiting":
+		n, err := certifyWaiting(req.Password)
+		if err != nil {
+			fail(err)
+			return
+		}
+		ok(fmt.Sprintf("Certified %d device(s).", n))
+	case "enforce-now", "extend":
+		in := time.Duration(0)
+		if req.Action == "extend" {
+			if in = time.Duration(req.GraceHours) * time.Hour; in <= 0 {
+				in = ztUpgradeGrace
 			}
 		}
-		n, skipped := 0, 0
-		adminKeyMu.Lock()
-		for _, d := range listDevices() {
-			if have[d.PubKey] {
-				continue
-			}
-			if !d.Approved || d.OverlayIP == "" {
-				skipped++
-				continue
-			}
-			c, err := signDeviceCert(req.Password, d.PubKey, d.OverlayIP, d.Name, req.Tags, false, ztLifetime(z))
-			if err != nil {
-				adminKeyMu.Unlock()
-				fail(err)
-				return
-			}
-			if err := ztSubmit("cert", c); err != nil {
-				adminKeyMu.Unlock()
-				fail(err)
-				return
-			}
-			n++
+		msg, err := setEnforceAfter(req.Password, in)
+		if err != nil {
+			fail(err)
+			return
 		}
-		adminKeyMu.Unlock()
-		ok(fmt.Sprintf("Issued %d certificate(s); skipped %d device(s) that are not approved or have no address.", n, skipped))
+		ok(msg)
+	case "auto-renew":
+		if delegateKeyEncrypted {
+			fail(errors.New("a desktop does not renew by itself: its admin key stays behind a password"))
+			return
+		}
+		if err := ztPrepareSigner(req.Password); err != nil {
+			fail(err)
+			return
+		}
+		ok("This panel now renews certificates by itself.")
 	case "renew":
 		n, err := renewCerts(req.Password)
 		if err != nil {
@@ -890,7 +928,7 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 	case "mode":
 		life := req.LifetimeD
 		if life <= 0 {
-			life = 7
+			life = ztNewNetworkCertDays
 		}
 		if req.DelayMin < 0 {
 			req.DelayMin = 0
@@ -954,7 +992,8 @@ func grantDelegation(password, pubB64, name string, days int) error {
 // handleZTPage serves the /zero-trust page.
 func handleZTPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, strings.Replace(ztPageHTML, "{{BACK}}", html.EscapeString(ztBackLink()), 1))
+	_, _ = io.WriteString(w, strings.NewReplacer("{{BACK}}", html.EscapeString(ztBackLink()),
+		"{{KEYPAGE}}", html.EscapeString(ztKeyLink())).Replace(ztPageHTML))
 }
 
 const ztPageHTML = `<!DOCTYPE html>
@@ -976,17 +1015,22 @@ table{width:100%;border-collapse:collapse;font-size:13px} td,th{text-align:left;
 .pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;border:1px solid var(--line)}
 .on{color:var(--ok);border-color:var(--ok)} .off{color:var(--mut)} .warn{color:var(--warn);border-color:var(--warn)} .badc{color:var(--bad);border-color:var(--bad)}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+summary{cursor:pointer;color:var(--mut);margin:18px 0 6px} ul{margin:6px 0 12px;padding-left:20px} li{margin:3px 0}
+.big{font-size:17px;font-weight:600;margin:0 0 6px}
 #msg{position:sticky;top:0;padding:10px 14px;border-radius:8px;display:none;margin-bottom:8px}
 </style></head><body><main>
 <p class="sub"><a href="{{BACK}}" style="color:var(--acc)">← Back</a></p>
 <h1>Zero trust</h1>
-<p class="sub">Every device needs a short-lived certificate signed by an admin. Admin devices sign with their own keys, so the root admin key can stay offline. Access rules decide who may reach what.</p>
+<p class="sub">With zero trust, knowing the network key is not enough: a device gets in only with a certificate, and it gets one when an admin approves it.</p>
 <div id="msg"></div>
 
-<div class="card"><h2>Your password</h2>
-<div class="row"><input id="pw" type="password" placeholder="root admin password or this device's passphrase" style="flex:1" autocomplete="off">
-<span class="sub" id="pwhint"></span></div></div>
+<div class="card"><div id="guide">Loading…</div>
+<div class="row" id="pwrow"><input id="pw" type="password" placeholder="network admin password" style="flex:1" autocomplete="off">
+<span class="sub" id="pwhint"></span></div>
+<div class="row" id="guidebtns"></div></div>
 
+<details id="adv"><summary>Advanced: admin devices, certificates one by one, access rules</summary>
+<p class="sub">These use the password typed above. Admin devices sign with keys of their own, so the main (root) admin key can stay offline.</p>
 <div class="card"><h2>Status</h2><div id="status">Loading…</div></div>
 
 <div class="card"><h2>1. Admin devices</h2>
@@ -1010,9 +1054,10 @@ table{width:100%;border-collapse:collapse;font-size:13px} td,th{text-align:left;
 
 <div class="card"><h2>4. Switch zero trust on</h2>
 <p class="sub">Needs the ROOT admin password. Until the enforce time, nodes only log what they would drop — watch for devices without certificates first. Nodes then stop trusting peer-offered admin keys and stop sharing the sealed admin key.</p>
-<div class="row">Enforce in <input id="delay" type="number" value="60" style="width:80px"> minutes, certificates last <input id="life" type="number" value="7" style="width:70px"> days
+<div class="row">Enforce in <input id="delay" type="number" value="60" style="width:80px"> minutes, certificates last <input id="life" type="number" value="30" style="width:70px"> days
 <button onclick="act({action:'mode',enabled:true,delay_minutes:+v('delay'),lifetime_days:+v('life')})">Switch on</button>
 <button class="bad" onclick="if(confirm('Switch zero trust OFF for the whole network?'))act({action:'mode',enabled:false})">Switch off</button></div></div>
+</details>
 
 <script>
 const v=id=>document.getElementById(id).value;
@@ -1025,16 +1070,59 @@ async function act(body){body.password=v('pw');
   if(!r.ok){say(t.trim()||('HTTP '+r.status),true);return}say(j.message||'Done');load()}
 function when(s){return s?new Date(s*1000).toLocaleString():''}
 function left(sec){if(sec<0)return '<span class="pill badc">expired</span>';const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600);return d?d+'d '+h+'h':h+'h'}
+const list=(a,f)=>a.length?'<ul>'+a.map(x=>'<li>'+f(x)+'</li>').join('')+'</ul>':'';
+const names=a=>a.map(esc).join(', ');
+// The card on top: where this network stands, and the one or two things to do
+// next. Names come from other devices, so everything goes through esc().
+function guide(s){
+  const g=s.summary,pill=(c,t)=>'<span class="pill '+c+'">'+t+'</span>';let h='',b='',pw=g.root_here;
+  const problems=(t)=>g.problems.length?'<p><b>'+t+'</b></p>'+list(g.problems,p=>'<b>'+esc(p.name)+'</b>: '+esc(p.why)):'';
+  const renew=g.can_renew&&!g.renews_itself?'<p>'+pill('warn','needs a person')+' Certificates run out after '+(s.default_lifetime_d||30)+' days, and nothing renews them by itself yet.</p>':
+    (g.renews_itself?'<p class="sub">This panel renews the certificates by itself.</p>':'<p class="sub">Certificates last '+(s.default_lifetime_d||90)+' days. They are renewed whenever you use your admin password here, and you get a warning before one runs out. An always-on APGO server can renew them without you: open its admin panel, go to Zero trust, and click <b>Let this panel renew certificates</b>.</p>');
+  const certBtn=g.waiting.length&&!g.renews_itself?'<button onclick="act({action:\'certify-waiting\'})">Certify '+g.waiting.length+' device(s)</button>':'';
+  const renewBtn=g.can_renew&&!g.renews_itself?'<button class="sec" onclick="act({action:\'auto-renew\'})">Let this panel renew certificates</button>':'';
+  if(g.state==='nokey'){
+    h='<p class="big">'+pill('badc','open')+' Any device with the network key gets in</p><p>This network has no admin yet, so nobody can approve or refuse a device. Create the network admin password first; zero trust is switched on in the same step.</p>';
+    b='<a href="{{KEYPAGE}}"><button>Create the admin password</button></a>';
+  }else if(g.state==='off'||g.state==='unfinished'){
+    const fin=g.state==='unfinished';
+    h=fin?'<p class="big">'+pill('warn','one step left')+' Finish setting up this network</p><p>This device already blocks everyone, because no certificates have been signed yet. Enter the admin password to sign them.</p>':
+      '<p class="big">'+pill('off','off')+' Upgrade this network to zero trust</p><p>Today a device that has the network key is hard to keep out. After the upgrade it also needs a certificate that only you can give it.</p><p>Nothing is cut off when you click. The '+Math.max(g.devices-g.problems.length,1)+' approved device(s) connected now get a certificate for the address they use today, and stay exit nodes if they are one. For the next <select id="grace"><option value="24">24 hours</option><option value="72">3 days</option><option value="168">7 days</option></select> nothing is blocked, and this page lists what would be. A device that is switched off now gets its certificate when it connects in that time'+(g.can_renew?'':', once you click <b>Certify</b> here')+'.</p>';
+    h+=problems('Look at these first. They will not get a certificate:');
+    if(!g.root_here){h+='<p>'+pill('warn','not from here')+' This needs the main admin key, which is not on this device. Open the admin panel of the device where the network was created.</p>'}
+    else b='<button onclick="act({action:\'upgrade\',grace_hours:+((document.getElementById(\'grace\')||{}).value||24)})">'+(fin?'Finish setup':'Upgrade this network')+'</button>';
+  }else if(g.state==='trial'){
+    h='<p class="big">'+pill('warn','trial')+' Nothing is blocked until '+when(g.enforce_after)+'</p><p>'+g.certified+' of '+g.devices+' connected device(s) have a certificate.</p>';
+    h+=problems('These would be cut off:');
+    if(g.waiting.length)h+='<p>Approved, but still without a certificate: '+names(g.waiting)+(g.renews_itself?'. This panel signs them within a minute.':'.')+'</p>';
+    if(g.unconfirmed.length)h+='<p>'+pill('warn','not confirmed')+' '+names(g.unconfirmed)+' did not confirm the new rule yet. It keeps working, but would not block anyone itself. If it stays like this, update APGO there.</p>';
+    if(!g.problems.length&&!g.waiting.length)h+='<p>'+pill('on','ready')+' Every connected device keeps working when blocking starts.</p>';
+    h+=renew;
+    b=certBtn+renewBtn+
+      (g.root_here?'<button class="sec" onclick="if(confirm(\'Block every device without a certificate from now on?\'))act({action:\'enforce-now\'})">Start blocking now</button><button class="sec" onclick="act({action:\'extend\',grace_hours:72})">3 more days</button><button class="sec" onclick="if(confirm(\'Switch zero trust off again?\'))act({action:\'mode\',enabled:false})">Switch off</button>':'');
+  }else{
+    h='<p class="big">'+pill('on','on')+' Only devices with a certificate get in</p><p>'+g.certified+' of '+g.devices+' connected device(s) have a certificate. To let a new device in, show it the join QR and approve it on the dashboard.</p>';
+    h+=problems('Not let in:');
+    if(g.waiting.length)h+='<p>Approved, waiting for a certificate: '+names(g.waiting)+'.</p>';
+    h+=renew;
+    b=certBtn+renewBtn;pw=!!b;
+  }
+  const keep=(document.getElementById('grace')||{}).value;
+  document.getElementById('guide').innerHTML=h;document.getElementById('guidebtns').innerHTML=b;
+  if(keep&&document.getElementById('grace'))document.getElementById('grace').value=keep;
+  if(certBtn&&(s.delegate_encrypted||!s.delegate_certified))pw=true;
+  document.getElementById('pwrow').style.display=pw&&b||document.getElementById('adv').open?'':'none';
+}
 async function load(){
-  const r=await fetch('/api/zt-admin');if(!r.ok){document.getElementById('status').textContent=await r.text();return}
-  const s=await r.json(),z=s.zt;
+  const r=await fetch('/api/zt-admin');if(!r.ok){document.getElementById('guide').textContent=await r.text();return}
+  const s=await r.json(),z=s.zt;guide(s);
   let st=z.active?'<span class="pill on">enforced</span>':z.warn_only?'<span class="pill warn">on — warn only until '+when(z.mode.enforce_after)+'</span>':z.required?'<span class="pill warn">required locally</span>':'<span class="pill off">off</span>';
   st+=' &nbsp; '+z.certs.filter(c=>c.valid).length+' valid certificate(s), '+z.delegations.filter(d=>d.valid).length+' admin device(s)';
   st+=z.acl?' &nbsp; '+z.acl.rules.length+' access rule(s)':' &nbsp; no access rules (certified devices may talk freely)';
   if(z.active)st+=' &nbsp; '+z.drops+' packet(s) dropped here';
   if(z.trust_dir)st+='<br><span class="sub">Trust anchors are read from the root-owned trust directory.</span>';
   document.getElementById('status').innerHTML=st;
-  document.getElementById('pwhint').textContent=s.delegate_certified?(s.delegate_encrypted?'this device signs with its delegate key (passphrase)':'this device signs with its delegate key (no password needed)'):(s.root_here?'this device holds the root key (password)':'this device cannot sign yet');
+  document.getElementById('pwhint').textContent=s.root_here?'':s.delegate_encrypted?'the passphrase of this device\'s admin key':'';
   let sd='';
   if(!s.delegate){sd='<p>This device has no admin key of its own.</p><div class="row">'+(s.encrypts_delegate?'<input id="pp" type="password" placeholder="new device passphrase (12+ chars)">':'')+'<input id="selfname" placeholder="name for this device"><button onclick="act({action:\'create-delegate\',passphrase:(document.getElementById(\'pp\')||{}).value||\'\',name:v(\'selfname\'),days:365})">Make this an admin device</button></div><p class="sub">'+(s.root_here?'The root password above certifies it at once.':'Then certify the key it shows from a device that holds the root admin key.')+'</p>'}
   else sd='<p>This device\'s admin key: '+(s.delegate_certified?'<span class="pill on">certified</span>':'<span class="pill warn">not certified</span>')+' '+esc(s.delegate_name)+'</p><textarea readonly rows="3" onclick="this.select()">'+esc(s.delegate_pub)+'</textarea>';
@@ -1052,42 +1140,14 @@ async function load(){
     const name=(c&&c.name)||d.name||'',ip=(c&&c.overlay_ip)||d.overlay_ip||'',tg=c?(c.tags||[]).join(','):'';
     window.zRows.push({pubkey:k,name:name});
     const cs=c?(c.revoked?'<span class="pill badc">revoked</span>':c.valid?'<span class="pill on">valid</span> '+left(c.expires_in):'<span class="pill badc">invalid</span>')+'<br><span class="sub">by '+esc(c.signed_by)+'</span>':(d.approved?'<span class="pill warn">none</span>':'<span class="pill off">not approved</span>');
-    rows+='<tr><td>'+esc(name)+(d.self?' <span class="pill">this node</span>':'')+'<br><span class="mono">'+esc(k.slice(0,16))+'…</span></td><td><input id="ip'+i+'" value="'+esc(ip)+'" style="width:110px"></td><td><input id="tg'+i+'" value="'+esc(tg)+'" style="width:130px"></td><td><input id="ex'+i+'" type="checkbox" '+(c&&c.exit?'checked':'')+'></td><td>'+cs+'</td><td><button onclick="issue('+i+')">'+(c?'Reissue':'Issue')+'</button></td></tr>'});
+    rows+='<tr><td>'+esc(name)+(d.self?' <span class="pill">this node</span>':'')+'<br><span class="mono">'+esc(d.code||k.slice(0,16)+'…')+'</span></td><td><input id="ip'+i+'" value="'+esc(ip)+'" style="width:110px"></td><td><input id="tg'+i+'" value="'+esc(tg)+'" style="width:130px"></td><td><input id="ex'+i+'" type="checkbox" '+(c&&c.exit?'checked':'')+'></td><td>'+cs+'</td><td><button onclick="issue('+i+')">'+(c?'Reissue':'Issue')+'</button></td></tr>'});
   document.getElementById('devs').innerHTML=rows;
   if(!document.getElementById('acl').dataset.touched)document.getElementById('acl').value=s.acl_text;
-  document.getElementById('life').value=s.default_lifetime_d||7;
+  document.getElementById('life').value=s.default_lifetime_d||30;
 }
 function issue(i){const r=window.zRows[i];act({action:'issue',pubkey:r.pubkey,name:r.name,ip:v('ip'+i),tags:tags(v('tg'+i)),exit:document.getElementById('ex'+i).checked})}
 function revokeDel(i){const d=window.zDels[i];if(confirm('Revoke this admin device? Everything it signed stops counting.'))act({action:'revoke-delegate',delegate_pub:d.delegate_pub,name:d.name})}
 document.getElementById('acl').addEventListener('input',e=>e.target.dataset.touched=1);
-load();
+document.getElementById('adv').addEventListener('toggle',e=>{if(e.target.open)document.getElementById('pwrow').style.display='';else load()});
+load();setInterval(()=>{if(!document.getElementById('adv').open)load()},15000);
 </script></main></body></html>`
-
-// ztCertifyApproved issues a certificate for a device that was just approved,
-// when the network is in zero trust (where an approval alone admits nobody).
-// It certifies the address the device is using now; "" means nothing to do.
-func ztCertifyApproved(password, pubB64 string) string {
-	z, err := fetchZT()
-	if err != nil || !z.Required {
-		return ""
-	}
-	for _, d := range listDevices() {
-		if d.PubKey != pubB64 {
-			continue
-		}
-		if d.OverlayIP == "" {
-			break
-		}
-		adminKeyMu.Lock()
-		c, err := signDeviceCert(password, pubB64, d.OverlayIP, d.Name, nil, false, ztLifetime(z))
-		adminKeyMu.Unlock()
-		if err == nil {
-			err = ztSubmit("cert", c)
-		}
-		if err != nil {
-			return "approved, but its zero-trust certificate was not issued: " + err.Error()
-		}
-		return "approved and certified at " + d.OverlayIP
-	}
-	return "approved; issue its zero-trust certificate on the Zero trust page once it is connected"
-}

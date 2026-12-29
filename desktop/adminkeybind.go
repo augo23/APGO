@@ -23,24 +23,27 @@ package main
 //
 // Anything else is a key from another network. It is not distributed, not
 // signed with, and not overwritten: creating a key for this network moves it
-// aside first. To use it here anyway, the operator binds it by entering its
-// password, which proves they hold it.
+// aside first, and it is put back when the client is on its network again. To
+// use it here anyway, the operator binds it by entering its password, which
+// proves they hold it.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 )
 
 var errAdminKeyOtherNetwork = errors.New("the admin key file on this machine belongs to a different network, so it is not used here")
+
+// adminKeyFileMu guards swapping key files in and out.
+var adminKeyFileMu sync.Mutex
 
 func adminKeyBindPath() string { return adminKeyPath() + ".network" }
 
@@ -71,8 +74,7 @@ func currentNetworkID() (string, error) {
 	if json.Unmarshal(body, &m) != nil || m.Name == "" || m.PSK == "" {
 		return "", errors.New("the local client did not report its network")
 	}
-	h := sha256.Sum256([]byte("OVLYNETID1|" + m.Name + "|" + m.PSK))
-	netIDCache.id, netIDCache.at = hex.EncodeToString(h[:16]), time.Now()
+	netIDCache.id, netIDCache.at = networkIDOf(m.Name, m.PSK), time.Now()
 	return netIDCache.id, nil
 }
 
@@ -142,14 +144,21 @@ func checkAdminKeyBinding(akf adminKeyFile) error {
 // loadAdminKeyFile returns this machine's admin key file, but only if it
 // belongs to the network the local client is on.
 func loadAdminKeyFile() (adminKeyFile, error) {
-	akf, err := loadAdminKeyFileRaw()
-	if err != nil || akf.PublicKey == "" {
-		return akf, err
+	load := func() (adminKeyFile, error) {
+		akf, err := loadAdminKeyFileRaw()
+		if err != nil || akf.PublicKey == "" {
+			return akf, err
+		}
+		if err := checkAdminKeyBinding(akf); err != nil {
+			return adminKeyFile{}, err
+		}
+		return akf, nil
 	}
-	if err := checkAdminKeyBinding(akf); err != nil {
-		return adminKeyFile{}, err
+	akf, err := load()
+	if (errors.Is(err, os.ErrNotExist) || errors.Is(err, errAdminKeyOtherNetwork)) && restoreAdminKey() {
+		return load()
 	}
-	return akf, nil
+	return akf, err
 }
 
 // foreignAdminKeyFile reports whether a key file exists here that is
@@ -168,16 +177,73 @@ func moveAsideForeignAdminKey() error {
 	if !foreignAdminKeyFile() {
 		return nil
 	}
-	stamp := time.Now().UTC().Format("20060102T150405Z")
-	dst := adminKeyPath() + ".other-network-" + stamp
+	adminKeyFileMu.Lock()
+	defer adminKeyFileMu.Unlock()
+	_, err := setAsideAdminKey()
+	return err
+}
+
+// setAsideAdminKey renames the key file, if there is one, out of the way. The
+// new name, which it returns, ends in the ID of its network, by which
+// restoreAdminKey finds it. The caller holds adminKeyFileMu.
+func setAsideAdminKey() (string, error) {
+	if _, err := os.Lstat(adminKeyPath()); os.IsNotExist(err) {
+		return "", nil
+	}
+	dst := adminKeyPath() + ".other-network-" + time.Now().UTC().Format("20060102T150405Z")
+	if b := readAdminKeyBinding(); isNetworkID(b) {
+		dst += "-" + b
+	}
+	for i, base := 2, dst; ; i++ { // two within a second
+		if _, err := os.Lstat(dst); os.IsNotExist(err) {
+			break
+		}
+		dst = fmt.Sprintf("%s-%d", base, i)
+	}
 	if err := os.Rename(adminKeyPath(), dst); err != nil {
-		return fmt.Errorf("could not move the other network's admin key aside: %w", err)
+		return "", fmt.Errorf("could not move the other network's admin key aside: %w", err)
 	}
-	if b := readAdminKeyBinding(); b != "" {
-		_ = os.Rename(adminKeyBindPath(), dst+".network")
-	}
+	_ = os.Remove(adminKeyBindPath())
 	log.Printf("[adminkey] moved the other network's admin key file to %s", dst)
-	return nil
+	return dst, nil
+}
+
+func isNetworkID(s string) bool {
+	return len(s) == 32 && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+// restoreAdminKey puts back the key file that was set aside for the network the
+// client is on now, and sets the present one aside in turn. Under zero trust no
+// other device holds a copy, so without this a computer that switches between
+// two networks could manage only the last one created.
+func restoreAdminKey() bool {
+	id, err := currentNetworkID()
+	if err != nil {
+		return false
+	}
+	adminKeyFileMu.Lock()
+	defer adminKeyFileMu.Unlock()
+	if readAdminKeyBinding() == id {
+		return true // done by another request just now
+	}
+	found, _ := filepath.Glob(adminKeyPath() + ".other-network-*-" + id)
+	if len(found) == 0 {
+		return false
+	}
+	src := found[len(found)-1] // the names sort by time: the newest
+	if _, err := setAsideAdminKey(); err != nil {
+		log.Printf("[adminkey] %v", err)
+		return false
+	}
+	if err := os.Rename(src, adminKeyPath()); err != nil {
+		log.Printf("[adminkey] could not put back this network's admin key: %v", err)
+		return false
+	}
+	if err := writeAdminKeyBinding(id); err != nil {
+		log.Printf("[adminkey] could not record the admin key's network: %v", err)
+	}
+	log.Printf("[adminkey] put back this network's admin key file (%s)", filepath.Base(src))
+	return true
 }
 
 // bindForeignAdminKey binds another network's key file to this network once

@@ -149,6 +149,31 @@ func applyJoinCodeToForm(r *http.Request) (*joinPayload, error) {
 // immediately. Full VPN itself is set from the dashboard's main page.
 func saveSettingsForm(r *http.Request) (string, error) {
 	_ = r.ParseForm()
+	// A blank form asks first how this computer gets its network
+	// (newNetworkHTML). A form for a configured network has no such choice.
+	action, adminPw := r.FormValue("net_action"), r.FormValue("new_admin_password")
+	switch action {
+	case "create":
+		if err := checkNewNetwork(r.FormValue("new_network_name"), adminPw, r.FormValue("new_admin_password_confirm")); err != nil {
+			return "", err
+		}
+		name := strings.TrimSpace(r.FormValue("new_network_name"))
+		for _, have := range append(listProfiles(), loadConfig().NetworkName) {
+			if have != "" && strings.EqualFold(profileFile(have), profileFile(name)) { // one file on macOS and Windows
+				return "", fmt.Errorf("this computer already has a network called %q: choose another name", have)
+			}
+		}
+		r.Form.Set("network_name", name)
+		for _, k := range []string{"join_code", "psk", "admin_key_fp", "zero_trust"} {
+			r.Form.Del(k) // boxes of the other two choices
+		}
+	case "join":
+		if strings.TrimSpace(r.FormValue("join_code")) == "" {
+			return "", fmt.Errorf("paste the join code, or choose another way to get a network")
+		}
+	case "manual":
+		r.Form.Del("join_code")
+	}
 	join, err := applyJoinCodeToForm(r)
 	if err != nil {
 		return "", err
@@ -294,7 +319,13 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	// Admin key: create one if no usable signing key is present and a password
 	// was given; otherwise, if a new admin password was supplied, change it.
 	// Both paths require typing the password twice (verified).
-	if !adminKeyAvailable() {
+	if c.NetworkName != prevNet {
+		// Not for this form: the client is still on the previous network, so
+		// that is the one whose admin key would be made or changed.
+		if r.FormValue("admin_key_password") != "" || r.FormValue("admin_new_password") != "" {
+			return "", fmt.Errorf("save and connect to the new network first, then set its admin password")
+		}
+	} else if !adminKeyAvailable() {
 		if pw := strings.TrimSpace(r.FormValue("admin_key_password")); pw != "" {
 			if pw != strings.TrimSpace(r.FormValue("admin_key_password_confirm")) {
 				return "", fmt.Errorf("the network admin passwords don't match — type the same one in both boxes")
@@ -353,7 +384,17 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	}
 
 	applyDefaults(&c)
+	var created newNetwork
+	if action == "create" { // last: everything else in the form was accepted
+		if created, err = createNetwork(c.NetworkName, adminPw, r.FormValue("new_admin_password_confirm")); err != nil {
+			return "", err
+		}
+		c.PSK, c.AdminPublicKey, c.AdminKeyFP, c.ZeroTrust = created.PSK, created.AdminPub, created.adminFP(), true
+	}
 	if err := saveConfig(c); err != nil {
+		if action == "create" {
+			created.discard()
+		}
 		return "", err
 	}
 	// Every settings save with a network name registers/updates that network's
@@ -364,6 +405,10 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	// Exit-node and public-exit modes apply live — but only to the network the
 	// client is running, and only when the running client isn't already
 	// doing what was saved.
+	if action == "create" {
+		created.finishWhenConnected(adminPw)
+		return "Network " + c.NetworkName + " created. Connect within half an hour, and it is ready by itself.", nil
+	}
 	if c.NetworkName != prevNet {
 		return "", nil
 	}
@@ -454,6 +499,11 @@ func settingsPage(c mConfig) string {
 	} else if c.RendezvousAuth != "" {
 		rvToken, rvKind = c.RendezvousAuth, "token"
 	}
+	adminSection, newNet := adminSectionHTML(), ""
+	if c.NetworkName == "" {
+		// The client may still be on another network, whose admin key this is not.
+		adminSection, newNet = `<div class="hint">For a new network, set its admin password on the <b>Network</b> tab.</div>`, newNetworkHTML
+	}
 	return strings.NewReplacer(
 		"{{NETWORK}}", html.EscapeString(c.NetworkName),
 		"{{PSK}}", html.EscapeString(c.PSK),
@@ -484,7 +534,8 @@ func settingsPage(c mConfig) string {
 		"{{RVTOKEN}}", html.EscapeString(rvToken),
 		"{{RVKINDBASIC}}", selectedIf(rvKind == "basic"),
 		"{{RVKINDTOKEN}}", selectedIf(rvKind == "token"),
-		"{{ADMINSECTION}}", adminSectionHTML(),
+		"{{ADMINSECTION}}", adminSection,
+		"{{NEWNETWORK}}", newNet,
 		"{{DASHSECTION}}", dashboardSectionHTML(),
 	).Replace(settingsTmpl)
 }
@@ -503,7 +554,7 @@ func adminSectionHTML() string {
 		body += `
     <label for="admin_current_password">Change network admin password — current</label>
     <input id="admin_current_password" name="admin_current_password" type="password" autocomplete="off">
-    <label for="admin_new_password">Change network admin password — new (min 8)</label>
+    <label for="admin_new_password">Change network admin password — new (min 12)</label>
     <input id="admin_new_password" name="admin_new_password" type="password" autocomplete="off">
     <label for="admin_new_password_confirm">Confirm new network admin password</label>
     <input id="admin_new_password_confirm" name="admin_new_password_confirm" type="password" autocomplete="off">
@@ -514,7 +565,7 @@ func adminSectionHTML() string {
     <input id="admin_key_password" name="admin_key_password" type="password" spellcheck="false" autocapitalize="off">
     <label for="admin_key_password_confirm">Confirm the network admin password</label>
     <input id="admin_key_password_confirm" name="admin_key_password_confirm" type="password" spellcheck="false" autocapitalize="off">
-    <div class="hint">No network admin key exists yet. Enter a <b>network admin password</b> (min 8 chars) to create one now — it's seeded (encrypted) to all your devices automatically and unlocks network-wide revocation, approvals, and node changes. This is separate from your dashboard login password. Leave blank to skip.</div>
+    <div class="hint">No network admin key exists yet. Enter a <b>network admin password</b> (min 12 characters) to create one now — it's seeded (encrypted) to all your devices automatically and unlocks network-wide revocation, approvals, and node changes. This is separate from your dashboard login password. Leave blank to skip.</div>
     <label class="check"><input type="checkbox" name="new_network_zero_trust" checked> Zero trust for this network (recommended)</label>
     <div class="hint">Applies when you create the key. A device gets in only after you approve it, not just because it knows the network key. Signing stays on this computer: other devices get no copy of the admin key, so back it up, and certify other admin devices on the Zero trust page. Public exit nodes are switched off.</div>`
 }
@@ -539,6 +590,25 @@ func dashboardSectionHTML() string {
     <label for="dash_new_password_confirm">Confirm new dashboard password</label>
     <input id="dash_new_password_confirm" name="dash_new_password_confirm" type="password" autocomplete="off">`
 }
+
+// newNetworkHTML heads the Network tab of a blank form. The script at the end of
+// the page shows only the boxes that belong to the choice.
+const newNetworkHTML = `<label class="check"><input type="radio" name="net_action" value="create" checked> Create a new network</label>
+      <div class="hint">This is the first device. It lets nobody in until you approve them.</div>
+      <label class="check"><input type="radio" name="net_action" value="join"> Join a network with a code</label>
+      <div class="hint">From <b>Join QR</b> on a device that is already in it.</div>
+      <label class="check"><input type="radio" name="net_action" value="manual"> Join a network by hand</label>
+      <div class="hint">With its name and key.</div>
+
+      <div data-net="create">
+        <label for="new_network_name">Network name</label>
+        <input id="new_network_name" name="new_network_name" type="text" spellcheck="false" autocapitalize="off" placeholder="e.g. home">
+        <label for="new_admin_password">Network admin password (min 12 characters)</label>
+        <input id="new_admin_password" name="new_admin_password" type="password" autocomplete="new-password">
+        <label for="new_admin_password_confirm">Confirm the network admin password</label>
+        <input id="new_admin_password_confirm" name="new_admin_password_confirm" type="password" autocomplete="new-password">
+        <div class="hint">You need it to approve, change and remove devices. It cannot be recovered. The network key is generated for you, and other devices get everything they need from the join QR.</div>
+      </div>`
 
 const settingsTmpl = `<!DOCTYPE html>
 <html lang="en"><head>
@@ -624,35 +694,41 @@ const settingsTmpl = `<!DOCTYPE html>
       <label class="check"><input type="checkbox" name="ipv6" {{IPV6CHECK}}> IPv6 transport</label>
       <div class="hint">Connect directly over IPv6 where this computer has a public IPv6 address — no NAT in the way. The overlay itself stays IPv4. Applies on reconnect.</div>
 
-      <label class="check"><input type="checkbox" name="zero_trust" {{ZTCHECK}}> Zero-trust network</label>
-      <div class="hint">This network admits devices by short-lived admin-signed certificates. This computer stops trusting admin keys offered by peers, and on Connect its trust anchors move to a folder only the system can change (you will be asked for your computer password, as for any Connect). Turns on by itself once the network switches zero trust on. Manage it on the <a href="/zero-trust">Zero trust</a> page.</div>
-
-      <label for="admin_key_fp">Admin key fingerprint</label>
-      <input id="admin_key_fp" name="admin_key_fp" value="{{ADMINFP}}" placeholder="sha256:… (from the join QR or another admin panel)" autocomplete="off" spellcheck="false">
-      <div class="hint">Pins the network admin key: any other key a peer offers is refused. Needed to join a zero-trust network by hand.</div>
-
       <div class="callout">Full VPN and the choice of exit node are on the <a href="/">dashboard's main page</a>.</div>
     </section>
 
     <!-- ===== Network ===== -->
     <section role="tabpanel" id="pane-network" aria-labelledby="tab-network" hidden>
-      <label for="join_code">Join code</label>
-      <textarea id="join_code" name="join_code" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="apgo-join:…" style="font:12px/1.4 ui-monospace,Menlo,monospace;word-break:break-all"></textarea>
-      <div class="hint">The easy way to join: on a panel of that network open <b>Join QR</b>, copy the join code, paste it here and save. It fills in everything below, including which admin key to trust.</div>
+      {{NEWNETWORK}}
 
-      <h2>Or enter it by hand</h2>
-      <p class="sub">These must be the same on every device in the network. Joining by hand, you confirm the network's admin key on the dashboard after connecting.</p>
-
-      <label for="network_name">Network name</label>
-      <input id="network_name" name="network_name" type="text" value="{{NETWORK}}" spellcheck="false" autocapitalize="off">
-
-      <label for="psk">Pre-shared key</label>
-      <div class="pskrow">
-        <input id="psk" name="psk" type="password" value="{{PSK}}" spellcheck="false" autocapitalize="off">
-        <button type="button" class="toggle" onclick="var p=document.getElementById('psk');p.type=p.type==='password'?'text':'password';this.textContent=p.type==='password'?'Show':'Hide'">Show</button>
+      <div data-net="join">
+        <label for="join_code">Join code</label>
+        <textarea id="join_code" name="join_code" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="apgo-join:…" style="font:12px/1.4 ui-monospace,Menlo,monospace;word-break:break-all"></textarea>
+        <div class="hint">On a panel of that network open <b>Join QR</b>, copy the join code and paste it here. It brings every setting, including which admin key to trust. Then approve this computer on that panel.</div>
       </div>
-      <button type="button" class="genbtn" onclick="var b=new Uint8Array(32);crypto.getRandomValues(b);document.getElementById('psk').value='base64:'+btoa(String.fromCharCode.apply(null,b))">Generate a random key</button>
-      <div class="hint">Generate one, or paste the key your other devices use.</div>
+
+      <div data-net="manual">
+        <h2 id="byhand">Or enter it by hand</h2>
+        <p class="sub">These must be the same on every device in the network.</p>
+
+        <label for="network_name">Network name</label>
+        <input id="network_name" name="network_name" type="text" value="{{NETWORK}}" spellcheck="false" autocapitalize="off">
+
+        <label for="psk">Pre-shared key</label>
+        <div class="pskrow">
+          <input id="psk" name="psk" type="password" value="{{PSK}}" spellcheck="false" autocapitalize="off">
+          <button type="button" class="toggle" onclick="var p=document.getElementById('psk');p.type=p.type==='password'?'text':'password';this.textContent=p.type==='password'?'Show':'Hide'">Show</button>
+        </div>
+        <button type="button" class="genbtn" onclick="var b=new Uint8Array(32);crypto.getRandomValues(b);document.getElementById('psk').value='base64:'+btoa(String.fromCharCode.apply(null,b))">Generate a random key</button>
+        <div class="hint">The key your other devices use.</div>
+
+        <label for="admin_key_fp">Admin key fingerprint</label>
+        <input id="admin_key_fp" name="admin_key_fp" value="{{ADMINFP}}" placeholder="sha256:… (from another admin panel)" autocomplete="off" spellcheck="false">
+        <div class="hint">Pins the network admin key: any other key a device offers is refused. Without it you confirm the key on the dashboard after connecting.</div>
+
+        <label class="check"><input type="checkbox" name="zero_trust" {{ZTCHECK}}> Block every device without a certificate, from the first moment</label>
+        <div class="hint">For a zero-trust network; needs the fingerprint above. Turns on by itself once the network switches zero trust on. This computer then keeps the trusted admin key in a folder only the system can change.</div>
+      </div>
 
       <label for="overlay_cidr">Overlay subnet</label>
       <input id="overlay_cidr" name="overlay_cidr" type="text" value="{{CIDR}}" spellcheck="false" placeholder="10.22.55.0/24">
@@ -782,8 +858,19 @@ const settingsTmpl = `<!DOCTYPE html>
           else if (n) { show(tabs[(i + n + tabs.length) % tabs.length].id, true); e.preventDefault(); }
         });
       });
+      // A blank form starts with the network: create one, or join one.
+      var ways=[].slice.call(document.querySelectorAll('input[name=net_action]'));
+      function way(){
+        if (!ways.length) return;
+        var v=ways.filter(function(w){ return w.checked; })[0].value;
+        [].forEach.call(document.querySelectorAll('[data-net]'), function(d){ d.style.display = d.getAttribute('data-net')===v ? '' : 'none'; });
+        document.getElementById('byhand').style.display='none';
+      }
+      ways.forEach(function(w){ w.addEventListener('change', way); });
+      way();
       var h = (location.hash || '').slice(1);
       if (h && document.getElementById('tab-' + h)) show('tab-' + h);
+      else if (ways.length) show('tab-network');
       // A field that fails validation on a hidden tab would block Save with
       // no visible reason: switch to its tab so the browser can point at it.
       document.getElementById('settingsForm').addEventListener('invalid', function(e){

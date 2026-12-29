@@ -382,6 +382,7 @@ func resetZTState() {
 	zt.mu.Unlock()
 	ztLocalRequired.Store(false)
 	ztFlows.reset()
+	ztTrialReset()
 }
 
 // ztRequired reports whether this node runs under zero-trust rules at all
@@ -397,20 +398,39 @@ func ztRequired() bool {
 }
 
 // ztActive reports whether zero-trust rules are ENFORCED right now.
+//
+// A node that requires them locally enforces from its first packet, before it
+// has heard of any mode. Only the root admin key can end that, by switching the
+// mode off for the network: certificates are no longer renewed then, so a node
+// that went on asking for them would cut itself off from everyone.
 func ztActive() bool {
-	if ztLocalRequired.Load() {
-		return true
-	}
 	zt.mu.RLock()
 	m := zt.mode
 	zt.mu.RUnlock()
+	if ztLocalRequired.Load() {
+		return m == nil || m.Enabled
+	}
 	return m != nil && m.Enabled && time.Now().Unix() >= m.EnforceAfter
 }
 
 // ztWarnOnly reports whether the mode is on but its enforce-after time has not
 // arrived: nodes log what they would drop.
 func ztWarnOnly() bool {
+	if ztLocalRequired.Load() {
+		return false
+	}
 	return ztRequired() && !ztActive()
+}
+
+// ztEnforceAfter is when the network starts enforcing (Unix seconds), or 0 if
+// zero trust is not switched on.
+func ztEnforceAfter() int64 {
+	zt.mu.RLock()
+	defer zt.mu.RUnlock()
+	if zt.mode == nil || !zt.mode.Enabled {
+		return 0
+	}
+	return zt.mode.EnforceAfter
 }
 
 // ztCertFor returns pub's current, valid certificate.
@@ -479,6 +499,8 @@ func ztControlAllowed(kind byte, peer [32]byte, havePeer bool) bool {
 	switch kind {
 	case ztFrame, 'V', 'W', 'Y', 'G', 'D', 'F', 'S', 'M', 'm', pqResetFrame:
 		return true
+	case 'N':
+		return true // only ever a claim, see ztNotePeerName
 	case 'P':
 		// Admin key seeding is safe only against a pin: the pin is what
 		// authenticates the key, so any peer may deliver it. With no pin
@@ -490,6 +512,78 @@ func ztControlAllowed(kind byte, peer [32]byte, havePeer bool) bool {
 		return false
 	}
 	return havePeer && ztAdmitted(peer)
+}
+
+// ztMayTell reports whether a control frame may be SENT to a peer. A device
+// that knows the network key but was not admitted connects like any other, and
+// used to be told the names, addresses and settings of every device and where
+// services run. It gets what it needs to be admitted, and what is about itself.
+func ztMayTell(frame []byte, peer [32]byte) bool {
+	n := len(ctlMagic)
+	if len(frame) <= n || !bytes.HasPrefix(frame, ctlMagic) || !ztActive() || ztAdmitted(peer) {
+		return true
+	}
+	switch frame[n] {
+	case 'N':
+		// Our name: a device that is waiting itself says who it is, so that the
+		// person who approves it can tell.
+		return !ztCertValid(gKP.pub)
+	case 'V', 'Y', 'D', 'F':
+		// Records about one device. The key is base64 in all of them.
+		return bytes.Contains(frame[n:], []byte(base64.StdEncoding.EncodeToString(peer[:])))
+	case 'S', 'T', 'E', 'I', pathFrame:
+		return false // shares, the directory, exits, service copies, our addresses
+	}
+	return true
+}
+
+// ztWelcome tells a device that has just been admitted what was withheld until
+// now, rather than leaving it to the slow periodic refresh.
+func ztWelcome(pub [32]byte) {
+	if GlobalSessions == nil || GlobalConn == nil || pub == gKP.pub || !ztActive() || !ztCertValid(pub) {
+		return
+	}
+	for _, a := range GlobalSessions.EstablishedAddrs() {
+		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() && s.peerStatic == pub {
+			forgetRecordsSent(pub)
+			syncAdminStateTo(a)
+			return // one route is enough
+		}
+	}
+}
+
+// ztClaimedNames holds what devices that are not admitted call themselves. It
+// is shown beside a request to join, and used for nothing else.
+var ztClaimedNames = struct {
+	sync.Mutex
+	m map[[32]byte]string
+}{m: map[[32]byte]string{}}
+
+// ztNotePeerName records the name a peer announced.
+func ztNotePeerName(pub [32]byte, name string) {
+	if !ztActive() || ztAdmitted(pub) {
+		setPeerName(pub, name)
+		return
+	}
+	if name = sanitizeName(name); name == "" {
+		return
+	}
+	ztClaimedNames.Lock()
+	defer ztClaimedNames.Unlock()
+	if len(ztClaimedNames.m) >= 256 {
+		clear(ztClaimedNames.m)
+	}
+	ztClaimedNames.m[pub] = name
+}
+
+// ztClaimedName is the name an unadmitted device gave itself, or "".
+func ztClaimedName(pub [32]byte) string {
+	if ztAdmitted(pub) {
+		return ""
+	}
+	ztClaimedNames.Lock()
+	defer ztClaimedNames.Unlock()
+	return ztClaimedNames.m[pub]
 }
 
 // --- verification and storage ----------------------------------------------
@@ -630,6 +724,7 @@ func applyZTRecord(kind byte, payload []byte) (bool, error) {
 		zt.mu.Unlock()
 		if changed {
 			ipBindings.ForgetVerdicts() // cached ownership verdicts predate this cert
+			go ztWelcome(v.pub)
 		}
 	case ztKindMode:
 		var m SignedZTMode
@@ -776,6 +871,13 @@ func loadZTState() {
 		return
 	}
 	data, err := readStateFile(path)
+	if os.IsNotExist(err) && ztTrustDir() != "" {
+		// First start with a trust directory: take the records over from beside
+		// the approvals file. Every one is verified below, wherever it is from.
+		if a := os.Getenv("APPROVALS_FILE"); a != "" {
+			data, err = readStateFile(filepath.Join(filepath.Dir(a), "zt-state.json"))
+		}
+	}
 	if err != nil {
 		return
 	}
@@ -1004,6 +1106,7 @@ func ztStatus() map[string]any {
 		"self_cert":      self,
 		"self_pubkey":    base64.StdEncoding.EncodeToString(gKP.pub[:]),
 		"drops":          ztDropCount.Load(),
+		"trial":          ztTrialNotes(),
 	}
 }
 

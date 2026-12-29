@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +26,16 @@ type ztFakeClient struct {
 	dels       []SignedDelegation
 	mode       *SignedZTMode
 	order      []string
+
+	revoked    map[string]bool
+	holders    []string
+	trial      []map[string]any
+	provisions []SignedProvision
+	nodeConfig map[string]SignedNodeConfig
+	trustedFP  string
+
+	netName, netPSK string // the network the client is on
+	localRequired   bool
 }
 
 func (f *ztFakeClient) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -33,10 +44,26 @@ func (f *ztFakeClient) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	put := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	switch r.URL.Path {
 	case "/api/join-info":
-		put(map[string]string{"network_name": "new-net", "psk": "base64:AAAA"})
+		name, psk := f.netName, f.netPSK
+		if name == "" {
+			name, psk = "new-net", "base64:AAAA"
+		}
+		put(map[string]string{"network_name": name, "psk": psk})
+	case "/api/admin-key-sealed":
+		if r.Method == http.MethodPost {
+			f.sealed, _ = io.ReadAll(r.Body)
+			f.order = append(f.order, "sealed")
+			put(map[string]bool{"ok": true})
+			return
+		}
+		if f.sealed == nil {
+			http.Error(w, "none", http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write(f.sealed)
 	case "/api/info":
 		put(map[string]any{"public_key": testKeyB64(1), "overlay_ip": "10.9.0.1", "friendly_name": "self",
-			"exit_node": f.selfExit, "network_tag": "tag"})
+			"exit_node": f.selfExit, "network_tag": "tag", "admin_key_fp": f.trustedFP})
 	case "/api/sessions":
 		put(f.peers)
 	case "/api/zt":
@@ -63,14 +90,36 @@ func (f *ztFakeClient) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			put(map[string]bool{"ok": true})
 			return
 		}
-		z := ztRemote{Mode: f.mode, Required: f.mode != nil && f.mode.Enabled, SelfPubKey: testKeyB64(1)}
-		for _, c := range f.certs {
-			z.Certs = append(z.Certs, ztRemoteCert{SignedDeviceCert: c, Valid: !f.rejectCert, ExpiresIn: c.NotAfter - time.Now().Unix()})
+		z := ztRemote{Mode: f.mode, Required: f.mode != nil && f.mode.Enabled, SelfPubKey: testKeyB64(1), ModeHolders: f.holders,
+			LocalRequired: f.localRequired}
+		if z.Required {
+			z.Active = f.mode.EnforceAfter <= time.Now().Unix()
+			z.WarnOnly = !z.Active
+		}
+		b, _ := json.Marshal(f.trial)
+		_ = json.Unmarshal(b, &z.Trial)
+		newest := map[string]int{}
+		for i, c := range f.certs {
+			newest[c.PubKey] = i // as the real client: one per device, the latest
+		}
+		for i, c := range f.certs {
+			if newest[c.PubKey] != i {
+				continue
+			}
+			gone := f.revoked[c.PubKey]
+			z.Certs = append(z.Certs, ztRemoteCert{SignedDeviceCert: c, Valid: !f.rejectCert && !gone, Revoked: gone, ExpiresIn: c.NotAfter - time.Now().Unix()})
 		}
 		for _, d := range f.dels {
 			z.Delegations = append(z.Delegations, ztRemoteDelegation{SignedDelegation: d, FP: delegateFPHex(d.DelegatePub), Valid: true})
 		}
 		put(z)
+	case "/api/provision-signed":
+		var p SignedProvision
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		f.provisions = append(f.provisions, p)
+		put(map[string]bool{"ok": true})
+	case "/api/node-config-record":
+		put(f.nodeConfig[r.URL.Query().Get("pubkey")])
 	default:
 		put(map[string]any{})
 	}
@@ -157,8 +206,8 @@ func TestNewNetworkIsZeroTrust(t *testing.T) {
 func TestNewNetworkWithPeersWarnsFirst(t *testing.T) {
 	f := newZTFake(t)
 	f.peers = []map[string]any{
-		{"pubkey": testKeyB64(2), "overlay_ip": "10.9.0.2", "name": "nas", "exit": true},
-		{"pubkey": testKeyB64(3), "overlay_ip": "10.9.0.3", "name": "phone"},
+		{"pubkey": testKeyB64(2), "overlay_ip": "10.9.0.2", "name": "nas", "exit": true, "approved": true},
+		{"pubkey": testKeyB64(3), "overlay_ip": "10.9.0.3", "name": "phone", "approved": true},
 	}
 	if _, err := genAdminKey(ztTestPassword); err != nil {
 		t.Fatal(err)

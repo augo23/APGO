@@ -14,8 +14,11 @@ import (
 // renews certificates without anyone present. Protect the volume accordingly.
 const delegateKeyEncrypted = false
 
-// ztNewNetworkCertDays: short, because this node renews by itself.
-const ztNewNetworkCertDays = 7
+// ztNewNetworkCertDays: this node renews by itself, at half the time, so it can
+// be down for two weeks before the first certificate runs out. A device is
+// thrown out with a revocation, which works at once; the lifetime is only for
+// what nobody thought of.
+const ztNewNetworkCertDays = 30
 
 // ztAlert has nowhere to go but the log, which the caller already wrote.
 func ztAlert(string) {}
@@ -43,6 +46,9 @@ func ztCtl(method, path string, body []byte) (int, []byte, error) {
 }
 
 func ztBackLink() string { return "/network#network" }
+
+// ztKeyLink is the page where the network admin password is created.
+func ztKeyLink() string { return "/adminkey" }
 
 // ctlOn calls the control API of the client on sock.
 func ctlOn(sock, method, path string, body []byte) (int, []byte, error) {

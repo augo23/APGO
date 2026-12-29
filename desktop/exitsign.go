@@ -58,6 +58,7 @@ func publishExitNodeSetting(on bool, password string) error {
 	if code != http.StatusOK {
 		return fmt.Errorf("the client refused the exit node setting: %s", strings.TrimSpace(string(resp)))
 	}
+	ztFollowExit(password, pub, &on) // zero trust: the certificate has to allow it
 	return nil
 }
 

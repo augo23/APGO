@@ -10,31 +10,34 @@ import (
 	"testing"
 )
 
-func TestTrustDirScriptRuns(t *testing.T) {
-	pin := "sha256:" + strings.Repeat("A", 43)
-	if !pinRE.MatchString(pin) || pinRE.MatchString("sha256:x; rm -rf /") {
+func TestTrustBaseScriptRuns(t *testing.T) {
+	if !pinRE.MatchString("sha256:"+strings.Repeat("A", 43)) || pinRE.MatchString("sha256:x; rm -rf /") {
 		t.Fatal("pin validation")
 	}
-	script := trustDirScript(pin)
+	script := trustBaseScript()
 	if out, err := exec.Command("/bin/sh", "-n", "-c", script).CombinedOutput(); err != nil {
 		t.Fatalf("syntax: %v %s", err, out)
 	}
-	// Run it against a scratch dir (chown to root fails unprivileged; the
-	// rest must still produce the pin file, and never overwrite one).
+	// Run it against a scratch dir (chown to root fails unprivileged). A link
+	// somebody planted in its place is removed, not followed.
 	dir := t.TempDir()
-	scratch := strings.ReplaceAll(script, q(trustDirPath()), q(filepath.Join(dir, "trust")))
-	scratch = strings.ReplaceAll(scratch, q(filepath.Join(trustDirPath(), "admin_key_fp")), q(filepath.Join(dir, "trust", "admin_key_fp")))
-	scratch = strings.ReplaceAll(scratch, q(filepath.Join(trustDirPath(), "admin_key_fp.new")), q(filepath.Join(dir, "trust", "admin_key_fp.new")))
-	scratch = strings.ReplaceAll(scratch, "chown root:wheel", "true")
-	_ = exec.Command("/bin/sh", "-c", scratch).Run()
-	b, err := os.ReadFile(filepath.Join(dir, "trust", "admin_key_fp"))
-	if err != nil || strings.TrimSpace(string(b)) != pin {
-		t.Fatalf("pin not written: %q %v", b, err)
+	target := filepath.Join(dir, "elsewhere")
+	trust := filepath.Join(dir, "trust")
+	if err := os.Mkdir(target, 0o777); err != nil {
+		t.Fatal(err)
 	}
-	other := strings.ReplaceAll(scratch, q(pin), q("sha256:"+strings.Repeat("B", 43)))
-	_ = exec.Command("/bin/sh", "-c", other).Run()
-	b, _ = os.ReadFile(filepath.Join(dir, "trust", "admin_key_fp"))
-	if strings.TrimSpace(string(b)) != pin {
-		t.Fatal("an existing pin was overwritten")
+	if err := os.Symlink(target, trust); err != nil {
+		t.Fatal(err)
+	}
+	scratch := strings.ReplaceAll(strings.ReplaceAll(script, q(trustBasePath()), q(trust)), "chown root:wheel", "true")
+	if out, err := exec.Command("/bin/sh", "-c", scratch).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	fi, err := os.Lstat(trust)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("trust base: %v %v", fi, err)
+	}
+	if !strings.Contains(bootEnvPlist(), "<key>APGO_TRUST_BASE</key><string>"+trustBasePath()) {
+		t.Fatal("the boot daemon does not know the trust base")
 	}
 }

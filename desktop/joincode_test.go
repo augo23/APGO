@@ -82,6 +82,75 @@ func TestSettingsNetworkChangeDropsAdminKey(t *testing.T) {
 	}
 }
 
+// The three ways the blank form offers. What was typed for one of the others must
+// not count.
+func TestSettingsNewNetwork(t *testing.T) {
+	joinTestHome(t)
+	t.Cleanup(func() { secureStartLatest.Store(nil) })
+	if err := saveConfig(mConfig{NetworkName: "Home", PSK: "base64:b2xk", AdminPublicKey: "b2xk", PostQuantum: true}); err != nil {
+		t.Fatal(err)
+	}
+	registerCurrentProfileUI()
+	const pw = "a new network's password"
+	form := func(action string, kv ...string) url.Values {
+		f := url.Values{"net_action": {action}, "discovery_switches": {"1"}, "trackers_enabled": {"on"},
+			"new_network_name": {"office"}, "new_admin_password": {pw}, "new_admin_password_confirm": {pw},
+			"join_code": {"left over"}, "psk": {"base64:dHlwZWQ="}, "network_name": {"typed"}, "admin_key_fp": {testJoinFP}}
+		for i := 0; i < len(kv); i += 2 {
+			f.Set(kv[i], kv[i+1])
+		}
+		return f
+	}
+	for what, f := range map[string]url.Values{
+		"no name":             form("create", "new_network_name", " "),
+		"a mistyped password": form("create", "new_admin_password_confirm", "something else"),
+		"a short password":    form("create", "new_admin_password", "short", "new_admin_password_confirm", "short"),
+		"a name in use":       form("create", "new_network_name", "home"),
+		"a wrong setting":     form("create", "public_exit", "on"),
+		"no join code":        form("join", "join_code", " "),
+		"a broken join code":  form("join"),
+	} {
+		if postSettings(t, f) == nil {
+			t.Errorf("%s was accepted", what)
+		}
+	}
+	if c := loadConfig(); c.NetworkName != "Home" || adminKeyConfigured() {
+		t.Fatalf("a refused form changed something: %q", c.NetworkName)
+	}
+
+	if err := postSettings(t, form("create")); err != nil {
+		t.Fatal(err)
+	}
+	c := loadConfig()
+	if c.NetworkName != "office" || c.PSK == "base64:dHlwZWQ=" || !strings.HasPrefix(c.PSK, "base64:") || !c.ZeroTrust ||
+		c.AdminKeyFP == "" || c.AdminKeyFP == testJoinFP || c.AdminKeyFP != adminFPFromB64(c.AdminPublicKey) || !localAdminKeyIs(c.AdminPublicKey) {
+		t.Fatalf("the new network is not zero trust: %+v", c)
+	}
+
+	// The settings cannot be written: the admin key made before stays.
+	cfg, _ := os.ReadFile(configPath())
+	if os.Remove(configPath()) != nil || os.Mkdir(configPath(), 0o700) != nil {
+		t.Fatal("cannot block the settings file")
+	}
+	if postSettings(t, form("create", "new_network_name", "third")) == nil {
+		t.Fatal("saved settings to a folder")
+	}
+	if !localAdminKeyIs(c.AdminPublicKey) {
+		t.Fatal("a network that was not saved cost another one its admin key")
+	}
+	_ = os.Remove(configPath())
+	if err := os.WriteFile(configPath(), cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := postSettings(t, form("manual")); err != nil {
+		t.Fatal(err)
+	}
+	if c := loadConfig(); c.NetworkName != "typed" || c.PSK != "base64:dHlwZWQ=" || c.AdminKeyFP != testJoinFP || c.AdminPublicKey != "" {
+		t.Fatalf("entered by hand: %+v", c)
+	}
+}
+
 func TestTrustOfferedKeyPinsIt(t *testing.T) {
 	joinTestHome(t)
 	ln, err := net.Listen("unix", controlSocket())

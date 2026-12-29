@@ -210,18 +210,14 @@ func connectRosterNodes() {
 	if cands == "" || myOverlayIP == "" {
 		return
 	}
-	direct := map[string]bool{}
-	for _, addr := range GlobalSessions.EstablishedAddrs() {
-		s := GlobalSessions.GetByAddr(addr)
-		if s == nil || !s.Established() {
+	noteOwnAddresses(cands)
+	routes, now := bestLiveRoutes(), time.Now()
+	for _, e := range rosterSnapshot() {
+		if e.IP == myOverlayIP || isOverlayIPRevoked(e.IP) {
 			continue
 		}
-		if ip := peerOverlayIPByPub(s.peerStatic); ip != "" {
-			direct[ip] = true
-		}
-	}
-	for _, e := range rosterSnapshot() {
-		if e.IP == myOverlayIP || direct[e.IP] || isOverlayIPRevoked(e.IP) {
+		// A live path ends the search only when it is a good one.
+		if r := routes[e.IP]; r != nil && !betterPathDue(e.IP, r, now) {
 			continue
 		}
 		if !shouldTryConnect(e.IP) {

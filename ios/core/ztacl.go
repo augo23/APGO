@@ -10,9 +10,11 @@ package overlaymobile
 // reverse of a recorded flow is a reply.
 
 import (
+	"encoding/base64"
 	"encoding/binary"
 	"log"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -211,6 +213,7 @@ func ztNoteDrop(peer [32]byte, why string, p ztPacket) {
 	verb := "DROP"
 	if !ztActive() {
 		verb = "would drop"
+		ztNoteTrial(peer, why)
 	}
 	log.Printf("[zt] %s %s from %s (%s -> %s proto %d port %d): %s",
 		verb, "packet", peerKeyFingerprint(peer[:]), net.IP(p.src[:]), net.IP(p.dst[:]), p.proto, p.dport, why)
@@ -353,6 +356,7 @@ func ztExitForwardAllowed(peer [32]byte, pkt []byte) bool {
 // ztNoteUncertified logs, once a minute per peer, that a peer admitted today
 // would be refused once zero trust is enforced (it has no valid certificate).
 func ztNoteUncertified(peer [32]byte, where string) {
+	ztNoteTrial(peer, ztNoCertificate)
 	ztDropLogMu.Lock()
 	k := peer
 	k[0] ^= 0xff // separate rate-limit slot from packet drops
@@ -365,4 +369,68 @@ func ztNoteUncertified(peer [32]byte, where string) {
 	if fresh {
 		log.Printf("[zt] would drop %s from %s once zero trust is enforced: it has no valid device certificate", where, peerKeyFingerprint(peer[:]))
 	}
+}
+
+// --- the trial ----------------------------------------------------------------
+//
+// Between switching zero trust on and its enforcement time, nodes let everything
+// through and note here what they would have blocked, so a person can put it
+// right before it matters (GET /api/zt, "trial").
+
+type ztTrialNote struct {
+	PubKey string `json:"pubkey"`
+	Why    string `json:"why"`
+	Last   int64  `json:"last"`
+}
+
+const (
+	ztTrialMax      = 512
+	ztNoCertificate = "it has no valid device certificate"
+)
+
+var (
+	ztTrialMu sync.Mutex
+	ztTrial   = map[[32]byte]ztTrialNote{}
+)
+
+// ztNoteTrial records why a peer's traffic would be blocked. Outside a trial it
+// does nothing.
+func ztNoteTrial(peer [32]byte, why string) {
+	if !ztWarnOnly() {
+		return
+	}
+	now := time.Now().Unix()
+	ztTrialMu.Lock()
+	defer ztTrialMu.Unlock()
+	if n, seen := ztTrial[peer]; (seen && n.Why == why && n.Last == now) || (!seen && len(ztTrial) >= ztTrialMax) {
+		return
+	}
+	ztTrial[peer] = ztTrialNote{PubKey: base64.StdEncoding.EncodeToString(peer[:]), Why: why, Last: now}
+}
+
+// ztTrialNotes lists what is still wrong: a peer certified since then, for the
+// address and duty it uses, stops being noted and drops out within minutes.
+func ztTrialNotes() []ztTrialNote {
+	out := []ztTrialNote{}
+	if !ztWarnOnly() {
+		return out
+	}
+	cutoff := time.Now().Add(-10 * time.Minute).Unix()
+	ztTrialMu.Lock()
+	defer ztTrialMu.Unlock()
+	for pub, n := range ztTrial {
+		if n.Last < cutoff || (n.Why == ztNoCertificate && ztCertValid(pub)) {
+			delete(ztTrial, pub)
+			continue
+		}
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PubKey < out[j].PubKey })
+	return out
+}
+
+func ztTrialReset() {
+	ztTrialMu.Lock()
+	ztTrial = map[[32]byte]ztTrialNote{}
+	ztTrialMu.Unlock()
 }

@@ -68,9 +68,13 @@ final class TunnelManager: ObservableObject {
         // The secrets go to a fresh Keychain item; the VPN profile names it
         // and never holds the PSK itself (Shared/SecretStore.swift).
         let secretsID = UUID().uuidString
-        var secrets = config.secrets
-        secrets.rendezvousAuth = secrets.rendezvousAuth.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard SecretStore.write(secrets, service: SecretStore.tunnelService, account: secretsID) else {
+        let secrets = OverlaySecrets(psk: config.secrets.psk,
+                                     rendezvousAuth: config.secrets.rendezvousAuth.trimmingCharacters(in: .whitespacesAndNewlines))
+        // Off the main thread: the Keychain answers from another process.
+        let stored = await Task.detached {
+            SecretStore.write(secrets, service: SecretStore.tunnelService, account: secretsID)
+        }.value
+        guard stored else {
             self.lastError = "Could not store the network key in the Keychain. Unlock the device and try again."
             return
         }
@@ -123,7 +127,9 @@ final class TunnelManager: ObservableObject {
             }
             // The saved profile names secretsID now; items from earlier
             // connects are unreachable.
-            SecretStore.deleteAll(service: SecretStore.tunnelService, except: [secretsID])
+            await Task.detached {
+                SecretStore.deleteAll(service: SecretStore.tunnelService, except: [secretsID])
+            }.value
             try await mgr.loadFromPreferences()   // reload to get a valid connection
             self.manager = mgr
             observe(mgr)

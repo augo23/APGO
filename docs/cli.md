@@ -90,6 +90,18 @@ switch is decided by, lowest priority first: these variables and
 network (admin panel → Network → *Discovery for every node*). A blank
 rendezvous URL or credential at a higher level means "not set here", not "off".
 
+**Addresses that belong to nobody you know.** Some machines on the public DHT
+pass every packet on under an address of their own. Such an address can end up
+stored as one of yours, and a device that looks the network up then reaches
+another one through that machine. It isn't a member and can't read the traffic,
+but it sees which addresses talk, when and how much, and it adds delay. Nodes
+therefore tell each other, inside the encrypted session, where they see one
+another and which public addresses they have. If neither end recognises its own
+address for 3 minutes, both drop that path, avoid it for 6 hours and log
+`[path] ... is not ...'s own address`. This needs a version with the check on both
+ends. Local networks and addresses under `static_peers` are never dropped. DHT
+nodes that see this node at a foreign address are ignored as well.
+
 ### Transport and crypto
 
 | Variable | Default | Meaning |
@@ -155,7 +167,8 @@ Traffic relayed through another mesh node is **sealed end-to-end** for the desti
 | `ADMIN_TOFU` | off | `1` = a node with no pin trusts the first admin key a peer offers. Off, it shows the offered fingerprint and waits for you to confirm it (*Admin key* page). |
 | `ZERO_TRUST` | — | `1` = require zero trust locally (config `zero_trust: true`): no TOFU, no sealed-key gossip, no public exits. See [zero-trust.md](zero-trust.md). |
 | `ZT_STATE_FILE` | beside `APPROVALS_FILE` | Zero-trust records: delegations, device certificates, mode, ACL. |
-| `APGO_TRUST_DIR` | — | Root-owned trust directory (the pin, admin key and zero-trust state). Set by the desktop app; the client then ignores the config/env pin. |
+| `APGO_TRUST_BASE` | — | Root-owned folder in which the client keeps one trust directory per network (the pin, admin key and zero-trust state) once that network is zero trust. Set by the desktop app; the client then ignores the config/env pin. |
+| `APGO_TRUST_DIR` | — | Names one such directory outright. |
 
 ### Plumbing
 

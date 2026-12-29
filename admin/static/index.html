@@ -215,7 +215,7 @@
     <div id="ipConflict" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="selfApproval" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="adminOffer" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid #e6b400;border-radius:10px;font-size:13px">⚠ This device trusts no network admin yet, so it accepts any device that has the network key. Your other devices name an admin key: <a href="/adminkey" style="color:inherit">compare its fingerprint and confirm it</a>.</div>
-    <div id="dataPath" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
+    <div id="ztBanner" role="status" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="exitStatus" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div id="pubExitStatus" style="display:none;margin-bottom:14px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <div class="cards">
@@ -225,7 +225,7 @@
       </div>
       <div class="card">
         <div class="k">Name</div><div class="v" id="cName">—</div>
-        <div class="k" style="margin-top:10px">Node key</div><div class="v mono" id="cKey" title="This node's public-key fingerprint">—</div>
+        <div class="k" style="margin-top:10px">Device code</div><div class="v mono" id="cKey" title="Identifies this device. Compare it before you approve this device on another panel.">—</div>
       </div>
       <div class="card"><div class="k">Connected</div><div class="v" id="cCount">—</div></div>
       <div class="card"><div class="k">Uptime</div><div class="v" id="cUptime">—</div></div>
@@ -257,11 +257,13 @@
       </table>
     </div>
 
+    <div id="dataPath" style="display:none;margin-top:26px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;font-size:13px"></div>
     <h2>Client log</h2>
     <div class="panel"><pre id="log">Loading…</pre></div>
 
     <div class="foot"><span id="status">·</span></div>
   </main>
+  <div id="notice" role="status" style="display:none;position:fixed;left:50%;bottom:22px;transform:translateX(-50%);max-width:min(560px,92vw);padding:11px 16px;background:var(--panel);border:1px solid var(--accent);border-radius:10px;font-size:13.5px;z-index:200"></div>
 
 
   <!-- Node detail sheet: the per-link telemetry, plus every action that
@@ -277,7 +279,7 @@
       <div class="nodegrid">
         <div class="k">Overlay IP</div><div class="v mono" id="nodeIp">&mdash;</div>
         <div class="k">Endpoint</div><div class="v mono" id="nodeEp">&mdash;</div>
-        <div class="k">Key</div><div class="v mono" id="nodeKey">&mdash;</div>
+        <div class="k">Device code</div><div class="v mono" id="nodeKey">&mdash;</div>
         <div class="k">Path</div><div class="v" id="nodePath">&mdash;</div>
         <div class="k">Status</div><div class="v" id="nodeState">&mdash;</div>
         <div class="k">Connected</div><div class="v" id="nodeSince">&mdash;</div>
@@ -800,13 +802,14 @@ async function loadInfo(){
   document.getElementById("cName").innerHTML = esc(j.friendly_name || "—") +
     (j.exit_node ? ' <span class="exit-avail" title="Internal exit node — devices on this network can route their internet through this device">E</span>' : '') +
     (j.public_exit && j.public_exit.enabled ? ' <span class="exit-pub" title="Public exit node — any APGO user can reach the internet through this device">P</span>' : '');
-  document.getElementById("cKey").textContent = j.key_fp || "—";
+  document.getElementById("cKey").textContent = j.device_code || j.key_fp || "—";
   document.getElementById("cCount").textContent = j.sessions ?? "—";
   document.getElementById("cUptime").textContent = dur(j.uptime_seconds);
   const sec = document.getElementById("cSecurity");
   if(sec){
-    sec.innerHTML = "PQ " + (j.post_quantum ? '<span style="color:#38c172">on</span>' : '<span style="color:#e6b400">off</span>')
-      + " · admin " + (j.admin_trusted ? "key set" : "none");
+    const on = '<span style="color:#38c172">on</span>', warn = t => '<span style="color:#e6b400">' + t + '</span>';
+    const zt = j.zero_trust ? on : warn((j.zt_enforce_after || 0) * 1000 > Date.now() ? "trial" : "off");
+    sec.innerHTML = "Zero trust " + zt + "<br>PQ " + (j.post_quantum ? on : warn("off")) + (j.admin_trusted ? "" : "<br>" + warn("no admin yet"));
   }
   renderNat(j);
   // INBOUND REACHABILITY banner. If nothing has ever reached this node from
@@ -911,6 +914,7 @@ async function loadInfo(){
       }
     }
 
+    ztBanner(j);
     const dp = document.getElementById("dataPath");
     if (dp) {
       const d = j.data_path;
@@ -1066,7 +1070,7 @@ async function loadSessions(){
     return `
     <tr class="rowsel${nodeSel===s.remote?' active':''}" data-remote="${esc(s.remote)}">
       <td class="mono"><span class="dot${relayed?' relay':''}"></span>${esc(s.overlay_ip||"unknown")}${pending?' <span class="pending">pending</span>':''}${s.exit?' <span class="exit-avail" title="Internal exit node — devices on this network can route their internet through it">E</span>':''}${v6Badge(s, relayed)}${s.exit_failed?' <span class="exit-fail" title="This device has internal exit node enabled but its NAT setup FAILED — open that device\'s dashboard or log for the exact error">E&#10007;</span>':''}${s.active_exit?' <span class="exit-active" title="This device\'s internet traffic currently egresses through this exit node">&#127760; exit</span>':''}</td>
-      <td>${esc(s.name||"—")}</td>
+      <td>${nameCell(s)}</td>
       <td class="mono">${relayed?`via ${esc(s.via||"mesh")} <button type="button" class="relay-badge relay-retry" data-ip="${esc(s.overlay_ip||"")}" title="Relayed - no direct session yet. Click to retry a direct connection now.">relayed &#8635;</button>`:(isOverlayAddr(s.remote)?`<span title="Reached THROUGH the mesh: this is the overlay address of the node that forwards to this peer (e.g. a Kubernetes pod published on that node&#39;s hostPort). The session is real and direct - the endpoint simply belongs to the forwarding node, not to the peer itself.">${esc(s.remote)} <span class="via-mesh">via mesh</span></span>`:esc(s.remote))}</td>
       <td><span class="pill">${esc(s.key_fp||"—")}</span></td>
       <td style="text-align:center" title="Post-quantum encryption — change it in this node's Settings"><input type="checkbox" class="pqview" ${s.post_quantum?'checked':''} disabled tabindex="-1" aria-label="Post-quantum encryption"></td>
@@ -1094,7 +1098,79 @@ async function loadLogs(){
   if(atBottom) pre.scrollTop = pre.scrollHeight;
 }
 
+// A device that is not approved says itself what it is called. Show that, but
+// not as a fact.
+function nameCell(s){
+  if(s.name || !s.claimed_name) return esc(s.name||"—");
+  return '<span class="tdim" title="The device says so itself. Compare its device code before you approve it.">calls itself &ldquo;' + esc(s.claimed_name) + '&rdquo;</span>';
+}
+
 let adminConfigured = false;
+
+// ztBanner says, in one line at the top, how well this network is closed and
+// what to do next. Built from text nodes: names and dates only, no HTML.
+let ztBannerKey = "";
+function ztBanner(j){
+  const el = document.getElementById("ztBanner");
+  if(!el) return;
+  const appr = document.getElementById("selfApproval");
+  const required = j.zero_trust_required === true, after = j.zt_enforce_after || 0;
+  const cut = j.zt_uncertified || 0, code = j.device_code || j.key_fp || "";
+  let kind = "", text = "", link = "", href = "/zero-trust", color = "#e6b400";
+  if((j.admin_key_offers || []).length){
+    // the adminOffer banner says it
+  }else if(!j.admin_trusted && !j.admin_key_pinned){
+    kind = "nokey"; color = "#ff6b6b";
+    text = "\u26a0 This network has no admin yet. Any device that has the network key gets in, and nobody can remove one.";
+    link = "Create the admin password"; href = "/adminkey";
+  }else if(required && !after && adminConfigured){
+    kind = "unfinished";
+    text = "Your network is closed to everyone and is being finished. If this is still here after a minute, enter the admin password once more.";
+    link = "Finish setup";
+    if(appr) appr.style.display = "none";
+  }else if(required && !j.self_cert_valid && (!after || after*1000 <= Date.now())){
+    kind = "waiting"; color = "#ff6b6b";
+    text = "\u26a0 This device is waiting to be approved. Open the admin panel of a device that manages the network and approve this one. Its device code: " + code;
+    if(appr) appr.style.display = "none"; // the same thing, in other words
+  }else if(after*1000 > Date.now()){
+    kind = "trial";
+    text = "Zero trust starts blocking on " + new Date(after*1000).toLocaleString([], {dateStyle:"medium", timeStyle:"short"}) + ". "
+      + (cut ? cut + " connected device" + (cut === 1 ? " has" : "s have") + " no certificate yet and would be cut off." : "Every connected device has its certificate.");
+    link = cut ? "See which" : "Details"; if(!cut) color = "";
+  }else if(!required && adminConfigured){
+    kind = "off";
+    text = "Zero trust is off. A device that has the network key is hard to keep out for good.";
+    link = "Upgrade this network";
+  }
+  // "Later" hides the suggestion for a week; it never hides a warning.
+  const quiet = kind === "off" && Number(localStorage.getItem("ztLater") || 0) > Date.now();
+  if(!kind || quiet){ el.style.display = "none"; ztBannerKey = ""; return; }
+  el.style.display = ""; el.style.borderColor = color || "var(--line)";
+  if(ztBannerKey === text + link) return; // do not rebuild under the pointer
+  ztBannerKey = text + link;
+  el.textContent = text;
+  if(link){
+    const a = document.createElement("a");
+    a.href = href; a.textContent = link; a.style.color = "inherit"; a.style.fontWeight = "600";
+    el.append(" ", a);
+  }
+  if(kind === "off"){
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = "Later";
+    b.style.cssText = "float:right;background:none;border:0;color:var(--muted);font:inherit;cursor:pointer;padding:0 0 0 12px";
+    b.onclick = () => { localStorage.setItem("ztLater", String(Date.now() + 7*86400e3)); el.style.display = "none"; ztBannerKey = ""; };
+    el.append(b);
+  }
+}
+
+// notice shows what an action did, for a few seconds.
+let noticeTimer = 0;
+function notice(text){
+  const el = document.getElementById("notice");
+  el.textContent = text; el.style.display = "";
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { el.style.display = "none"; }, 9000);
+}
 
 // withAdminPassword opens the network-admin-password dialog on top of the
 // current sheet and runs run(password). run resolves to null on success or an
@@ -1247,18 +1323,24 @@ async function approveDevice(pubkey, label, action){
   modalNet = "main";
   if(!pubkey) return false;
   const approve = action !== "deny";
+  const code = ((lastSessions||[]).concat(...Object.values(netCodes)).find(x => x.pubkey === pubkey) || {}).code;
+  let said = "";
   const ok = await withAdminPassword({
     title: approve ? "Approve device" : "Deny device",
     who: (label||"device") + (approve ? " — lets it join and reach the network."
-                                      : " — refuses its request to join."),
+                                      : " — refuses its request to join.")
+      + (approve && code ? " Compare its device code first: " + code + ". The same code is on that device's own dashboard." : ""),
     ok: approve ? "Approve" : "Deny", danger: !approve,
     working: approve ? "Approving…" : "Denying…",
   }, async (password) => {
     const r = await fetch("/api/approve", {method:"POST", headers:{...XRW,"Content-Type":"application/json"},
       body: JSON.stringify({pubkey, action: approve ? "approve" : "deny", password, net})});
-    return r.ok ? null : ((await r.text()) || "Failed.");
+    if(!r.ok) return (await r.text()) || "Failed.";
+    try{ said = (await r.json()).message || ""; }catch(e){}
+    return null;
   });
   if(ok){
+    if(said) notice((label||"device") + ": " + said + ".");
     if(net !== "main") await loadNetSessions(net);
     await loadSessions();
   }
@@ -1400,6 +1482,7 @@ document.getElementById("rows").addEventListener("click", async (e) => {
 // panel showing a live rate that stopped updating the moment you opened it is
 // worse than showing no rate at all.
 let lastSessions = [];
+const netCodes = {}; // the same per guest network, for the device code
 let nodeSel = null;   // remote key of the row whose sheet is open
 
 function sessionByRemote(remote){
@@ -1437,7 +1520,7 @@ function renderNodeModal(){
   set("nodeWho", esc(s.overlay_ip || s.remote || "") + (s.name ? " &middot; " + esc(s.name) : ""));
   set("nodeIp", esc(s.overlay_ip || "unknown") + (s.ip_derived ? ' <span class="tdim">(derived, not confirmed)</span>' : ''));
   set("nodeEp", relayed ? 'via ' + esc(s.via || "mesh") + ' <button type="button" class="relay-badge relay-retry" data-ip="' + esc(s.overlay_ip || "") + '" title="Click to retry a direct connection now">relayed &#8635;</button>' : esc(s.remote || "—"));
-  set("nodeKey", '<span class="pill">' + esc(s.key_fp || "—") + '</span>');
+  set("nodeKey", '<span class="pill">' + esc(s.code || s.key_fp || "—") + '</span>');
   set("nodePath", esc(s.path || "unknown"));
   set("nodeState", s.approved === false
         ? '<span class="pending">pending approval</span>'
@@ -1629,6 +1712,7 @@ async function loadNetSessions(id){
     if(!r.ok){ tb.innerHTML = '<tr><td class="empty" colspan="7">Network instance not reachable yet.</td></tr>'; return; }
     list = await r.json();
   }catch(e){ return; }
+  netCodes[id] = Array.isArray(list) ? list : [];
   const cnt = document.getElementById("netCnt-"+id);
   if(cnt) cnt.textContent = Array.isArray(list) ? "("+list.length+")" : "";
   if(!Array.isArray(list) || list.length===0){
@@ -1651,7 +1735,7 @@ async function loadNetSessions(id){
                  :(canRevoke?`<button class="revoke" data-net="${esc(id)}" data-remote="${esc(s.remote)}" data-pubkey="${esc(s.pubkey||'')}" data-ip="${esc(s.overlay_ip||s.remote)}">Revoke</button>`:'')}
       </td>
       <td class="mono"><span class="dot${relayed?' relay':''}"></span>${esc(s.overlay_ip||"unknown")}${pending?' <span class="pending">pending</span>':''}${s.exit?' <span class="exit-avail" title="Internal exit node on this network">E</span>':''}${s.exit_failed?' <span class="exit-fail" title="This device has internal exit node enabled but its NAT setup FAILED — open that device\'s dashboard or log for the exact error">E&#10007;</span>':''}${s.active_exit?' <span class="exit-active">&#127760; exit</span>':''}</td>
-      <td>${esc(s.name||"—")}</td>
+      <td>${nameCell(s)}</td>
       <td class="mono">${relayed?`via ${esc(s.via||"mesh")} <button type="button" class="relay-badge relay-retry" data-ip="${esc(s.overlay_ip||"")}" title="Click to retry a direct connection now">relayed &#8635;</button>`:(isOverlayAddr(s.remote)?`<span title="Reached THROUGH the mesh: this is the overlay address of the node that forwards to this peer (e.g. a Kubernetes pod published on that node&#39;s hostPort). The session is real and direct - the endpoint simply belongs to the forwarding node, not to the peer itself.">${esc(s.remote)} <span class="via-mesh">via mesh</span></span>`:esc(s.remote))}</td>
       <td><span class="pill">${esc(s.key_fp||"—")}</span></td>
       <td>${relayed?'—':rel(s.since_unix)}</td>
@@ -2331,7 +2415,7 @@ document.getElementById("cfgRevoke").addEventListener("click", async ()=>{
 document.getElementById("nodeSettings").addEventListener("click", ()=>{
   const s = sessionByRemote(nodeSel); if(!s) return;
   closeNodeModal();
-  openCfgModal(s.pubkey, (s.overlay_ip || s.remote || "node") + (s.name ? " · " + s.name : ""));
+  openCfgModal(s.pubkey, (s.overlay_ip || s.remote || "node") + (s.name ? " · " + s.name : (s.claimed_name ? " · calls itself “" + s.claimed_name + "”" : "")));
 });
 
 // "relayed" badge: ask the local client to retry a direct connection now.

@@ -85,7 +85,7 @@ func setBootStart(enable bool) error {
 	if err != nil {
 		return err
 	}
-	return runElevatedPS(prepareSysDirPS() + trustDirPS(c) + bootTaskInstallPS(bat))
+	return runElevatedPS(prepareSysDirPS() + trustBasePS() + bootTaskInstallPS(bat))
 }
 
 // bootTaskInstallPS returns elevated PowerShell that writes the boot launcher

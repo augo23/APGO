@@ -107,6 +107,7 @@ type SessionInfo struct {
 	OverlayIP   string `json:"overlay_ip"`   // announced or key-derived overlay address
 	Name        string `json:"name"`         // friendly name the peer advertises, if any
 	KeyFP       string `json:"key_fp"`       // short fingerprint of the peer static key
+	Code        string `json:"code"`         // longer one, for comparing before an approval (peerKeyCode)
 	PubKey      string `json:"pubkey"`       // base64 peer static key
 	Role        string `json:"role"`         // "initiator" or "responder"
 	Approved    bool   `json:"approved"`     // admission control: peer is admin-approved
@@ -143,6 +144,13 @@ type SessionInfo struct {
 	// Asleep: a phone that nobody is using. It said it would be silent and is
 	// back with its next packet, so an old LastSeenUnix is normal (quietpeer.go).
 	Asleep bool `json:"asleep,omitempty"`
+	// ApprovedAt is when an admin signed this device's approval (0 = none). Under
+	// zero trust Approved means "has a valid certificate", and this tells an
+	// approved device still waiting for one from a stranger.
+	ApprovedAt int64 `json:"approved_at,omitempty"`
+	// ClaimedName is what a device that is not admitted calls itself: unproven,
+	// shown beside its request to join.
+	ClaimedName string `json:"claimed_name,omitempty"`
 
 	// Traffic is the per-peer byte accounting (peerstats.go): lifetime totals
 	// and the current smoothed rate in each direction. Present on every row
@@ -291,7 +299,7 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 		return
 	}
 	send := func(f []byte) {
-		if f != nil {
+		if f != nil && ztMayTell(f, s.peerStatic) {
 			recordPushed(s.peerStatic, f) // no need to repeat it soon (recordsync.go)
 			_ = sendPacket(GlobalConn, raddr, s, f)
 		}
@@ -302,6 +310,7 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	// admin password, and a rotation must actually shut unapproved devices
 	// out (netconfig.go).
 	peerAdmitted := mayReceiveAdminSecrets(s.peerStatic)
+	send(buildPathReport(raddr)) // is there a machine in between? (forwarder.go)
 	send(buildAdminSeed())
 	// Zero-trust records first: delegations must arrive before the records
 	// their delegates signed, and a new device needs its certificate before
@@ -381,6 +390,21 @@ func resolvePeerName(pub [32]byte) string {
 		return rec.Name
 	}
 	return ""
+}
+
+// peerKeyCode is the device code: 80 bits of the hash peerKeyFingerprint takes
+// 48 from, in groups of four. The fingerprint labels rows; it is too short to
+// decide by, because a key that shares 48 bits with somebody else's can be
+// searched for. The code starts with the fingerprint, so a device that shows
+// only that can still be compared.
+func peerKeyCode(pub []byte) string {
+	h := sha256.Sum256(pub)
+	s := hex.EncodeToString(h[:10])
+	groups := make([]string, 0, 5)
+	for ; len(s) > 0; s = s[4:] {
+		groups = append(groups, s[:4])
+	}
+	return strings.Join(groups, "-")
 }
 
 func peerKeyFingerprint(pub []byte) string {
@@ -1278,6 +1302,13 @@ func startControlServer(socketPath string) {
 			"zero_trust":          ztActive(),
 			"zero_trust_required": ztRequired(),
 			"self_cert_valid":     ztCertValid(gKP.pub),
+			// When the network starts blocking (Unix seconds; 0 = zero trust is
+			// not switched on), and how many connected devices it would block.
+			"zt_enforce_after": ztEnforceAfter(),
+			"zt_uncertified":   ztUncertifiedPeers(),
+			"trust_dir":        ztTrustDir() != "",
+			// The device code a person compares before approving a device.
+			"device_code": peerKeyCode(gKP.pub[:]),
 			// Admission control: whether the network gates new devices, and whether
 			// THIS node has been approved (used by the mobile "pending" banner).
 			"admission_required": admissionRequired(),
@@ -1712,7 +1743,7 @@ func startControlServer(socketPath string) {
 	})
 
 	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, GlobalSessions.Snapshot())
+		writeJSON(w, http.StatusOK, fillIdentity(GlobalSessions.Snapshot()))
 	})
 
 	// Join details for building a "join QR" on the admin panel. Contains the PSK,
@@ -1964,7 +1995,9 @@ func startControlServer(socketPath string) {
 	mux.HandleFunc("/api/zt", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			writeJSON(w, http.StatusOK, ztStatus())
+			st := ztStatus()
+			st["mode_holders"] = ztModeHolders()
+			writeJSON(w, http.StatusOK, st)
 		case http.MethodPost:
 			var req struct {
 				Kind   string          `json:"kind"`

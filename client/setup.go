@@ -41,6 +41,11 @@ type setupData struct {
 	Address      string `json:"address"` // optional static overlay IP/CIDR
 	FriendlyName string `json:"friendly_name"`
 	PostQuantum  bool   `json:"post_quantum"`
+	// AdminKeyFP and ZeroTrust are set when the panel CREATES the network: it
+	// makes the admin key first, so this node is closed from its first packet
+	// (admin/securestart.go).
+	AdminKeyFP string `json:"admin_key_fp,omitempty"`
+	ZeroTrust  bool   `json:"zero_trust,omitempty"`
 	// Discovery server and its credential ("user:pass" or a bare token).
 	RendezvousServers []string `json:"rendezvous_servers,omitempty"`
 	RendezvousAuth    string   `json:"rendezvous_auth,omitempty"`
@@ -137,6 +142,12 @@ func applySetupFile(cfg *ClientConfig) {
 	if s.PostQuantum {
 		cfg.PostQuantum = true
 	}
+	if s.Join == nil && s.AdminKeyFP != "" && cfg.NetworkName == s.NetworkName {
+		if cfg.AdminKeyFP == "" {
+			cfg.AdminKeyFP = s.AdminKeyFP
+		}
+		cfg.ZeroTrust = cfg.ZeroTrust || s.ZeroTrust
+	}
 }
 
 func needsSetup(cfg *ClientConfig) bool {
@@ -183,6 +194,15 @@ func runSetupServerAndWait(sock string) {
 			s.NetworkName, s.PSK, s.OverlayCIDR = jp.NetworkName, jp.PSK, jp.OverlayCIDR
 			s.PostQuantum = jp.PostQuantum == nil || *jp.PostQuantum
 			s.RendezvousServers, s.RendezvousAuth = nil, ""
+			s.AdminKeyFP, s.ZeroTrust = "", false // the code says so itself
+		}
+		if s.AdminKeyFP != "" && normalizeAdminKeyFP(s.AdminKeyFP) == "" {
+			http.Error(w, "that is not an admin key fingerprint", http.StatusBadRequest)
+			return
+		}
+		if s.ZeroTrust && s.AdminKeyFP == "" {
+			http.Error(w, "zero trust needs the network's admin key fingerprint", http.StatusBadRequest)
+			return
 		}
 		s.NetworkName = strings.TrimSpace(s.NetworkName)
 		s.PSK = strings.TrimSpace(s.PSK)
@@ -253,5 +273,9 @@ func runSetupServerAndWait(sock string) {
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
 	log.Printf("[setup] node not configured — open the admin dashboard to set the network name + PSK (waiting)…")
-	_ = srv.Serve(ln)
+	err = srv.Serve(ln)
+	// Never return: this process has no network, and going on without one it got
+	// as far as creating the node's key file before the exit above cut it off.
+	time.Sleep(10 * time.Second)
+	log.Fatalf("[setup] the setup server stopped: %v", err)
 }

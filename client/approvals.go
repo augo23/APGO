@@ -72,8 +72,14 @@ func warnIfSelfUnapproved() {
 }
 
 func admissionRequired() bool {
-	return adminKeySet() || ztActive()
+	return adminKeySet() || adminKeyAwaited() || ztActive()
 }
+
+// adminKeyAwaited reports whether this node knows WHICH admin key its network
+// has (it is pinned) but has not received the key itself yet. Nothing can be
+// verified in that state, so nobody is approved: before, such a node took
+// "no key" for "a network without an admin" and let every device in.
+func adminKeyAwaited() bool { return adminKeyPinned() != "" && !adminKeySet() }
 
 // --- data-plane enforcement toggle ----------------------------------------
 
@@ -168,6 +174,9 @@ func admissionEnforced() bool {
 	if !admissionRequired() {
 		return false // no admin key — nothing to gate
 	}
+	if adminKeyAwaited() {
+		return true // closed until the pinned admin key arrives, with its approvals
+	}
 	if !approvals.hasAnyApproval() {
 		// Approvals have never been issued on this network. Do not retro-fit a
 		// gate onto a fleet that never had one; say so, once, so the state is
@@ -207,10 +216,10 @@ var (
 // where is a short label ("ingress", "relay-in", "egress", …) so the log says
 // which path a peer is being blocked on.
 func admissionOK(pub [32]byte, where string) bool {
+	if ztWarnOnly() && pub != gKP.pub && !ztCertValid(pub) {
+		ztNoteUncertified(pub, where) // approved or not: it will be cut off
+	}
 	if admitted(pub) {
-		if ztWarnOnly() && pub != gKP.pub && !ztCertValid(pub) {
-			ztNoteUncertified(pub, where)
-		}
 		return true
 	}
 	enforcing := admissionEnforced()

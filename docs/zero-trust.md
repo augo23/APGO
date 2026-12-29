@@ -1,14 +1,17 @@
 # Zero-trust networks
 
-Networks are zero trust by default from the moment their admin key is created
-(see [New networks](#new-networks)). Without zero trust, an APGO network trusts
+A network you create in APGO is zero trust from its first packet (see
+[New networks](#new-networks)). An older one is moved over with one button, and
+nothing is cut off while it moves ([Upgrading](#upgrading-an-existing-network)).
+Without zero trust, an APGO network trusts
 every node that knows the PSK until an admin says otherwise. Zero-trust mode
 removes that trust:
 
 - **No trust from the PSK.** A peer is admitted only if it holds a valid
   device certificate signed by the network admin. Without one, its data is
   dropped from the first packet, and it may exchange only the control frames
-  it needs to get certified.
+  it needs to get certified. It is told nothing about other devices: no names,
+  addresses, settings, shares or services.
 - **The admin key never comes from a peer.** Every node pins it by fingerprint
   and refuses any other key. Sealed admin keys are no longer gossiped. (Nodes on
   networks without zero trust don't take a peer's word for it either: see
@@ -61,7 +64,7 @@ that file.
 | Record | Signed by | Contents |
 |---|---|---|
 | Delegation | root | An admin device's public key, a name and a validity window. A later revocation cancels it. |
-| Device certificate | root or an admin device | A node's key, overlay IP, name, tags, the exit right and a validity window (7 days by default). The highest serial wins. |
+| Device certificate | root or an admin device | A node's key, overlay IP, name, tags, the exit right and a validity window (30 or 90 days, see [Renewal](#renewal)). The highest serial wins. |
 | Mode | root | On or off, the time enforcement starts, and the certificate lifetime. |
 | ACL | root or an admin device | Ordered access rules (see below). |
 
@@ -74,18 +77,24 @@ first.
 
 ## New networks
 
-Creating the network admin key also switches zero trust on, unless you clear
-the *Zero trust* checkbox next to the password (or run `genkey` with
-`ZERO_TRUST_DEFAULT=0`). The panel that creates the key:
+Settings on the desktop app and the setup page of a container ask how the device
+gets its network:
 
-1. certifies itself and every device connected at that moment, with the exit
-   right for those acting as an exit;
-2. publishes the mode, last, and only if its own certificate was accepted. If
-   any step fails, zero trust stays off and the panel says so.
+- **Create a new network.** Type a name and an admin password. The app generates
+  the network key and the admin key before anything connects, and pins the admin
+  key, so the device lets nobody in from the first packet. Once it runs on the
+  network it signs its own certificate and publishes the zero-trust mode, usually
+  within seconds. If the app is closed before that, the network stays closed, and
+  the **Zero trust** page asks for the password to finish.
+- **Join a network with a code.** The code carries the admin key's fingerprint,
+  so nothing has to be confirmed by hand.
+- **Join a network by hand** with its name and key.
 
-If no other device is connected, the rules are enforced at once. Otherwise
-nodes only warn for the first 24 hours. Approve any device that was offline
-before then.
+To add a device, let it scan or paste the join QR or code, then approve it on the
+dashboard. Before you approve, compare the *device code* the dashboard shows with
+the one on the new device. The name beside it is only what the device calls
+itself. Approving also signs the certificate, and the device is let in about a
+second later.
 
 What differs from a network without zero trust:
 
@@ -95,55 +104,84 @@ What differs from a network without zero trust:
 - Public exit nodes are off.
 - Certified devices can still all reach each other until you publish an ACL.
 
-The container panel creates its own admin device key (valid for 5 years) and
-renews certificates by itself, so they last 7 days. The desktop app has no key
-it can use unattended, so there they last 90 days. See [Renewal](#renewal).
+A network that gets its name and key from environment variables or a config file
+(`easy-deploy.sh`, `NETWORK_NAME`/`PSK`) has no admin yet and starts **open**: any
+device with the PSK gets in. The dashboard says so until you create the admin
+password there. That switches zero trust on in the same step, unless you clear the
+checkbox (or run `genkey` with `ZERO_TRUST_DEFAULT=0`). If other devices are
+connected at that moment, they are certified first, and nothing is blocked for the
+first 24 hours. Create the admin password before you add other devices.
 
-Networks that already had an admin key are not changed. Use the steps below.
+## Upgrading an existing network
 
-## Switching it on for an existing network
+1. Update APGO on every device. Older versions keep working, but they don't
+   block anyone themselves.
+2. Open the **Zero trust** page on a panel that holds the main admin key,
+   preferably on a machine that is always on, because a container panel renews
+   the certificates by itself. If the page says the key is not there, open the
+   panel of the device where the network was created.
+3. Read the list of devices that would not get a certificate, and approve the
+   ones you know on the dashboard.
+4. Choose a trial period (24 hours, 3 days or 7 days), type the admin password and
+   click **Upgrade this network**.
 
-Do this from the **Zero trust** page of an admin panel (the `overlay-admin`
-dashboard or the desktop app). It is in the navigation bar next to Network.
+The upgrade copies the network as it works today. Every approved device that is
+connected gets a certificate for the address it uses now, and stays an exit node
+if it is one. The mode is published last, and only if the panel's own certificate
+was accepted, so a failure on the way changes nothing. It can be run again at any
+time and signs only what is missing.
 
-1. **Pin the admin key everywhere.** Each node needs `admin_key_fp`. Join QRs
-   and join codes from the panel already carry it. On a node set up some other way, set
-   `admin_key_fp` in its config or `ADMIN_KEY_FP` in its environment. In
-   zero-trust mode a node with no pin can never learn the admin key.
-2. **Create an admin device.** Click *Make this an admin device* on the panel
-   you will use day to day. If the root password is entered, it certifies the
-   new key at once. Otherwise certify the key it shows from a panel that holds
-   the root key. The desktop app encrypts that key with a passphrase. The
-   container panel keeps it in a 0600 file beside the admin key, which lets it
-   renew certificates on its own every 10 minutes. On a phone, tap *Make this
-   phone an admin device* in Settings. That copies the phone's key, which you
-   then paste into *Certify admin device* on a panel.
-3. **Certify the devices.** *Certify all approved devices* issues a
-   certificate for every approved device at the address it has now, with the
-   tags you type next to it. Use *Issue* (or *Reissue*) on a row for a single
-   device, for example to change its tags or give it the exit right.
-   From then on, approving a device also certifies it.
-4. **Publish an ACL (optional).** See below.
-5. **Switch the mode on.** Choose a delay (60 minutes by default) and a
-   certificate lifetime. Until the delay ends, nodes only *warn*: they log
-   every uncertified peer they would block. Check the panel's certificate
-   list and the client logs (`[zt]` lines) for devices you missed. Once the
-   delay ends, enforcement begins on every node.
+During the trial nothing is blocked. The page lists what would be, and which
+devices have not confirmed the new rule. A device that was switched off gets its
+certificate when it connects: by itself on a container panel, or after you click
+**Certify** on a desktop one. When the page says *ready*, wait for the end of the
+trial or click **Start blocking now**. **3 more days** extends the trial, and
+**Switch off** goes back.
 
-To switch zero trust off, publish the mode again with *Switch off*. Nodes
-that have zero trust required locally (see below) keep refusing TOFU and
-sealed-key gossip, but they stop requiring certificates.
+A device that connects for the first time after the trial waits for your approval
+like any new device. It is not lost.
+
+To switch zero trust off later, use *Advanced → Switch zero trust on → Switch off*.
+Nodes that have zero trust required locally (see below) keep refusing
+peer-offered keys and sealed-key gossip, but stop requiring certificates.
+
+### Advanced: one step at a time
+
+*Advanced* on the same page does the steps separately:
+
+- **Admin devices.** *Make this an admin device* gives a panel a key of its own.
+  If the root password is entered, it is certified at once. Otherwise certify the
+  key it shows from a panel that holds the root key. The desktop app encrypts that
+  key with a passphrase. The container panel keeps it in a 0600 file beside the
+  admin key, which lets it renew certificates on its own. On a phone, tap *Make
+  this phone an admin device* in Settings. That copies the phone's key, which you
+  then paste into *Certify another admin device* on a panel.
+- **Certificates.** *Issue* or *Reissue* on a row changes one device's address,
+  tags or exit right. *Certify all approved devices* does it for all of them.
+- **Access rules.** See below.
+- **Mode.** With a delay and a certificate lifetime of your choice.
+
+A node set up without a join code needs the admin key's fingerprint
+(`admin_key_fp` in its config, or `ADMIN_KEY_FP`). In zero-trust mode a node that
+has neither the key nor a pin cannot learn the key from its peers.
 
 ### Renewal
 
-Certificates are short-lived on purpose. A panel renews any certificate that
-is past half its lifetime and not revoked. The container panel does this on
-its own. The desktop panel renews whenever you enter the admin password or
-passphrase for any signed action (at most once an hour), or when you click
-*Renew certificates*. It shows a warning when a quarter of a certificate's
-lifetime is left. A device that stays offline past its expiry is renewed when
-it comes back, as long as it has been gone for less than one lifetime. After
-that, issue its certificate again by hand.
+Certificates run out on purpose: 30 days on a network created or upgraded from a
+container panel, 90 days from the desktop app. A panel renews any certificate that
+is past half its lifetime and not revoked.
+
+- **The container panel** has an admin device key it can use unattended (valid for
+  5 years), and does this on its own every 10 minutes. *Let this panel renew
+  certificates* gives it that key if it has none yet.
+- **The desktop app** renews whenever you enter the admin password or passphrase
+  for any signed action (at most once an hour), or when you click *Renew
+  certificates*. It shows a warning when a quarter of a certificate's lifetime is
+  left.
+
+A device that stays offline past its expiry is renewed when it comes back, as long
+as it has been gone for less than one lifetime. After that, issue its certificate
+again by hand.
 
 ## Access rules
 
@@ -177,23 +215,29 @@ the internet back only as a reply to a flow it saw going out.
 
 The desktop app runs the client as root (macOS) or SYSTEM (Windows). On a
 zero-trust network, the client's admin pin must not come from a file the
-logged-in user can edit. When **Zero-trust network** is ticked in Settings,
-or the running client reports that zero trust is required, each connect
-creates a root-owned trust directory:
+logged-in user can edit. So the client keeps one trust directory per network in a
+folder only root or SYSTEM can write:
 
 - macOS: `/Library/Application Support/APGO/trust` (`root:wheel`, 755)
 - Windows: `%ProgramData%\APGO\trust` (writable only by Administrators and SYSTEM)
 
-The connect step writes `admin_key_fp` into that directory once and never
-overwrites it. The client then reads its pin, the admin public key and
-`zt-state.json` only from there. It ignores `ADMIN_KEY_FP` in the config and
-the environment. It accepts `ADMIN_PUBLIC_KEY` only if the key matches the
-pin. If the directory or its parent is a symlink, or can be written by
-anyone other than root, the client refuses to trust any admin key. A copy of
-the learned key is still written to the user's folder, but only for display.
+The client creates a network's directory by itself, as soon as **Zero-trust
+network** is ticked for it in Settings or the network switches zero trust on. It
+writes the pin once and never overwrites it. From then on it reads its pin, the
+admin public key and `zt-state.json` only from there. It ignores `ADMIN_KEY_FP` in
+the config and the environment, and accepts `ADMIN_PUBLIC_KEY` only if the key
+matches the pin. If the directory or its parent is a symlink, or can be written by
+anyone other than root, the client refuses to trust any admin key. A copy of the
+learned key is still written to the user's folder, but only for display.
 
-To change the pin on such a machine, delete the trust directory as an
-administrator and connect again.
+On a network that is only being upgraded, the directory also holds a marker file,
+`follow_network`. The anchors are protected all the same, but when blocking starts
+is the network's decision, so a computer that reconnects during the trial does not
+start blocking early.
+
+To change the pin on such a machine, disconnect, delete the network's directory
+under `trust` as an administrator (`admin_key_fp` in it shows which admin key it
+belongs to) and connect again.
 
 ## Settings
 
@@ -202,7 +246,8 @@ administrator and connect again.
 | `zero_trust: true` | client config | Require zero trust locally: no TOFU, no sealed-key gossip, 'Q' frames ignored, and public exits off, even before the network announces the mode. The pin is required. |
 | `ZERO_TRUST=1` | client environment | Same as `zero_trust: true`. |
 | `ZT_STATE_FILE` | client environment | Where the records are kept. The default is `zt-state.json` beside `APPROVALS_FILE`, or in the trust directory when there is one. |
-| `APGO_TRUST_DIR` | client environment | The root-owned trust directory described above. The desktop app sets it. |
+| `APGO_TRUST_BASE` | client environment | The root-owned folder with one trust directory per network, described above. The desktop app sets it. |
+| `APGO_TRUST_DIR` | client environment | Names one trust directory outright, for a client you launch yourself. |
 | `ZT_DELEGATE_KEY_FILE` | mobile core | The phone's admin device key. The apps set it to a file in the per-network state folder. |
 | `zero_trust` | join QR and join code | Set by a panel whose network runs zero trust. A device that scans the QR requires zero trust locally from its first connect. |
 
@@ -210,12 +255,16 @@ administrator and connect again.
 
 `GET /api/zt` on a node's control socket returns the mode, the ACL, every
 certificate (with its validity, signer and time left), the delegations, this
-node's own certificate, and how many packets were dropped. `POST /api/zt`
+node's own certificate, and how many packets were dropped. During a trial, `trial`
+lists what this node would have blocked and why, and `mode_holders` the devices
+known to have the current mode. `POST /api/zt`
 with `{"kind":"cert"|"delegation"|"mode"|"acl","record":{…}}` submits a
 signed record. The node checks it, stores it and gossips it.
 
-`/api/info` also reports `zero_trust` (enforced), `zero_trust_required` and
-`self_cert_valid`.
+`/api/info` also reports `zero_trust` (enforced), `zero_trust_required`,
+`zt_enforce_after`, `zt_uncertified` (connected devices without a certificate),
+`self_cert_valid`, `trust_dir` and `device_code`. `/api/sessions` adds each
+device's `code`, and `claimed_name` for one that has not been admitted.
 
 ## Limits
 
@@ -231,7 +280,14 @@ signed record. The node checks it, stores it and gossips it.
 - **Key storage.** ML-DSA keys can't live in the Secure Enclave or Android
   Keystore, which offer only classical algorithms. Admin device keys are
   protected by the app sandbox on phones and by a passphrase on desktop.
+- **Secondary networks.** A network a device joins as a guest uses approvals, and
+  gets certificates only if its own admin switches zero trust on there.
+- **Replaying an old "off".** Records have a counter, and a node never goes back
+  to an older one it has seen. A device that has never seen the network's current
+  mode could be shown an older signed one, such as *off*. A device that joined with
+  a code from a zero-trust network is not affected, because it requires zero trust
+  locally.
 - **The PSK still matters.** It still hides the network from outsiders and
   encrypts the transport. Zero trust stops a PSK holder without a certificate
-  from reaching anything, but that holder can still see which nodes are
-  online.
+  from reaching anything and from learning names, addresses or services, but that
+  holder can still see which nodes are online.

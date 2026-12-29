@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"testing"
 	"time"
 )
@@ -102,5 +103,37 @@ func TestRecordRequest(t *testing.T) {
 	quietOp(s, quietNeed, 0)
 	if s.quiet.neededAt.Load() != first || recordDue(s.peerStatic, rec) {
 		t.Fatal("asking again at once makes us send everything again")
+	}
+}
+
+// What a peer sends right after we restart is sealed with the key we no longer
+// have. The peer counts it as delivered, so it is asked for again once there is
+// a new key, and only then.
+func TestLostRecordsAreAskedForAgain(t *testing.T) {
+	_, ss, got := quietNet(t, 1)
+	pqHealReset(t)
+	peer := ss[0].peerStatic
+	asked := func() (n int) {
+		time.Sleep(pqHealAskAfter + 100*time.Millisecond)
+		for _, f := range got(0) {
+			if bytes.Equal(f, buildQuietFrame(quietNeed, 0)) {
+				n++
+			}
+		}
+		return n
+	}
+	pqHealEstablished(peer)
+	if n := asked(); n != 0 {
+		t.Fatalf("nothing was lost, but %d requests were sent", n)
+	}
+	pqHealUnopenable(peer, ss[0].addr)
+	pqHealUnopenable(peer, ss[0].addr)
+	pqHealEstablished(peer)
+	if n := asked(); n != 1 {
+		t.Fatalf("%d requests after lost frames, want 1", n)
+	}
+	pqHealEstablished(peer)
+	if n := asked(); n != 0 {
+		t.Fatalf("asked %d more times for records that arrived", n)
 	}
 }

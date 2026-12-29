@@ -102,13 +102,9 @@ func doConnect() {
 	// The socket now lives in the root-owned system dir; tell the client which
 	// user to hand it to (see client/ctlsock_unix.go).
 	env += " CONTROL_SOCKET_OWNER=" + q(socketOwnerEnv())
-	// Zero trust: enroll the client in the root-owned trust directory, so it
-	// takes its trust anchors from there instead of ~/.apgo (trustdir.go).
-	trust := ""
-	if pin, ok := trustEnrollment(c); ok {
-		trust = trustDirScript(pin)
-		env += " APGO_TRUST_DIR=" + q(trustDirPath())
-	}
+	// Zero trust: where the client keeps its trust anchors, root-owned, instead
+	// of in ~/.apgo (trustdir.go).
+	env += " APGO_TRUST_BASE=" + q(trustBasePath())
 	// Hand ~/.apgo back to the user before launching anything as root.
 	//
 	// The client runs privileged, so any file or directory it creates here is
@@ -133,7 +129,7 @@ func doConnect() {
 		os.Getuid(), os.Getgid(), q(appDir()))
 
 	// Root-owned state dir + root-owned client copy. Same single admin prompt.
-	prep := prepareSysDirScript() + trust
+	prep := prepareSysDirScript() + trustBaseScript()
 
 	// Launch detached: redirect all std fds (no controlling terminal — no nohup,
 	// which fails under privileged exec) and background it; the child reparents

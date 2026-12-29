@@ -448,6 +448,9 @@ func (t *SessionTable) RecordSuccess(addr *net.UDPAddr) {
 }
 
 func (t *SessionTable) ShouldSkip(addr *net.UDPAddr) bool {
+	if isForwardedPath(addr) {
+		return true
+	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	b := t.peerBackoff[addr.String()]
@@ -1019,6 +1022,9 @@ func (t *SessionTable) deliverPacket(raddr *net.UDPAddr, typ byte, body []byte, 
 		return true
 	}
 
+	if typ == PktMsg1 && isForwardedPath(raddr) {
+		return true // the peer reaches us another way (forwarder.go)
+	}
 	if typ == PktMsg1 && ignoreWhileDormant(raddr) {
 		return true // power.go
 	}

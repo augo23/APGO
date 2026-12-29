@@ -60,12 +60,16 @@ const (
 	// pqResetFrame asks the offerer to run a fresh ML-KEM exchange. It is a
 	// negotiation frame (never wrapped); older builds ignore it.
 	pqResetFrame = 'j'
+	// pqHealAskAfter is how long after a fresh key the records lost before it
+	// are asked for: the other side may still be waiting for our reply.
+	pqHealAskAfter = time.Second
 )
 
 type pqHealPeer struct {
 	bad         int
 	established time.Time
 	lastAction  time.Time
+	lost        bool // frames from this peer were dropped unread
 }
 
 var (
@@ -92,7 +96,12 @@ func pqHealEstablished(peer [32]byte) {
 	h := pqHealGet(peer)
 	h.bad = 0
 	h.established = time.Now()
+	lost := h.lost
+	h.lost = false
 	pqHealMu.Unlock()
+	if lost {
+		time.AfterFunc(pqHealAskAfter, func() { requestRecordsFrom(peer) })
+	}
 }
 
 // pqHealOpened records a frame from peer that unwrapped correctly.
@@ -106,6 +115,12 @@ func pqHealOpened(peer [32]byte) {
 
 // pqHealUnopenable is called for a wrapped frame from peer that did not open.
 func pqHealUnopenable(peer [32]byte, raddr *net.UDPAddr) {
+	// A peer hands over its records (admin decisions, certificates) as soon as
+	// it hears from us, and that is exactly when they cannot be opened. It
+	// counts them as delivered, so they have to be asked for again.
+	pqHealMu.Lock()
+	pqHealGet(peer).lost = true
+	pqHealMu.Unlock()
 	// Our own offer is in flight: the responder has already switched to the
 	// new key and its frames cannot open until its reply reaches us. Normal.
 	// (If the reply never comes, the keepalive tick re-sends the offer.)

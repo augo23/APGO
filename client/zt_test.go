@@ -288,7 +288,7 @@ func TestZTControlFrameGate(t *testing.T) {
 			t.Fatalf("signed/PQ frame %q refused from an unadmitted peer", k)
 		}
 	}
-	for _, k := range []byte{'X', 'T', 'A', 'R', 'C', 'E', 'N'} {
+	for _, k := range []byte{'X', 'T', 'A', 'R', 'C', 'E'} {
 		if ztControlAllowed(k, stranger, true) {
 			t.Fatalf("frame %q accepted from an unadmitted peer", k)
 		}

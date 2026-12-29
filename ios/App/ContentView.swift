@@ -18,9 +18,9 @@ struct ContentView: View {
     // Multi-network: all saved profiles + the selected one. `config` is the
     // working copy of the selected profile; every change is written back into
     // its slot and persisted (see .onChange below).
-    @State private var networks: [OverlayConfig] = OverlayConfig.loadAll()
-    @State private var selected: Int = OverlayConfig.loadSelectedIndex()
-    @State private var config = OverlayConfig.load()   // persisted across launches
+    @State private var networks: [OverlayConfig]
+    @State private var selected: Int
+    @State private var config: OverlayConfig   // persisted across launches
     @State private var octet: String = "30"
     @State private var showSettings = false
     @State private var peers: [Peer] = []
@@ -35,6 +35,14 @@ struct ContentView: View {
     @State private var approvePassword = ""
     @State private var approveError: String? = nil
     @State private var approveBusy = false
+
+    /// networks: what OverlayConfig.loadInBackground returned (never empty).
+    init(networks: [OverlayConfig]) {
+        let i = min(max(0, OverlayConfig.loadSelectedIndex()), networks.count - 1)
+        _networks = State(initialValue: networks)
+        _selected = State(initialValue: i)
+        _config = State(initialValue: networks[i])
+    }
 
     private var isBusy: Bool {
         tunnel.status == .connecting || tunnel.status == .disconnecting || tunnel.status == .reasserting
@@ -678,4 +686,4 @@ struct ContentView: View {
     }
 }
 
-#Preview { ContentView().environmentObject(AppLock()) }
+#Preview { ContentView(networks: [OverlayConfig()]).environmentObject(AppLock()) }

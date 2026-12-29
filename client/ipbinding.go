@@ -488,6 +488,11 @@ func (t *ipBindingTable) OwnedBy(pub [32]byte, ip string, bind bool) bool {
 		return v.ok
 	}
 	res := t.owns(pub, ip, bind)
+	if res && bind && ztWarnOnly() && inOverlaySubnet(ip) {
+		if c, ok := ztCertFor(pub); ok && c.rec.OverlayIP != ip {
+			ztNoteTrial(pub, "it uses "+ip+", but its certificate is for "+c.rec.OverlayIP)
+		}
+	}
 	t.mu.Lock()
 	if len(t.verdicts) >= ipBindingMaxVerdicts {
 		t.verdicts = map[verdictKey]verdict{}
@@ -629,8 +634,13 @@ func sourceAllowedFrom(pub [32]byte, src string) bool {
 }
 
 func isKnownExit(pub [32]byte) bool {
-	if ztActive() && !ztMayExit(pub) {
-		return false // zero trust: only a certificate makes a node an exit
+	if ztRequired() && !ztMayExit(pub) {
+		if ztActive() {
+			return false // zero trust: only a certificate makes a node an exit
+		}
+		if ztCertValid(pub) {
+			ztNoteTrial(pub, "it is used as an exit node, but its certificate does not allow that")
+		}
 	}
 	exitMu.Lock()
 	defer exitMu.Unlock()

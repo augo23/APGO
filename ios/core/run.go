@@ -398,7 +398,10 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	for _, p := range cfg.StaticPeers {
 		peer := p
 		addKnownPeer(peer)
-		go connectToPeer(peer, kp, psk)
+		go func() {
+			wantPath(peer) // a name may take a while to look up
+			connectToPeer(peer, kp, psk)
+		}()
 	}
 	go holePunchRetryLoop(kp, psk, stop)
 
@@ -496,6 +499,9 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				if mayReceiveAdminSecrets(s.peerStatic) {
 					sendRecord(addr, s, sealed)
 				}
+				if heavy {
+					sendRecord(addr, s, buildPathReport(addr))
+				}
 				if exitAd != nil {
 					_ = sendPacket(GlobalConn, addr, s, exitAd)
 				}
@@ -529,6 +535,9 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			// minute, so the phone doing it every ten is plenty.
 			if tickN%(slowGossipEvery*10) == 1 {
 				gossipSignedRecords(refreshTargets())
+			}
+			if heavy {
+				requestMissingCert()
 			}
 		}
 	}()

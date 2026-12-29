@@ -10,11 +10,14 @@ package main
 // Offline nodes miss the change and must be reconfigured (or re-scan a new QR).
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -45,11 +48,37 @@ func netConfigFilePath() string {
 	return "/state/netconfig.json"
 }
 
+// netConfigBase identifies the network this node is CONFIGURED for, before any
+// rotation. The rotation it adopts is kept with that, in a file of its own:
+// once somebody configures the node for another network, the rotation of the
+// earlier one must not pull it back there.
+var netConfigBase string
+
+func netConfigBasePath() string { return netConfigFilePath() + ".base" }
+
+func networkBaseID(name, psk string) string {
+	h := sha256.Sum256([]byte("OVLYNETBASE1|" + name + "|" + psk))
+	return hex.EncodeToString(h[:16])
+}
+
+func saveNetConfigBase() {
+	if netConfigBase == "" {
+		return
+	}
+	if err := writePlainNoFollow(netConfigBasePath(), []byte(netConfigBase+"\n"), 0o600); err != nil {
+		log.Printf("[netconfig] could not record which network was rotated: %v", err)
+	}
+}
+
 // applyNetConfigFile overrides cfg.NetworkName/PSK with a persisted, previously
 // admin-signed rotation. It runs at startup (before we connect), mirroring how
 // applySetupFile works. The file lives in the node's protected state dir, so it
 // is trusted here the same way the base config file is.
 func applyNetConfigFile(cfg *ClientConfig) {
+	netConfigBase = ""
+	if cfg.NetworkName != "" && cfg.PSK != "" {
+		netConfigBase = networkBaseID(cfg.NetworkName, cfg.PSK)
+	}
 	data, err := readStateFile(netConfigFilePath())
 	if err != nil {
 		return
@@ -57,6 +86,15 @@ func applyNetConfigFile(cfg *ClientConfig) {
 	var nc SignedNetworkConfig
 	if json.Unmarshal(data, &nc) != nil || nc.NetworkName == "" || nc.PSK == "" {
 		return
+	}
+	if netConfigBase != "" {
+		b, err := readPlainStateFile(netConfigBasePath())
+		if of := strings.TrimSpace(string(b)); err == nil && of != "" && of != netConfigBase {
+			log.Printf("[netconfig] ignoring the saved rotation: this node has been configured for another network since")
+			return
+		} else if err != nil {
+			saveNetConfigBase() // a rotation from before this was recorded
+		}
 	}
 	if cfg.NetworkName != "" && cfg.NetworkName != nc.NetworkName {
 		notePastNetwork(cfg.NetworkName) // renamed: keep its records valid (netbind.go)
@@ -102,6 +140,9 @@ func persistedNetConfig() (SignedNetworkConfig, bool) {
 	if json.Unmarshal(data, &nc) != nil || nc.Sig == "" {
 		return SignedNetworkConfig{}, false
 	}
+	if nc.Epoch != currentNetEpoch.Load() {
+		return SignedNetworkConfig{}, false // another network's: its key is no business of these peers
+	}
 	return nc, true
 }
 
@@ -123,7 +164,9 @@ func adoptNetConfig(nc SignedNetworkConfig) {
 		log.Printf("[netconfig] failed to persist rotated config")
 		return
 	}
+	saveNetConfigBase()
 	currentNetEpoch.Store(nc.Epoch)
+	trustDirFollowsRename(nc.NetworkName)
 	leavingCurrentNetwork() // records bound to the old name stay valid (netbind.go)
 	log.Printf("[netconfig] adopted rotated network config (epoch %d) — flooding + restarting to apply", nc.Epoch)
 
