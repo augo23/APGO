@@ -118,7 +118,7 @@ func startSocks5(cfg *ClientConfig) *socks5Server {
 	}
 	s := &socks5Server{
 		ln:      ln,
-		dialer:  &net.Dialer{Timeout: 10 * time.Second},
+		dialer:  &net.Dialer{Timeout: 10 * time.Second, Resolver: &net.Resolver{}}, // not the client's own (ownnet.go)
 		user:    cfg.Socks5User,
 		pass:    cfg.Socks5Pass,
 		onlyOvl: cfg.Socks5OverlayOnly,

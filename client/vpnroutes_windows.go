@@ -35,6 +35,9 @@ const (
 	sockoptIPv6UnicastIF = 31 // IPV6_UNICAST_IF (IPPROTO_IPV6)
 )
 
+// steersInternet: Full VPN always covers everything on a personal computer.
+func steersInternet() bool { return true }
+
 func enableFullTunnelRoutes() error {
 	if tunName == "" {
 		return fmt.Errorf("no TUN interface")

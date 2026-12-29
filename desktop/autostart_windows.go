@@ -10,7 +10,6 @@ package main
 // means no admin rights are needed just to toggle the setting.
 
 import (
-	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -40,7 +39,7 @@ func setLoginStart(enable bool) error {
 		}
 		return nil
 	}
-	exe, err := os.Executable()
+	exe, err := appExe()
 	if err != nil {
 		return err
 	}

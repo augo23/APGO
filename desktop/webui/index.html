@@ -826,6 +826,7 @@ async function loadInfo(){
     if(r.status===401){ location.href="/login"; return; }
     if(r.ok) j = await r.json();
   }catch(e){}
+  lastInfo = j;
   const up = !!(j && j.public_key);
   setConnectBtn(up);
   if(!up){
@@ -1052,6 +1053,13 @@ async function loadInfo(){
       exSt.style.display = "";
       exSt.style.color = "#d29922"; exSt.style.borderColor = "#d29922";
       exSt.textContent = j.exit_node_note;
+    } else if (j.use_exit && j.internet_uses_tunnel === false &&
+               (j.current_exit || (j.public_exit_client && j.public_exit_client.active))) {
+      // The exit is ready, but the system's own route is still in use.
+      exSt.style.display = "";
+      exSt.style.color = "#e6b400"; exSt.style.borderColor = "#e6b400";
+      exSt.textContent = "Exit node ready, but this machine still sends its internet traffic out directly. " +
+        "The exit node gets what is routed into " + (j.interface || "the overlay interface") + (j.os === "linux" ? ". For everything: apgo vpn on, or VPN_ROUTES=1." : ".");
     } else if (j.use_exit && j.current_exit) {
       const c = j.current_exit;
       exSt.style.display = "";
@@ -1556,6 +1564,7 @@ document.getElementById("rows").addEventListener("click", async (e) => {
 // panel showing a live rate that stopped updating the moment you opened it is
 // worse than showing no rate at all.
 let lastSessions = [];
+let lastInfo = null;
 const netCodes = {}; // the same per guest network, for the device code
 let nodeSel = null;   // remote key of the row whose sheet is open
 
@@ -1847,8 +1856,14 @@ document.getElementById("netsWrap").addEventListener("click", async (e) => {
   const ux = e.target.closest(".net-useexit");
   if(ux){
     const on = ux.dataset.on!=="1";
+    const set = {network_name: ux.dataset.name, use_exit: on};
+    if((lastInfo||{}).os==="linux"){
+      set.vpn_routes = on && confirm("Send ALL internet traffic that this machine starts through the exit node?\n\n"+
+        "OK: everything. Connections from outside, such as SSH, keep working.\n"+
+        "Cancel: only what you route into the overlay interface yourself.");
+    }
     await fetch("/api/network-set", {method:"POST", headers:{...XRW,"Content-Type":"application/json"},
-      body: JSON.stringify({network_name: ux.dataset.name, use_exit: on})});
+      body: JSON.stringify(set)});
     setTimeout(loadNetworks, 700);
     return;
   }

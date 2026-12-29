@@ -1,11 +1,11 @@
 package main
 
-// vpnroutes.go — shared helper for full-VPN (use_exit) mode on desktop OSes.
+// vpnroutes.go — shared helper for full-VPN (use_exit) mode.
 //
 // When use_exit is on, the OS must steer ALL internet-bound traffic into the
 // overlay TUN (where the client forwards it to the selected exit node). The
-// per-OS half is in vpnroutes_darwin.go / vpnroutes_windows.go /
-// vpnroutes_other.go:
+// per-OS half is in vpnroutes_darwin.go and vpnroutes_windows.go, described
+// here, and in vpnroutes_linux.go, which works with policy rules instead:
 //
 //   enableFullTunnelRoutes           — install 0.0.0.0/1 + 128.0.0.0/1 via the
 //                                      TUN (more specific than the real default
@@ -19,9 +19,11 @@ package main
 // TUN goes away (client exit/crash) — no cleanup pass needed.
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"strings"
+	"sync/atomic"
 )
 
 // physIfIndex caches the physical default interface's index, captured by
@@ -57,6 +59,58 @@ func physicalDefaultInterface() (*net.Interface, error) {
 		}
 	}
 	return nil, errors.New("could not match the default-route source address to an interface")
+}
+
+// vpnRoutes is vpn_routes: on Linux, use_exit then covers this machine's own
+// internet traffic by itself. Without it, the exit gets what the operator routes
+// into the overlay interface.
+var vpnRoutes atomic.Bool
+
+// internetUsesTunnel reports whether internet traffic of this machine really
+// enters the overlay interface: the operating system's own answer, whoever set
+// the routes. Without vpn_routes, "Full VPN active" would be a false promise.
+func internetUsesTunnel() bool {
+	ifi, err := physicalDefaultInterface()
+	return err == nil && tunName != "" && ifi.Name == tunName
+}
+
+// rejectIPv6 is the answer to an IPv6 packet that full VPN has led into the
+// tunnel: "no route" (ICMPv6). The program that sent it then uses IPv4, which the
+// overlay carries, instead of waiting for a timeout. nil if no answer is due.
+func rejectIPv6(pkt []byte) []byte {
+	const head = 40
+	if len(pkt) < head || pkt[0]>>4 != 6 {
+		return nil
+	}
+	src, dst := net.IP(pkt[8:24]), net.IP(pkt[24:40])
+	if src.IsUnspecified() || src.IsMulticast() || dst.IsMulticast() || dst.IsLinkLocalUnicast() {
+		return nil
+	}
+	if pkt[6] == 58 && (len(pkt) == head || pkt[head] < 128) {
+		return nil // never an error about an error
+	}
+	quoted := pkt[:min(len(pkt), 1280-head-8)]
+	out := make([]byte, head+8+len(quoted))
+	out[0] = 0x60
+	binary.BigEndian.PutUint16(out[4:], uint16(8+len(quoted)))
+	out[6], out[7] = 58, 64
+	copy(out[8:], dst)
+	copy(out[24:], src)
+	out[head] = 1 // destination unreachable, code 0: no route
+	copy(out[head+8:], quoted)
+	sum := uint32(8+len(quoted)) + 58 // the pseudo header's length and protocol
+	for i := 8; i < len(out); i += 2 {
+		w := uint32(out[i]) << 8
+		if i+1 < len(out) {
+			w |= uint32(out[i+1])
+		}
+		sum += w
+	}
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	binary.BigEndian.PutUint16(out[head+2:], ^uint16(sum))
+	return out
 }
 
 // parseDefaultRoute picks the unscoped default route (no "I" flag) on a

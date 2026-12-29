@@ -133,7 +133,7 @@ var rendezvousProbeHTTP = &http.Client{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout: rendezvousProbeTimeout,
-			Control: func(_, address string, _ syscall.RawConn) error {
+			Control: func(network, address string, c syscall.RawConn) error {
 				host, _, err := net.SplitHostPort(address)
 				if err != nil {
 					return err
@@ -141,7 +141,7 @@ var rendezvousProbeHTTP = &http.Client{
 				if ip := net.ParseIP(host); ip == nil || !rendezvousProbeIPAllowed(ip) {
 					return fmt.Errorf("%s: %w", host, errRendezvousProbeTarget)
 				}
-				return nil
+				return markOwnDial(network, address, c)
 			},
 		}).DialContext,
 		ForceAttemptHTTP2:   true,

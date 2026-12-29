@@ -24,6 +24,7 @@ ssh "${HOST}" sh -s <<'EOF'
 set -e
 mkdir -p /usr/local/etc/apgo
 install -m 0755 /tmp/overlay-client /usr/local/bin/overlay-client
+ln -sf overlay-client /usr/local/bin/apgo   # the command line
 # pfSense only runs rc.d scripts ending in .sh at boot.
 install -m 0755 /tmp/apgo.sh /usr/local/etc/rc.d/apgo.sh
 [ -f /usr/local/etc/apgo/client.yaml ] || cp /tmp/client.yaml.sample /usr/local/etc/apgo/client.yaml
@@ -31,8 +32,10 @@ install -m 0755 /tmp/apgo.sh /usr/local/etc/rc.d/apgo.sh
 touch /etc/rc.conf.local
 grep -q '^apgo_enable=' /etc/rc.conf.local || echo 'apgo_enable="YES"' >> /etc/rc.conf.local
 rm -f /tmp/overlay-client /tmp/apgo.sh /tmp/client.yaml.sample
-echo "Installed. Edit /usr/local/etc/apgo/client.yaml (join_code, or network_name + psk),"
-echo "then: service apgo.sh start   (log: /var/log/apgo.log)"
+echo "Installed. On the router:"
+echo "  service apgo.sh start"
+echo "  apgo join          # asks for the join code of your network"
+echo "  apgo help          # everything else; settings: /usr/local/etc/apgo/client.yaml"
 EOF
 
 echo "==> Done. See pfsense/README.md for firewall rules and exit-node NAT."

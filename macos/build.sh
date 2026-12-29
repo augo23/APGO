@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the APGO menu-bar app and package it as a proper macOS .app bundle.
+# Build the APGO menu-bar app and package it as a proper macOS .app bundle,
+# without installing it. To build and install: install-macos.sh
 # Run this ON a Mac (it links against Cocoa via getlantern/systray).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -9,11 +10,8 @@ if [[ "$(uname)" != "Darwin" ]]; then
   exit 1
 fi
 
-echo "==> Resolving dependencies (go mod tidy)"
-go mod tidy
-
-echo "==> Building menu-bar binary"
-go build -trimpath -o APGO .
+echo "==> Building menu-bar binary (../desktop)"
+( cd ../desktop && go build -trimpath -o ../macos/APGO . )
 
 echo "==> Building the native overlay client (../client)"
 ( cd ../client && go build -trimpath -o overlay-client . )

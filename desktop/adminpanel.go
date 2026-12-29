@@ -38,7 +38,15 @@ func startAdminServer() {
 		return
 	}
 	adminAddr = ln.Addr().String()
+	mux := panelMux()
+	startZTRenewer() // only warns here: the desktop's key is encrypted
+	srv := &http.Server{Handler: localOnly(http.NewCrossOriginProtection().Handler(mux)), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
+	go func() { _ = srv.Serve(ln) }()
+}
 
+// panelMux is the dashboard: its pages and the API behind their buttons. The
+// command line uses the same API (cliglue.go).
+func panelMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Public assets (needed by the login/setup pages before auth).
@@ -184,8 +192,7 @@ func startAdminServer() {
 	mux.HandleFunc("/api/rendezvous-test", apiAuth(handleRendezvousTest))
 	registerMultinetPanel(mux)
 
-	srv := &http.Server{Handler: localOnly(http.NewCrossOriginProtection().Handler(mux)), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
-	go func() { _ = srv.Serve(ln) }()
+	return mux
 }
 
 // localOnly refuses any request whose Host is not this panel's own loopback
@@ -554,7 +561,8 @@ func handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "peer public key required", http.StatusBadRequest)
 			return
 		}
-		if req.Password == "" && passwordNeeded(false) {
+		other := otherNetwork(req.Net)
+		if req.Password == "" && passwordNeeded(other) {
 			http.Error(w, "admin password required", http.StatusUnauthorized)
 			return
 		}
@@ -562,7 +570,7 @@ func handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "restore" {
 			action = "restore"
 		}
-		rec, err := signRevocation(req.Password, req.PubKey, action)
+		rec, err := signRevocation(req.Password, req.PubKey, action, other)
 		if err == errWrongPassword {
 			http.Error(w, "incorrect admin password", http.StatusUnauthorized)
 			return

@@ -1,13 +1,15 @@
-//go:build !darwin && !windows
+//go:build !darwin && !windows && !linux
 
 package main
 
 import "net"
 
-// On Linux (and other) hosts the client typically runs in a container or
-// netns where the operator/compose stack controls the default route, so
-// full-tunnel steering is not done in-process. use_exit still forwards every
-// internet-bound packet that reaches the TUN to the selected exit.
+// Elsewhere (pfSense and OPNsense) the firewall's own routing decides, so the
+// client leaves it alone. use_exit still forwards every internet-bound packet
+// that reaches the overlay interface to the selected exit.
+
+func steersInternet() bool { return false }
+
 func enableFullTunnelRoutes() error { return nil }
 
 func pinTransportToPhysicalInterface(*net.UDPConn) error { return nil }

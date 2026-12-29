@@ -36,6 +36,9 @@ import "C"
 import "unsafe"
 
 func notify(msg string) {
+	if cliSaid(msg) {
+		return
+	}
 	ctitle := C.CString("APGO")
 	cmsg := C.CString(msg)
 	defer C.free(unsafe.Pointer(ctitle))

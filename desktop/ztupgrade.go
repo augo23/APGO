@@ -257,13 +257,13 @@ func upgradeNetwork(password string, grace time.Duration) (string, error) {
 		return "", err
 	}
 	// Approvals from before network binding stop travelling under zero trust.
-	go resignUnboundApprovals(password, mainCtlSocket(), ztNet())
+	inBackground(func() { resignUnboundApprovals(password, mainCtlSocket(), ztNet(), false) })
 	log.Printf("[zt] network upgraded: %d other device(s) certified, %d skipped, enforced from %s",
 		certified, len(skipped), time.Unix(m.EnforceAfter, 0).Format(time.RFC3339))
 	if m.EnforceAfter <= time.Now().Unix() {
 		return "Zero trust is on: a device gets in only after you approve it here.", nil
 	}
-	msg := fmt.Sprintf("Done. %d other device(s) got their certificate. Nothing is blocked until %s; this page shows what would be.",
+	msg := fmt.Sprintf("Done. %d other device(s) got their certificate. Nothing is blocked until %s; until then you can see here what would be.",
 		certified, time.Unix(m.EnforceAfter, 0).Format("2006-01-02 15:04"))
 	if len(skipped) > 0 {
 		msg += fmt.Sprintf(" %d device(s) need a look first.", len(skipped))

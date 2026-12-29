@@ -1,8 +1,8 @@
 # APGO for OpenWrt
 
-Runs the same headless overlay client as the Docker container, natively on
-OpenWrt — the router becomes a node on your mesh. Configured through UCI
-(`/etc/config/apgo`), supervised by procd, same YAML core underneath.
+Runs the APGO client on the router itself, so the router is a device on your
+network. It comes with the command `apgo`, is configured through UCI
+(`/etc/config/apgo`) and is supervised by procd.
 
 ## Build the .ipk
 
@@ -20,9 +20,10 @@ make package/apgo/compile V=s
 
 The package lands in `bin/packages/<arch>/base/apgo_*.ipk`. Notes:
 
-- The Makefile fetches a tagged GitHub release. First build: it will print
-  the tarball hash — paste it into `PKG_HASH`. For local hacking, set
-  `USE_SOURCE_DIR` to your checkout instead.
+- The Makefile fetches the GitHub release named in `PKG_VERSION`: set it to the
+  [newest one](https://github.com/augo23/APGO/tags). The first build prints the
+  tarball's hash; paste it into `PKG_HASH`. To build your own checkout, set
+  `USE_SOURCE_DIR` to it instead.
 - Go binaries are ~10 MB even stripped — fine for most routers with 16 MB+
   flash or an external overlay; too big for 8 MB devices.
 
@@ -34,15 +35,22 @@ ssh root@router opkg install /tmp/apgo_*.ipk
 
 ssh root@router
 uci set apgo.main.enabled='1'
-uci set apgo.main.join_code='apgo-join:...'   # from Join QR on an admin panel
 uci commit apgo
 /etc/init.d/apgo enable
 /etc/init.d/apgo start
-logread -e apgo -f          # watch it join
+apgo join                   # paste the join code of your network
+apgo status
 ```
 
-The router appears in every admin panel like any other node, with a stable
-overlay IP on `ovl0`. The node key and managed state live in `/etc/apgo/`
+Get the join code with `apgo join-code` on the device that manages the network, or
+from *Join QR* on its dashboard, and approve the router there. Instead of
+`apgo join`, the code can also be an option: `uci set apgo.main.join_code='...'`.
+
+Every command is in [docs/cli.md](../docs/cli.md). The commands that manage the
+network run on the device with the dashboard. The log is in the system log:
+`logread -e overlay-client -f`.
+
+The router has a stable address on `ovl0`. The node key and managed state live in `/etc/apgo/`
 (preserved across reboots and sysupgrade if you add `/etc/apgo/` to
 `/etc/sysupgrade.conf`).
 
@@ -81,17 +89,25 @@ overlay IP on `ovl0`. The node key and managed state live in `/etc/apgo/`
 
 ## Internal exit node
 
-`exit_node: true` NAT setup in-process uses iptables; on modern
-(nftables-based) OpenWrt either install `iptables-nft`, or add the
-masquerade yourself: enable `masq` on the `wan` zone for the overlay subnet
-(`uci set firewall.@zone[1].masq_src='10.22.55.0/24'` style) and forward
-`apgo` → `wan`.
+`uci set apgo.main.exit_node='1'` lets your devices use the router's internet
+connection. The client sets up the NAT with iptables. On newer, nftables-based
+OpenWrt either install `iptables-nft`, or do it yourself: enable `masq` on the `wan`
+zone for the overlay subnet (`uci set firewall.@zone[1].masq_src='10.22.55.0/24'`)
+and add a forwarding from `apgo` to `wan`. On a zero-trust network an admin allows
+it too: `apgo set openwrt-router exit_node=on`.
 
 ## Public exit node
 
 `option public_exit '1'` shares the router's internet with **any APGO user**
-(public internet only) and turns on the DHT and the public relay it needs.
+(public internet only) and turns on the DHT and the public relay it needs. It is not
+possible on a zero-trust network.
 The in-process NAT and block rules use iptables, like the internal exit, so on
 nftables-based OpenWrt install `iptables-nft` first. Its own limits:
 `public_exit_up_limit`, `public_exit_down_limit`, `public_exit_quota`,
 `public_exit_max_clients`. Their traffic leaves from the router's WAN address.
+
+## Settings
+
+Everything in `/etc/config/apgo` has a comment there. After a change:
+`uci commit apgo && /etc/init.d/apgo restart`. Settings that an admin gives the
+router with `apgo set` or on a dashboard win over the ones in the file.

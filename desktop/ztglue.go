@@ -58,5 +58,4 @@ func registerZT(mux *http.ServeMux) {
 		}
 		handleZTAction(w, r)
 	}))
-	startZTRenewer() // only warns here: the desktop's key is encrypted
 }

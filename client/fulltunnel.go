@@ -91,6 +91,13 @@ func ensureFullTunnelSteeringConn(conn *net.UDPConn) error {
 	if !usingExit() || fullTunnelActive || !exitAvailable() {
 		return nil
 	}
+	if !steersInternet() {
+		steeringNote.Do(func() {
+			log.Printf("[exit] an exit node is ready. This machine's routes stay as they are: it gets what is routed "+
+				"into %s (vpn_routes: true, or \"apgo vpn on\", covers everything)", tunName)
+		})
+		return nil
+	}
 	if !steeringFailedAt.IsZero() && time.Since(steeringFailedAt) < steeringRetryAfter {
 		return nil
 	}
@@ -141,7 +148,26 @@ func exitAvailable() bool {
 	return pxActiveReady()
 }
 
-var steeringFailedAt time.Time
+var (
+	steeringFailedAt time.Time
+	steeringNote     sync.Once
+)
+
+// dropFullTunnelSteering gives internet traffic its own route back, without
+// changing whether full VPN is on.
+func dropFullTunnelSteering(conn *net.UDPConn) error {
+	fullTunnelMu.Lock()
+	defer fullTunnelMu.Unlock()
+	if !fullTunnelActive {
+		return nil
+	}
+	err := disableFullTunnelRoutes()
+	if conn != nil {
+		unpinTransport(conn)
+	}
+	fullTunnelActive = false
+	return err
+}
 
 const steeringRetryAfter = 2 * time.Minute
 
@@ -178,7 +204,16 @@ func nudgeExitSelection() {
 
 // applyUseExitRequest applies a use_exit (and optional exit pin) change from
 // the control API or the main network's row in the network list.
-func applyUseExitRequest(on bool, pin *string) error {
+// routes is vpn_routes, nil to keep it.
+func applyUseExitRequest(on bool, pin *string, routes *bool) error {
+	if routes != nil {
+		vpnRoutes.Store(*routes)
+		if !steersInternet() {
+			if err := dropFullTunnelSteering(GlobalConn); err != nil {
+				return err
+			}
+		}
+	}
 	if pin != nil {
 		p := strings.TrimSpace(*pin)
 		if p != currentExitPin() {

@@ -1,10 +1,10 @@
 # Zero-trust networks
 
 A network you create in APGO is zero trust from its first packet (see
-[New networks](#new-networks)). An older one is moved over with one button, and
-nothing is cut off while it moves ([Upgrading](#upgrading-an-existing-network)).
-Without zero trust, an APGO network trusts
-every node that knows the PSK until an admin says otherwise. Zero-trust mode
+[New networks](#new-networks)). An older one is moved over with one button or one
+command, and nothing is cut off while it moves
+([Upgrading](#upgrading-an-existing-network)). Without zero trust, an APGO network
+trusts every node that knows the PSK until an admin says otherwise. Zero-trust mode
 removes that trust:
 
 - **No trust from the PSK.** A peer is admitted only if it holds a valid
@@ -27,6 +27,10 @@ removes that trust:
   *admin devices* that hold delegated keys. Only the root key can create
   delegations, change the zero-trust mode, rotate the PSK or share subnets.
 
+Everything here can be done on the **Zero trust** page of the app or the web
+dashboard, and with `apgo zt` on the [command line](cli.md#trust). Both are shown
+below.
+
 Each node enforces the rules on the traffic it receives. That makes a mixed
 network work: older nodes ignore the new records, while upgraded nodes enforce
 them against everyone, older nodes included.
@@ -40,8 +44,8 @@ takes it from a peer by itself:
 |---|---|
 | The first one | It creates the key. |
 | A phone | The join QR, which carries the key's fingerprint. |
-| A computer, container or router | The join code: the same contents as text (`apgo-join:…`), pasted into Settings or the setup page, or set as `APGO_JOIN` / `join_code`. |
-| Any device set up by hand with the name and PSK | It connects and shows the fingerprint its peers name. It trusts that key once a person has compared it with the one on an existing admin panel and confirmed it on this device. |
+| A computer, server or router | The join code: the same contents as text (`apgo-join:…`), given to `apgo join`, pasted into Settings or the setup page, or set as `APGO_JOIN` / `join_code`. |
+| Any device set up by hand with the name and PSK | It connects and shows the fingerprint its peers name (`apgo trust`). It trusts that key once a person has compared it with the one on an existing admin panel (`apgo key`) and confirmed it on this device (`apgo trust FINGERPRINT`). |
 
 The last case is the weak one. Until someone confirms the key, the device can't
 check approvals or certificates, so it accepts traffic from any device that has
@@ -77,22 +81,21 @@ first.
 
 ## New networks
 
-Settings on the desktop app and the setup page of a container ask how the device
-gets its network:
+The app, the setup page of a server and the command line offer the same three ways:
 
-- **Create a new network.** Type a name and an admin password. The app generates
+- **Create a new network** (`apgo create NAME`). Type a name and an admin password. The app generates
   the network key and the admin key before anything connects, and pins the admin
   key, so the device lets nobody in from the first packet. Once it runs on the
   network it signs its own certificate and publishes the zero-trust mode, usually
   within seconds. If the app is closed before that, the network stays closed, and
   the **Zero trust** page asks for the password to finish.
-- **Join a network with a code.** The code carries the admin key's fingerprint,
-  so nothing has to be confirmed by hand.
+- **Join a network with a code** (`apgo join`). The code carries the admin key's
+  fingerprint, so nothing has to be confirmed by hand.
 - **Join a network by hand** with its name and key.
 
-To add a device, let it scan or paste the join QR or code, then approve it on the
-dashboard. Before you approve, compare the *device code* the dashboard shows with
-the one on the new device. The name beside it is only what the device calls
+To add a device, let it scan or paste the join QR or code (`apgo join-code`), then
+approve it on the dashboard or with `apgo approve`. Before you approve, compare the
+*device code* shown there with the one on the new device (`apgo status`). The name beside it is only what the device calls
 itself. Approving also signs the certificate, and the device is let in about a
 second later.
 
@@ -105,10 +108,10 @@ What differs from a network without zero trust:
 - Certified devices can still all reach each other until you publish an ACL.
 
 A network that gets its name and key from environment variables or a config file
-(`easy-deploy.sh`, `NETWORK_NAME`/`PSK`) has no admin yet and starts **open**: any
-device with the PSK gets in. The dashboard says so until you create the admin
-password there. That switches zero trust on in the same step, unless you clear the
-checkbox (or run `genkey` with `ZERO_TRUST_DEFAULT=0`). If other devices are
+(`NETWORK_NAME`/`PSK`) has no admin yet and starts **open**: any device with the PSK
+gets in. The dashboard says so until you create the admin password there or with
+`apgo key create`. That switches zero trust on in the same step, unless you clear
+the checkbox (or add `--no-zero-trust`). If other devices are
 connected at that moment, they are certified first, and nothing is blocked for the
 first 24 hours. Create the admin password before you add other devices.
 
@@ -125,6 +128,14 @@ first 24 hours. Create the admin password before you add other devices.
 4. Choose a trial period (24 hours, 3 days or 7 days), type the admin password and
    click **Upgrade this network**.
 
+On the command line, on the device that holds the main admin key:
+
+```sh
+apgo zt                      # who would not get a certificate
+apgo approve DEVICE          # the ones you know
+apgo zt upgrade --hours 72   # the trial period
+```
+
 The upgrade copies the network as it works today. Every approved device that is
 connected gets a certificate for the address it uses now, and stays an exit node
 if it is one. The mode is published last, and only if the panel's own certificate
@@ -136,12 +147,14 @@ devices have not confirmed the new rule. A device that was switched off gets its
 certificate when it connects: by itself on a container panel, or after you click
 **Certify** on a desktop one. When the page says *ready*, wait for the end of the
 trial or click **Start blocking now**. **3 more days** extends the trial, and
-**Switch off** goes back.
+**Switch off** goes back. The commands are `apgo zt certify`, `apgo zt enforce`,
+`apgo zt extend --hours 72` and `apgo zt off`.
 
 A device that connects for the first time after the trial waits for your approval
 like any new device. It is not lost.
 
-To switch zero trust off later, use *Advanced → Switch zero trust on → Switch off*.
+To switch zero trust off later, use *Advanced → Switch zero trust on → Switch off*,
+or `apgo zt off`.
 Nodes that have zero trust required locally (see below) keep refusing
 peer-offered keys and sealed-key gossip, but stop requiring certificates.
 
@@ -155,9 +168,13 @@ peer-offered keys and sealed-key gossip, but stop requiring certificates.
   key with a passphrase. The container panel keeps it in a 0600 file beside the
   admin key, which lets it renew certificates on its own. On a phone, tap *Make
   this phone an admin device* in Settings. That copies the phone's key, which you
-  then paste into *Certify another admin device* on a panel.
+  then paste into *Certify another admin device* on a panel. Commands:
+  `apgo zt make-admin`, and `apgo zt add-admin KEY --name NAME` with the key it
+  shows. `apgo zt admins` lists them.
 - **Certificates.** *Issue* or *Reissue* on a row changes one device's address,
   tags or exit right. *Certify all approved devices* does it for all of them.
+  Commands: `apgo assign`, `apgo zt tag`, `apgo set DEVICE exit_node=on`,
+  `apgo zt certify`.
 - **Access rules.** See below.
 - **Mode.** With a delay and a certificate lifetime of your choice.
 
@@ -185,7 +202,9 @@ again by hand.
 
 ## Access rules
 
-One rule per line, first match wins, `#` starts a comment:
+Write them on the Zero trust page under *Advanced → Access rules*, or in a file that
+you publish with `apgo zt rules FILE`. One rule per line, first match wins, `#`
+starts a comment:
 
 ```
 # FROM      -> TO          PROTO  PORTS
@@ -195,6 +214,13 @@ tag:laptop  -> tag:nas     tcp    445,2049
 *           -> ip:10.22.55.1 udp  53
 tag:laptop  -> internet    *      *
 *           -> *           icmp   *
+```
+
+Tags are part of a device's certificate. Give them with *Reissue* on the page, or:
+
+```sh
+apgo zt tag nas nas backup      # the device nas gets the tags nas and backup
+apgo zt tag nas                 # none
 ```
 
 - **Selectors:** `*` matches every certified device. `tag:NAME` matches

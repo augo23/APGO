@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,7 +390,7 @@ func resolvePeerName(pub [32]byte) string {
 	if rec, ok := provisions.get(pub); ok && rec.Name != "" {
 		return rec.Name
 	}
-	return ""
+	return ztAdmittedName(pub)
 }
 
 // peerKeyCode is the device code: 80 bits of the hash peerKeyFingerprint takes
@@ -1337,6 +1338,10 @@ func startControlServer(socketPath string) {
 			"use_exit":     usingExit(),
 			"exit_pin":     currentExitPin(),
 			"current_exit": currentExitSummary(),
+			// With use_exit on, whether the system's route follows it.
+			"internet_uses_tunnel": internetUsesTunnel(),
+			"interface":            tunName,
+			"os":                   runtime.GOOS,
 			// Whether THIS node is an exit (EXIT_NODE / exit_node, with NAT
 			// successfully enabled). The sessions table can only badge PEERS
 			// (they announce 'E' over their sessions), so without this field
@@ -1511,12 +1516,13 @@ func startControlServer(socketPath string) {
 		var req struct {
 			UseExit  *bool   `json:"use_exit"`
 			ExitPeer *string `json:"exit_peer"`
+			Routes   *bool   `json:"vpn_routes"` // Linux: cover everything (vpnroutes_linux.go)
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UseExit == nil {
 			http.Error(w, "use_exit required", http.StatusBadRequest)
 			return
 		}
-		if err := applyUseExitRequest(*req.UseExit, req.ExitPeer); err != nil {
+		if err := applyUseExitRequest(*req.UseExit, req.ExitPeer, req.Routes); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

@@ -76,5 +76,4 @@ func registerZT(mux *http.ServeMux) {
 		}
 		handleZTAction(w, r)
 	}))
-	startZTRenewer()
 }

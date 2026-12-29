@@ -78,9 +78,8 @@ func buildPeerExchangeFor(dst *net.UDPAddr) []byte {
 		if len(eps) >= 64 {
 			break
 		}
-		// Same-host peer connected over loopback (static_peers pinning — see
-		// docs/two-nodes-same-host.md, e.g. a second container in the host
-		// netns that can't bind the LAN discovery port and is therefore mute
+		// Same-host peer connected over loopback (static_peers pinning, e.g.
+		// for a second container in the host netns that can't bind the LAN discovery port and is therefore mute
 		// on the LAN). dst can't dial 127.0.0.1, but this peer shares OUR
 		// host network namespace, so a same-site dst CAN reach it at our LAN
 		// address(es) on the same port. Translate instead of dropping —

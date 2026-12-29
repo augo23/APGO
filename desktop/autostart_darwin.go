@@ -142,13 +142,15 @@ func loginStartEnabled() bool {
 func setLoginStart(enable bool) error {
 	p := launchAgentPath()
 	if !enable {
-		_ = exec.Command("/bin/launchctl", "unload", p).Run()
+		if !cliMode { // it would close the app
+			_ = exec.Command("/bin/launchctl", "unload", p).Run()
+		}
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		return nil
 	}
-	exe, err := os.Executable()
+	exe, err := appExe()
 	if err != nil {
 		return err
 	}
@@ -170,7 +172,10 @@ func setLoginStart(enable bool) error {
 	if err := os.WriteFile(p, []byte(plist), 0o644); err != nil {
 		return err
 	}
-	// Best-effort load so it's registered without requiring a re-login.
-	_ = exec.Command("/bin/launchctl", "load", p).Run()
+	// Best-effort load so it's registered without requiring a re-login. Loading
+	// also opens the app, which is not what a command is asked for.
+	if !cliMode {
+		_ = exec.Command("/bin/launchctl", "load", p).Run()
+	}
 	return nil
 }

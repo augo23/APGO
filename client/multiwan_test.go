@@ -30,7 +30,7 @@ func testFrame(t *testing.T, s *session, pt []byte) []byte {
 	return body
 }
 
-// The 2026-11-23 node3 outage: the peer has two uplinks. We hold a session at
+// The 2026-11-23 outage: the peer has two uplinks. We hold a session at
 // each of its public addresses, but the peer saw both handshakes come from
 // our one address and kept only the newer one. Its frames then arrive at the
 // OLDER address under the NEWER session. They must be delivered, and that
@@ -40,7 +40,7 @@ func TestMultiHomedPeerFrameAtOtherUplinkIsDelivered(t *testing.T) {
 	testNode(t, us, nil)
 	wanA := &net.UDPAddr{IP: net.IPv4(38, 131, 232, 148), Port: 24436}
 	wanB := &net.UDPAddr{IP: net.IPv4(52, 144, 112, 197), Port: 64617}
-	ourAddr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 6969}
+	ourAddr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 80), Port: 6969}
 
 	oldS, _ := testSessionPair(t, us, peer, ourAddr, wanA) // peer has dropped its end
 	oldS.lastSeen = time.Now().Add(-5 * time.Second)
@@ -119,7 +119,7 @@ func TestOtherPeersSessionsAreNotTried(t *testing.T) {
 	testNode(t, us, nil)
 	a := &net.UDPAddr{IP: net.IPv4(38, 131, 232, 148), Port: 1}
 	b := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 7), Port: 2}
-	ourAddr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 6969}
+	ourAddr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 80), Port: 6969}
 
 	peerS, _ := testSessionPair(t, us, peer, ourAddr, a)
 	peerS.lastSeen = time.Now().Add(-time.Hour)
@@ -147,7 +147,7 @@ func TestStaleMultiAddressSessionTornDownOnce(t *testing.T) {
 	testNode(t, us, nil)
 	a := &net.UDPAddr{IP: net.IPv4(38, 131, 232, 148), Port: 24436}
 	b := &net.UDPAddr{IP: net.IPv4(52, 144, 112, 197), Port: 64617}
-	s, _ := testSessionPair(t, us, peer, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 6969}, b)
+	s, _ := testSessionPair(t, us, peer, &net.UDPAddr{IP: net.IPv4(203, 0, 113, 80), Port: 6969}, b)
 	s.lastSeen = time.Now().Add(-10 * time.Minute)
 
 	tbl := GlobalSessions

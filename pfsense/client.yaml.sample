@@ -1,27 +1,29 @@
-# APGO overlay client config for pfSense — /usr/local/etc/apgo/client.yaml
-# Same format as the Docker container's client.yaml. Minimum: network_name,
-# psk, overlay_cidr. This router gets a stable overlay IP derived from its
-# key (or pin one with tun.address_cidr).
-
-# The easy way to join: put the join code from the Join QR page of an admin
-# panel here and DELETE the network_name, psk, overlay_cidr and cipher lines.
-# It also says which admin key to trust.
+# APGO overlay client config for pfSense: /usr/local/etc/apgo/client.yaml
+# Same format as the container's client.yaml (config/client.yaml).
+#
+# The network does not have to be in here. Start the service and join with
+#   apgo join
+# Or set it here: a join code (apgo join-code, or the Join QR page of a
+# dashboard), which also says which admin key to trust,
 # join_code: "apgo-join:..."
+#
+# or everything by hand, the same as on every other device:
+# network_name: "my-network"
+# psk: "base64:..."
+# overlay_cidr: "10.22.55.0/24"
+# cipher: "chacha"                 # or "aesgcm", faster with AES-NI
+# admin_key_fp: "sha256:..."       # the admin key to trust (apgo key)
 
-network_name: "CHANGE-ME"
-psk: "base64:CHANGE-ME"
 friendly_name: "pfsense-router"
 
 node_private_key: "/usr/local/etc/apgo/node.key"
-
-overlay_cidr: "10.22.55.0/24"
 
 tun:
   name: "ovl0"
   mtu: 1280
   # address_cidr: "10.22.55.1/24"   # optional: pin this router's overlay IP
-  # Peers give a pinned address to the first node using it; assign it in the
-  # admin panel to make it permanent (see ip_binding in docs/cli.md).
+  # Peers give a pinned address to the first node using it. To make it
+  # permanent: apgo assign, or the Address button of a dashboard.
 
 udp_listen_port: 6969
 keepalive_seconds: 10
@@ -30,14 +32,6 @@ ipv6: true
 # Post-quantum hybrid layer — keep identical on every node in the network.
 post_quantum: true
 pq_auth: true
-
-# Transport cipher: "chacha" (default) or "aesgcm" (faster with AES-NI).
-# Every node MUST use the same value.
-cipher: "chacha"
-
-# Joining by hand, name the network's admin key too (the fingerprint on the
-# panel's Admin key page). Without it this router trusts no admin.
-# admin_key_fp: "sha256:..."
 
 stun_servers:
   - "stun:stun.l.google.com:19302"

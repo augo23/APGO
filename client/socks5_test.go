@@ -171,7 +171,7 @@ func TestSocks5OverlayOnlyAllowsOverlayDestinations(t *testing.T) {
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 
 	greet(t, c, sAuthNone)
-	req := []byte{socks5Ver, sCmdConnect, 0x00, sAtypIPv4, 10, 22, 22, 22, 0x00, 0x50}
+	req := []byte{socks5Ver, sCmdConnect, 0x00, sAtypIPv4, 10, 22, 55, 22, 0x00, 0x50}
 	c.Write(req)
 	reply := make([]byte, 10)
 	io.ReadFull(c, reply)

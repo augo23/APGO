@@ -21,7 +21,7 @@ SDK + NDK, and Gradle — then builds the overlay core and assembles the APK. It
 safe to re-run. When it finishes you get:
 
 ```
-android/app/build/outputs/apk/debug/app-debug.apk
+android/app/build/outputs/apk/play/debug/app-play-debug.apk
 ```
 
 ## Put it on your phone
@@ -32,13 +32,13 @@ android/app/build/outputs/apk/debug/app-debug.apk
 3. Plug the phone into the computer, accept the "Allow USB debugging" prompt.
 4. Install:
    ```
-   adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+   adb install -r android/app/build/outputs/apk/play/debug/app-play-debug.apk
    ```
    (Or copy the `.apk` to the phone and tap it — allow "install from this
    source" when prompted.)
-5. Open APGO, enter the **same network name + PSK** as your other nodes, pick a
-   unique last octet, and tap **Connect**. Android shows a one-time VPN consent
-   dialog — allow it.
+5. Open APGO, scan the join QR of your network (`apgo join-code --qr`, or *Join QR*
+   on its dashboard) and tap **Connect**. Android asks once whether APGO may set up
+   a VPN: allow it. Then approve the phone on the device that manages the network.
 
 ## Project layout
 

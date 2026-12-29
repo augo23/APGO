@@ -1047,8 +1047,12 @@ func (t *SessionTable) deliverPacket(raddr *net.UDPAddr, typ byte, body []byte, 
 	// Established session + non-msg1 handshake byte. A msg2 here means the
 	// responder never saw our msg3 (lost in flight) and is retransmitting;
 	// resend msg3 so it can complete its side. Anything else is a stale
-	// fragment — drop.
-	if s != nil && s.Established() && typ != PktMsg1 {
+	// fragment — drop. Except the msg3 of a handshake we are answering: the
+	// peer restarted and already uses the new keys, so without it the two ends
+	// could not read each other until both had given up their session.
+	pending := t.pendingByAddr[key]
+	answering := typ == PktMsg3 && pending != nil && pending.isResponder
+	if s != nil && s.Established() && typ != PktMsg1 && !answering {
 		var resend []byte
 		if typ == PktMsg2 && s.msg3Frame != nil {
 			resend = s.msg3Frame

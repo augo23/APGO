@@ -1115,7 +1115,7 @@ func punchCandidates(peerOverlayIP, candidateList string, kp keypair, psk []byte
 // broke: an APGO pod scheduled onto a node on the SAME LAN as a laptop. The
 // working path was pod -> laptop, egressing via the node and SNAT'd to the
 // node's LAN address — a genuine direct connection. The laptop's candidate
-// (192.168.3.60) is private and is not on the pod's 10.42.1.0/24, so the filter
+// (192.168.30.60) is private and is not on the pod's 10.42.1.0/24, so the filter
 // discarded it and the pair fell back to relay. The one path that worked was
 // the one thrown away.
 //
@@ -1342,7 +1342,7 @@ func parseCompactPeers6(body []byte) []string {
 func isVirtualInterface(name string) bool {
 	n := strings.ToLower(name)
 	prefixes := []string{
-		"zt", "feth", "tailscale", "utun", "tun", "tap", "ovl", "wg",
+		"zt", "feth", "tailscale", "utun", "tun", "tap", "ovl", "apg", "wg",
 		"docker", "br-", "veth", "virbr", "cni", "flannel", "cali",
 		"ppp", "ipsec",
 	}
@@ -1535,8 +1535,7 @@ var (
 // compressPool backs the compressor's output, which used to be a fresh
 // bytes.Buffer per packet. A plain OUTPUT buffer with an explicit lifetime
 // (sendPacket returns it once the datagram is written): it never aliases the
-// receive buffer, unlike the receive-side changes reverted on 2026-08-10
-// (docs/ios-lan-relay-diagnosis.md).
+// receive buffer, unlike the receive-side changes reverted on 2026-08-10.
 var compressPool = sync.Pool{New: func() any { b := make([]byte, maxFrameSize); return &b }}
 
 // sliceWriter is an io.Writer that appends into a caller-owned buffer, so the
@@ -2005,7 +2004,7 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 			}
 			log.Printf("[WARN] OVERLAY IP CONFLICT: peer %s claims OUR address %s! "+
 				"Two nodes derived or were assigned the same IP — pin one of them "+
-				"with OVERLAY_ADDRESS (or /etc/overlay-node.env).", raddr, ip)
+				"with a fixed address.", raddr, ip)
 			return
 		}
 		// Only LEARN a route to an ADMITTED peer — an ipLearning entry is what
@@ -2687,7 +2686,7 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 			bc.Write([]byte(beacon))
 			bc.Close()
 			// Also send to each interface's subnet-directed broadcast
-			// (e.g. 192.168.2.255). Some APs/switches drop the limited
+			// (e.g. 192.168.20.255). Some APs/switches drop the limited
 			// 255.255.255.255 broadcast but pass subnet-directed ones.
 			for _, ba := range subnetBroadcastAddrs() {
 				sc, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ba, Port: discPort})
@@ -2951,7 +2950,7 @@ func localInterfaceIPs() []string {
 }
 
 // subnetBroadcastAddrs returns the directed broadcast address of every
-// non-loopback IPv4 interface (e.g. 192.168.2.255 for 192.168.2.203/24). Used as
+// non-loopback IPv4 interface (e.g. 192.168.20.255 for 192.168.20.203/24). Used as
 // a fallback for LAN peer discovery on networks that drop 255.255.255.255.
 func subnetBroadcastAddrs() []net.IP {
 	var out []net.IP

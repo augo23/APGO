@@ -18,14 +18,10 @@ FROM alpine:3.21
 RUN apk add --no-cache ca-certificates iputils iproute2 iptables tini curl jq util-linux-misc
 COPY --from=build /out/overlay-client /usr/local/bin/overlay-client
 
-# Bake the network config INTO the image as a read-only seed. At runtime the
-# entrypoint copies it into the /config volume on first start (see below), so
-# the container never depends on a host bind mount, which would not survive a
-# reboot if it pointed at temporary storage.
-# NOTE: only the NETWORK-WIDE settings (network_name, psk, overlay_cidr, …) are
-# baked; the per-node identity (node.key) is generated at runtime into the
-# volume and is never part of the image. The psk lives in this layer, so keep
-# the image in a private registry.
+# The starting configuration. The entrypoint copies it into /config on the first
+# start (see below), so the container does not depend on a file on the host. It
+# names no network. If you put yours in it before you build, its key is in the
+# image: keep that image private.
 COPY config/client.yaml config/trackers.txt /seed/
 
 # First-run seeder: populate the persistent /config volume from /seed without
@@ -161,67 +157,7 @@ exec /usr/local/bin/overlay-client "$@"
 EOF
 RUN chmod +x /usr/local/bin/apgo-entrypoint
 
-# `apgo` — operator CLI inside the container. It is a thin client for the same
-# local control socket the admin dashboard uses (control.go); nothing new is
-# exposed. Usage: apgo help
-RUN cat > /usr/local/bin/apgo <<'EOF'
-#!/bin/sh
-SOCK="${CONTROL_SOCKET:-/shared/control.sock}"
-api() {
-  [ -S "$SOCK" ] || { echo "apgo: control socket $SOCK not found (is overlay-client running? set CONTROL_SOCKET)" >&2; exit 1; }
-  curl -fsS --unix-socket "$SOCK" "http://apgo$1"
-}
-case "${1:-help}" in
-  peers|sessions)
-    api /api/sessions | jq -r '
-      (["NAME","OVERLAY_IP","PATH","VIA","REMOTE","EST","APPROVED","LAST_SEEN_S"] | @tsv),
-      (sort_by(.overlay_ip)[] | [
-        (.name // "-" | if .=="" then "-" else . end), .overlay_ip,
-        (.path // (if .relayed then "relay" else "?" end)),
-        (if (.via // "") == "" then "-" else .via end),
-        .remote, .established, .approved,
-        (if .last_seen_unix then (now - .last_seen_unix | floor) else "-" end)
-      ] | @tsv)' | column -t -s "$(printf '\t')" ;;
-  relayed)
-    api /api/sessions | jq -r '.[] | select(.relayed or .path=="relay") | "\(.name // "") \(.overlay_ip) via \(.via)"' ;;
-  status|info)  api /api/info | jq . ;;
-  exits)        api /api/exits | jq . ;;
-  discovery)    api /api/discovery | jq . ;;
-  trackers)     api /api/trackers | jq . ;;
-  revocations)  api /api/revocations | jq . ;;
-  networks)     api /api/networks | jq . ;;
-  services|replicas)
-    # Service copies (client/replicas.go): the copies THIS node publishes for
-    # its own address (with health), then every service with copies this node
-    # knows. "*" marks where NEW connections go.
-    _j="$(api /api/services)"
-    printf '%s' "$_j" | jq -r 'if .publishing then
-        "publishing copies of \(.publishing.address) (\(.publishing.ports)): " +
-        (.publishing.nodes | map("\(.address) \(if .healthy then "ok" else "DOWN" end)") | join(", ")), ""
-      else empty end'
-    printf '%s' "$_j" | jq -r '(["SERVICE","CANDIDATE","NAME","RTT_MS","USABLE"] | @tsv),
-      ((.services // [])[] | .address as $a | .candidates[] |
-        [$a, ((if .preferred then "*" else "" end) + .address + (if .owner then " (owner)" else "" end)),
-         (if (.name // "") == "" then "-" else .name end), (.rtt_ms // "?"), .usable] | @tsv)' | column -t -s "$(printf '\t')"
-    printf '%s' "$_j" | jq -r '"", "redirected connections: \(.flows)  packets rewritten out/in: \(.tx_rewritten)/\(.rx_rewritten)"'
-    ;;
-  get)          api "$2" | jq . ;;
-  log|logs)     exec tail -n "${2:-100}" -F "${LOG_FILE:-/shared/overlay-client.log}" ;;
-  help|-h|--help)
-    cat <<H
-apgo — APGO overlay node CLI (talks to $SOCK)
-  apgo peers         peers with path (lan/direct/wan/relay) and relay node (VIA)
-  apgo relayed       only peers reached through a relay
-  apgo status        this node: key, overlay IP, uptime, config
-  apgo services      service copies: what this node publishes, which copy each service uses, RTTs
-  apgo exits | discovery | trackers | revocations | networks
-  apgo get /api/...  raw GET of any control endpoint
-  apgo log [N]       follow the client log
-H
-    ;;
-  *) echo "apgo: unknown command '$1' (try: apgo help)" >&2; exit 2 ;;
-esac
-EOF
-RUN chmod +x /usr/local/bin/apgo && ln -s apgo /usr/local/bin/apgoverlay
+# The apgo command is the client under another name (client/cli.go).
+RUN ln -s overlay-client /usr/local/bin/apgo && ln -s overlay-client /usr/local/bin/apgoverlay
 
 ENTRYPOINT ["tini", "--", "/usr/local/bin/apgo-entrypoint"]

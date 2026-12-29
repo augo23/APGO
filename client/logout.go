@@ -3,7 +3,7 @@ package main
 // logout.go keeps the client alive when whatever holds its stdout/stderr goes
 // away.
 //
-// THE FAILURE (node3, 2026-11-17)
+// THE FAILURE (2026-11-17)
 //
 // Under podman, a container's stdout/stderr are pipes held by conmon. When
 // conmon died ~2 minutes after boot, the very next log line was written to a

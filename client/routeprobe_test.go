@@ -22,9 +22,9 @@ func TestRoutePreferFastestRoute(t *testing.T) {
 	var pub [32]byte
 	pub[0] = 7
 	const ip = "10.22.55.7"
-	direct := &net.UDPAddr{IP: net.ParseIP("198.51.100.77"), Port: 52232}
-	fwd := &net.UDPAddr{IP: net.ParseIP("192.0.2.18"), Port: 3564}
-	lan := &net.UDPAddr{IP: net.ParseIP("192.168.2.207"), Port: 32555}
+	direct := &net.UDPAddr{IP: net.ParseIP("192.0.2.77"), Port: 52232}
+	fwd := &net.UDPAddr{IP: net.ParseIP("198.51.100.18"), Port: 3564}
+	lan := &net.UDPAddr{IP: net.ParseIP("192.168.20.207"), Port: 32555}
 	add := func(a *net.UDPAddr) *session {
 		GlobalSessions.set(a, &session{addr: a, send: &noise.CipherState{}, recv: &noise.CipherState{},
 			established: true, lastSeen: time.Now(), peerStatic: pub, createdAt: time.Now()})

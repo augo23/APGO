@@ -260,13 +260,13 @@ func changeAdminPassword(oldPw, newPw string) error {
 
 // signRevocation decrypts the admin key with password and signs a revoke/restore
 // for targetPubB64. Uses a wall-clock nanosecond seq (distributed-safe).
-func signRevocation(password, targetPubB64, action string) (SignedRevocation, error) {
+func signRevocation(password, targetPubB64, action string, rootOnly bool) (SignedRevocation, error) {
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
 
 	seq := time.Now().UnixNano()
 	ts := time.Now().Unix()
-	sig, err := adminSignB64(password, []byte(canonicalRevocation(action, targetPubB64, seq, ts)), false)
+	sig, err := adminSignB64(password, []byte(canonicalRevocation(action, targetPubB64, seq, ts)), rootOnly)
 	if err != nil {
 		return SignedRevocation{}, err
 	}
@@ -306,7 +306,7 @@ func signProvision(password, targetPubB64, address, name string) (SignedProvisio
 // signApproval signs an admission approve/deny for a device static key.
 // signApproval signs an approval for the main network.
 func signApproval(password, targetPubB64, action string) (SignedApproval, error) {
-	return signApprovalBound(password, targetPubB64, action, networkTagOn(mainCtlSocket()))
+	return signApprovalBound(password, targetPubB64, action, networkTagOn(mainCtlSocket()), false)
 }
 
 // signNetworkConfig signs a new network name + PSK rotation with a fresh epoch.

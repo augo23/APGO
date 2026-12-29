@@ -105,6 +105,7 @@ func reAddressTUN(oldIP, newCIDR string) error {
 	// A client sharing the host with another overlay client keeps a /32 and a
 	// source rule (multihome_linux.go); re-addressing it as a plain /24 would
 	// bring back the competing subnet route and leave the old rule behind.
+	defer refreshFullTunnelRoutes() // they name the old address
 	if policy, err := reAddressOverlayPolicy(newCIDR); policy {
 		return err
 	}

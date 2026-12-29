@@ -1,443 +1,635 @@
-# APGO command-line reference
+# APGO on the command line
 
-Every command in the repository, what it does, and every flag and environment
-variable it reads.
+Everything the APGO app and the web dashboard do, the command `apgo` does too.
+This page starts with a first network, then lists every command, and ends with
+every setting for servers.
 
-**The first thing to know:** the APGO binaries take almost no flags. The client
-has none at all — it is configured entirely by a YAML file and environment
-variables, because it is built to run identically from a container, a systemd
-unit, an OpenWrt init script and a desktop app. The `--flags` in this document
-belong to the *build and install scripts*, not to the daemons.
+- [Get the command](#get-the-command)
+- [Your first network](#your-first-network)
+- [All commands](#all-commands)
+- [How do I…](#how-do-i)
+- [Use it in scripts](#use-it-in-scripts)
+- [Run a node on a server](#run-a-node-on-a-server)
+- [Settings](#settings)
+- [The control API](#the-control-api)
+- [When something does not work](#when-something-does-not-work)
 
-| You want to… | Command |
+`apgo help` prints the list of commands, and `apgo help COMMAND` explains one.
+
+## Get the command
+
+| On | How |
 |---|---|
-| Run a node on Linux | `./easy-deploy.sh` |
-| Run a node on macOS / Windows | `bash macos/install-macos.sh` / `windows\install.cmd` |
-| Create the network admin key | `overlay-admin genkey` |
-| Ask a running node anything | `curl --unix-socket <control.sock> http://x/api/info` |
-| Build every installer and publish | `./build-release.sh` |
+| macOS, Windows | Install the app from [apgoverlay.com](https://www.apgoverlay.com). The command comes with it. On Windows, open a new terminal after installing. |
+| Linux | `./easy-deploy.sh` in this repository starts APGO in containers and sets the command up ([more](#run-a-node-on-a-server)). |
+| OpenWrt, pfSense, OPNsense | It is part of the package: [OpenWrt](../openwrt/README.md), [pfSense](../pfsense/README.md). |
 
----
+On a Mac or a Windows PC, `apgo connect` starts APGO and `apgo disconnect` stops
+it. It asks for the computer's password, like the app does. On a server it always
+runs.
 
-## 1. `overlay-client` — the node daemon
+## Your first network
 
-The overlay engine: TUN device, tracker/DHT discovery, STUN, hole punching,
-Noise sessions, relaying, exits.
+**1. Make the network** on the device that will manage it, ideally one that is
+always on:
 
-```bash
-overlay-client            # no arguments, no flags
+```console
+$ apgo create blue-heron-42
+Choose a network admin password (at least 12 characters). It decides who gets on
+the network and cannot be recovered: write it down.
+...
+The network "blue-heron-42" is ready. This device has the address 10.22.55.66.
 ```
 
-It reads `$CLIENT_CONFIG` (default `/config/client.yaml`), then lets environment
-variables override anything the file set. **A missing config file is not an
-error** — a node can be configured entirely from the environment, which is how
-the container and Kubernetes deployments work. Two nodes are on the same network
-if and only if they agree on `NETWORK_NAME` and `PSK`.
+Pick a name that nobody else is likely to use: devices find each other under a hash
+of it.
 
-Started with no network name and no PSK, the client runs a one-shot **setup
-server** on its control socket instead of joining anything: it waits for a
-desktop app or dashboard to post a configuration, persists it, and exits so the
-supervisor restarts it configured.
+**2. Get its join code:**
 
-Requires `/dev/net/tun` (Linux), and root or `CAP_NET_ADMIN` to create the
-interface and routes.
-
-### Network identity — must match on every node
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `APGO_JOIN` | — | A join code (config `join_code`): network name, PSK, subnet, crypto profile, discovery and the admin key's fingerprint in one value. Copy it from *Join QR* on a panel, or print it with `overlay-admin joincode`. Settings you also give explicitly are kept, but a different network name, PSK or admin key stops the node with an error. |
-| `NETWORK_NAME` | — | The network. Hashed to the tracker info-hash (`SHA1(network_name)`). |
-| `PSK` | — | Pre-shared key, `base64:…`. Mixed into the Noise prologue: without it a handshake cannot complete even for a peer that finds you. |
-| `OVERLAY_CIDR` | `10.22.55.0/24` | The overlay subnet every node addresses inside. |
-| `CLIENT_CONFIG` | `/config/client.yaml` | Path to the YAML config. |
-
-### Identity and address of this node
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `NODE_KEY_FILE` | `/state/node.key` | This node's X25519 private key. **Its overlay identity.** Lose it and the node rejoins as a stranger — a new fingerprint, and on a network with admission control it lands back in "pending". Back this file up. |
-| `OVERLAY_ADDRESS` | derived | Pin this node's overlay IP (`10.22.55.5/24`). Blank derives it from the node key. A pinned address is never moved automatically. Peers hold a pinned address for the first node that uses it; a node's own key-derived address or an admin assignment always wins over it. Assign important addresses in the admin panel — that is the only binding nothing can contest. |
-| `IP_BINDING` (`ip_binding`) | default | How peers decide which node owns an overlay address. Always: an admin assignment decides; otherwise a node's primary key-derived address beats a collision-hop address, which beats a device-set address; a live node keeps its address against any weaker or equal claim; and a node can only send from an address it holds. `strict` additionally refuses device-set addresses entirely (assign them in the admin panel), and such a node warns on its dashboard. |
-| `FRIENDLY_NAME` | hostname | The name shown next to this node in dashboards. |
-| `ADVERTISE_PORT` | — | The port to publish to peers when it differs from the local listen port (Kubernetes `hostPort`, manual port-forward). |
-| `KEEPALIVE_SECONDS` | `10` | Keepalive interval; clamped to 5–120. |
-
-### Discovery
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `TRACKERS_FILE` | `/state/trackers.txt` | Tracker list. |
-| `DHT` | on | BitTorrent DHT discovery (`1`/`0`). |
-| `DHT_PUBLIC_KEY` | off | Publish under a public-key topic rather than the plain info-hash. |
-| `DHT_STATE_FILE` | beside the node state | Persisted DHT routing table. Derived from `NODE_SETTINGS_FILE` when unset. |
-| `RENDEZVOUS_SERVERS` | — | Space-separated HTTPS discovery URLs, for networks that block BitTorrent. |
-| `RENDEZVOUS_USER` / `RENDEZVOUS_PASSWORD` | — | Basic-auth credentials for those servers. |
-| `RENDEZVOUS_TOKEN` / `RENDEZVOUS_AUTH` | — | Bearer token form of the same. |
-| `RENDEZVOUS_ENABLED` | on | Use the rendezvous servers (`1`/`0`). Off keeps the servers and credential configured. |
-| `TRACKERS_ENABLED` | on | Announce to public trackers (`1`/`0`). Off keeps the tracker list. |
-| `EXTRA_CANDIDATES` | — | Extra `ip:port` candidates to advertise (a known public address). |
-| `SELF_ENDPOINTS_FILE` | beside the node state | Remembered own endpoints, for faster reconnect. |
-| `CONTROLLER_BASE_URL` | — | Optional external controller to fetch bootstrap data from. |
-
-Trackers, the DHT and the rendezvous can each be switched off, but at least one
-stays on: a node with none could never find its network, or be told to turn
-one back on. If the settings leave all three off (a rendezvous that is on but
-has no server counts as off), the node keeps trackers on and logs why. Each
-switch is decided by, lowest priority first: these variables and
-`client.yaml`; the node's own settings saved from an admin panel
-(`NODE_SETTINGS_FILE`); an admin-signed record for this node or for the whole
-network (admin panel → Network → *Discovery for every node*). A blank
-rendezvous URL or credential at a higher level means "not set here", not "off".
-
-**Addresses that belong to nobody you know.** Some machines on the public DHT
-pass every packet on under an address of their own. Such an address can end up
-stored as one of yours, and a device that looks the network up then reaches
-another one through that machine. It isn't a member and can't read the traffic,
-but it sees which addresses talk, when and how much, and it adds delay. Nodes
-therefore tell each other, inside the encrypted session, where they see one
-another and which public addresses they have. If neither end recognises its own
-address for 3 minutes, both drop that path, avoid it for 6 hours and log
-`[path] ... is not ...'s own address`. This needs a version with the check on both
-ends. Local networks and addresses under `static_peers` are never dropped. DHT
-nodes that see this node at a foreign address are ignored as well.
-
-### Transport and crypto
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `POST_QUANTUM` | `1` | ML-KEM layer over the Noise session. |
-| `PQ_AUTH` | `1` | Quantum-resistant handshake authentication. **Changes the wire format — keep the fleet consistent.** |
-| `IPV6` | `1` | Dual-stack transport; direct IPv6 where both ends have it. On unless set to `0`, `false`, `no` or `off` (or `ipv6: false` in the config file). |
-| `PORT_PREDICTION` | `1` | Symmetric-NAT/CGNAT port prediction. Only used behind a symmetric NAT. |
-
-Cipher (`chacha` default, or `aesgcm`), MTU, compression and the UDP listen port
-(`6969`) are YAML-only keys: `cipher`, `mtu`, `compression`, `udp_listen_port`.
-`cipher` must be identical network-wide or handshakes fail.
-
-### Relaying and exits
-
-Traffic relayed through another mesh node is **sealed end-to-end** for the destination node (`OVLYCTL1 Z` frames): the relay sees only the two overlay addresses, the sender's public key and ciphertext. Each relayed packet's key combines X25519 (ephemeral-static and static-static), an ML-KEM-768 secret that the two end nodes agree on through the relay, and the network PSK, so relayed traffic is post-quantum protected end to end. There is no classical fallback: the first packet to a newly relayed destination is held back (dropped) for the one round trip the ML-KEM exchange takes; TCP retransmits it. The old plaintext relay frame (`R`) is refused, so relaying only works between nodes that all run this build — upgrade the whole fleet together. A packet is only relayed once the sender can verify the destination's key; until then it is dropped rather than sent readable. A relayed packet is 115 bytes larger than a direct one; with the default MTU of 1280 a full-size relayed packet can exceed 1500 bytes on an IPv6 underlay and be fragmented — use `mtu: 1260` if relays are reached over IPv6.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `NAT_SPRAY` | **off** | Opt in to punching a peer whose NAT allocates a random port per destination (a Kubernetes pod behind kube-proxy's `--random-fully` masquerade, most often): the unaddressable side opens many mappings with TTL-limited probes, the other probes many ports, and a hit becomes the session's path. Set 0 to leave such peers on the relay. |
-| `USE_PUBLIC_RELAYS` | on | Use volunteer public relays when a direct path fails. |
-| `PUBLIC_RELAY` | off | Offer THIS node as a public relay. |
-| `STATIC_RELAYS` | — | Explicit relay endpoints. |
-| `RELAY_UP_LIMIT` / `RELAY_DOWN_LIMIT` | — | Bandwidth caps for relayed traffic. |
-| `RELAY_QUOTA` / `RELAY_QUOTA_DAYS` | — | Volume cap over a rolling window. |
-| `RELAY_MAX_CIRCUITS` / `RELAY_MAX_PER_IP` / `RELAY_PER_CIRCUIT_LIMIT` | — | Relay fairness limits. |
-| `RELAY_STATE_FILE` | beside the node state | Relay accounting. Derived from `NODE_SETTINGS_FILE` when unset. |
-| `APGO_STATE_KEY_FILE` | — | File with the key that encrypts this node's state (`openssl rand -base64 32`). Containers and servers only; macOS and Windows manage their own. See [encryption-at-rest.md](encryption-at-rest.md). |
-| `EXIT_NODE` | off | Make this node an **internal** exit node for its own network (needs NAT/firewall setup — see the README). |
-| `USE_EXIT` | off | Send *this* node's internet traffic out through an exit (full VPN). |
-| `EXIT_PEER` | — | Pin a specific internal exit instead of the fastest; `public` = public exits only. |
-| `EXIT_STATE_FILE` | beside the relay state | Internal exit bandwidth accounting. |
-| `USE_PUBLIC_EXITS` | off | Let full VPN fall back to a **public** exit node when no internal exit is online. |
-| `STATIC_PUBLIC_EXITS` | — | Extra public exits to try, `host:port,…`. |
-| `PUBLIC_EXIT` | off | Offer THIS node as a public exit node to any APGO user (public internet only). Requires `DHT=1` and `PUBLIC_RELAY=1`. |
-| `PUBLIC_EXIT_UP_LIMIT` / `PUBLIC_EXIT_DOWN_LIMIT` | unlimited | Total bandwidth for all public exit users. |
-| `PUBLIC_EXIT_QUOTA` | — | Volume cap per period (`public_exit_quota_days`, default 30). |
-| `PUBLIC_EXIT_MAX_CLIENTS` | 16 | Concurrent public exit users (1–1024). |
-| `PUBLIC_EXIT_PER_CLIENT_LIMIT` | 10mbit | Per-user rate. |
-| `SOCKS5_LISTEN` | — | Serve a SOCKS5 proxy on this address. |
-| `SOCKS5_USER` / `SOCKS5_PASS` | — | Credentials for it. |
-| `SOCKS5_OVERLAY_ONLY` | — | Restrict the proxy to overlay destinations. |
-
-### Admission control, admin key, state
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `ADMIN_PUBLIC_KEY` | — | The network admin public key, set explicitly. |
-| `ADMIN_PUBKEY_FILE` | `/state/admin-pubkey` | Where the learned/pinned key is stored. |
-| `SEALED_ADMIN_KEY_FILE` | `/state/admin-key-sealed.json` | The password-encrypted admin key, gossiped so any node's panel can sign given the password. |
-| `APGO_RESET_ADMIN` | — | One boot with this set wipes the admin key on this node. Peers that still hold the old key keep offering it; the node trusts none until you confirm one. |
-| `ADMISSION_ENFORCE` | auto | Force blocking of unapproved peers on or off. Unset, enforcement turns on once this node holds its first approval record. |
-| `APPROVALS_FILE` | `/state/approvals.json` | Signed admission records. |
-| `REVOCATIONS_FILE` | `/state/revocations.json` | Signed revocations. |
-| `REVOCATION_TTL_SECONDS` | — | How long a revocation is re-gossiped. |
-| `PROVISIONS_FILE` | `/state/provisions.json` | Admin address/name assignments. The newest assignment of an address wins for good: older assignments of it (e.g. from a reinstalled machine's previous key) are dropped and never accepted again — `<file>.addrseq.json` remembers the newest assignment per address. A node whose address the admin gives to another key moves to a free automatic address on its own and says so on its dashboard; to put it back, assign the address to that node's key. |
-| `POLICY_FILE` | `/state/policy.json` | Signed network policy. |
-| `NETCONFIG_FILE` | `/state/netconfig.json` | Admin-pushed network config. |
-| `NETSHARES_FILE` | `/state/netshares.json` | Shared-subnet records. |
-| `NODE_CONFIG_FILE` / `NODE_SETTINGS_FILE` | `/state/…` | Per-node settings set from a dashboard. |
-| `SETUP_FILE` | `/state/setup.json` | Config captured by the first-run setup server. |
-| `ADMIN_KEY_FP` | — | Pin the admin key by fingerprint (`sha256:…`); config `admin_key_fp`. Any other seeded key is refused. Set by a join code. |
-| `ADMIN_TOFU` | off | `1` = a node with no pin trusts the first admin key a peer offers. Off, it shows the offered fingerprint and waits for you to confirm it (*Admin key* page). |
-| `ZERO_TRUST` | — | `1` = require zero trust locally (config `zero_trust: true`): no TOFU, no sealed-key gossip, no public exits. See [zero-trust.md](zero-trust.md). |
-| `ZT_STATE_FILE` | beside `APPROVALS_FILE` | Zero-trust records: delegations, device certificates, mode, ACL. |
-| `APGO_TRUST_BASE` | — | Root-owned folder in which the client keeps one trust directory per network (the pin, admin key and zero-trust state) once that network is zero trust. Set by the desktop app; the client then ignores the config/env pin. |
-| `APGO_TRUST_DIR` | — | Names one such directory outright. |
-
-### Plumbing
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `CONTROL_SOCKET` | — | Unix socket for the local control API (below). Also how the client detects a second copy of itself. |
-| `LOG_FILE` | stderr | Log destination. |
-| `APGO_NICE` | `-10` | Linux: CPU priority for the client, so overlay packets don't wait behind other work on a busy host (a LAN ping is answered by the kernel; an overlay ping wakes the client on both ends). `0` or `off` leaves it alone. Needs root or `CAP_SYS_NICE` (a privileged container has it); without that, the client logs once and runs at normal priority. |
-| `APGO_NETWORKS_DIR` | — | Root for secondary-network profiles. |
-| `APGO_NET_CHILD` | — | Set by the parent when it spawns a per-network child. Not for hand use. |
-
-### The control API
-
-Every dashboard action is an HTTP call on the control socket, so anything the UI
-can do is scriptable:
-
-```bash
-SOCK=/shared/control.sock                  # containers
-SOCK=~/.apgo/control.sock                  # macOS / Windows desktop
-
-curl --unix-socket $SOCK http://x/api/info      | jq   # this node: IP, key, NAT, PQ, conflicts
-curl --unix-socket $SOCK http://x/api/sessions  | jq   # peers, paths, traffic
-curl --unix-socket $SOCK http://x/api/exits     | jq   # known exit nodes + RTT, public-exit client state
-curl --unix-socket $SOCK http://x/api/public-exit | jq  # this node as a public exit
-curl --unix-socket $SOCK http://x/api/revocations | jq
+```console
+$ apgo join-code
+apgo-join:eyJraW5kIjoi...
 ```
 
-Read endpoints: `/api/info`, `/api/sessions`, `/api/exits`, `/api/discovery`,
-`/api/trackers`, `/api/revocations`, `/api/netshares`, `/api/node-config`,
-`/api/rendezvous-config`, `/api/join-info`, `/api/net-epoch`, `/api/gen-psk`.
+It contains the network key, so treat it like a password. `apgo join-code --qr`
+draws it as a QR code for the phone app.
 
-Write endpoints take JSON POSTs and, where they change network-wide state,
-require an admin signature: `/api/revoke`, `/api/revoke-signed`,
-`/api/approve-signed`, `/api/provision-signed`, `/api/policy-signed`,
-`/api/network-config-signed`, `/api/netshare-signed`, `/api/exit-pin`,
-`/api/use-exit`, `/api/exit-node`, `/api/use-public-exits`, `/api/public-exit`
-(local node settings, no signature: `{"enabled":true,"up":"50mbit",…}`),
-`/api/set-ipv6`, `/api/set-admin-pubkey`, `/api/admin-key-sealed`,
-`/api/local-restore`, `/api/zt` (GET status; POST a signed zero-trust record —
-see [zero-trust.md](zero-trust.md)).
+**3. Join** on the other device, and paste the code when it asks:
 
----
+```console
+$ apgo join
+This device is on the network, with the address 10.22.55.179.
+Now approve it on a device that manages the network. Its device code is
 
-## 2. `overlay-admin` — the dashboard
-
-```bash
-overlay-admin              # serve the dashboard
-overlay-admin genkey       # create the network admin key; password on stdin
-overlay-admin joincode     # print the join code for adding a device (contains the PSK)
+    7a2d-ccc3-8523-784b-9a7a
 ```
 
-`genkey` reads the password from
-stdin, writes the password-encrypted signing key, and prints the public key:
+**4. Let it in** on the first device. Compare the device code before you do:
 
-```bash
-printf 'my-admin-password' | overlay-admin genkey
+```console
+$ apgo peers
+Waiting for approval:
+CALLS ITSELF  ADDRESS       DEVICE CODE
+nas           10.22.55.179  7a2d-ccc3-8523-784b-9a7a
+
+$ apgo approve nas
 ```
 
-The password cannot be recovered, and every revoke, approve and address
-assignment needs it.
+That's it. Both devices reach each other at their addresses, with every program:
 
-It also switches zero trust on for the new network. To create the key without
-that, set `ZERO_TRUST_DEFAULT=0` for the command (see
-[zero-trust.md](zero-trust.md#new-networks)).
+```console
+$ apgo peers
+NAME  ADDRESS       PATH  DELAY  LAST SEEN  NOTES
+nas   10.22.55.179  lan   2 ms   0s ago     -
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `ADMIN_LISTEN` | `:8088` | Listen address. Normally pinned to the node's overlay IP so the panel exists only on the overlay. |
-| `ADMIN_USER` | `admin` | Dashboard username. |
-| `ADMIN_PASSWORD` | — | Dashboard password. Blank means the login is created on the first visit, with the setup code printed in the panel's log. |
-| `ADMIN_CREDS_FILE` | `/adminkey/credentials.json` | Stored dashboard login. |
-| `ADMIN_KEY_FILE` | `/adminkey/admin.key` | The encrypted network admin signing key. |
-| `ADMIN_THROTTLE_FILE` | `/adminkey/login-throttle.json` | Brute-force backoff state, kept across restarts. |
-| `ADMIN_TLS_CERT` / `ADMIN_TLS_KEY` | — | Serve HTTPS instead of HTTP. |
-| `CONTROL_SOCKET` | `/shared/control.sock` | The client to drive. |
-| `LOG_FILE` | `/shared/overlay-client.log` | The client log to display. |
-
----
-
-## 3. `rendezvous` — HTTPS discovery server
-
-An alternative to public trackers for networks that block BitTorrent. One tiny
-binary, no database.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `LISTEN_ADDR` | `:8080` | Listen address. |
-| `PEER_TTL_SECONDS` | `300` | How long an announced peer stays listed. |
-| `AUTH_USERS` | — | `user:password` pairs for basic auth. |
-| `AUTH_TOKENS` | — | Accepted bearer tokens. |
-| `TLS_CERT_FILE` / `TLS_KEY_FILE` | — | Serve HTTPS directly instead of behind a proxy. |
-
-Endpoints: `/api/rendezvous` (announce + fetch), `/api/auth-check`, `/healthz`.
-
----
-
-## 4. Desktop app (macOS / Windows)
-
-The tray/menu-bar app supervises a bundled `overlay-client` and serves the same
-dashboard locally. It has no command-line interface and takes no settings
-from environment variables. It always runs the `overlay-client` installed next to it (inside
-`APGO.app/Contents/MacOS`, or the Windows install folder); there is no
-override, because that binary is installed to run as root/SYSTEM.
-
-Settings and state live in `~/.apgo` (`%USERPROFILE%\.apgo` on Windows):
-`node.key`, `client.yaml`, `provisions.json`, `revocations.json`,
-`approvals.json`, `admin-key-sealed.json`. What the privileged client owns
-lives where only root/SYSTEM can modify it: on macOS
-`/Library/Application Support/APGO` (`control.sock`, `overlay-client.log`, the
-installed client), on Windows `%ProgramData%\APGO` (`overlay-client.log`, the
-installed client; `control.sock` stays in `.apgo`).
-
-**`node.key` is the machine's identity on the overlay.** Copy it before wiping a
-machine; without it, a reinstall rejoins as a new device.
-
----
-
-## 5. Running a node with containers
-
-```bash
-./easy-deploy.sh              # build both images, start the stack
-./easy-deploy.sh --rebuild    # force a no-cache rebuild, then start
-./easy-deploy.sh --down       # stop and remove the stack
+$ ssh me@10.22.55.179
 ```
 
-Auto-detects podman or docker. The first run writes `.env` with a fresh `PSK`
-and a random dashboard password and prints them; **add every other
-node with a join code** (`APGO_JOIN`, see §1). Everything in `.env` is passed through to the containers,
-so any client variable from §1 can be set there.
+## All commands
 
-```bash
-podman compose -f easy-compose.yml logs -f client   # follow the node log
-podman compose -f easy-compose.yml restart client
-podman exec overlay-client sh -c 'ip addr show ovl0'
-```
+`DEVICE` is a name, an address or a device code from `apgo peers`.
 
-The dashboard is published on `127.0.0.1:8788` — put a reverse proxy in front to
-expose it. `apgo.yaml` / `compose.yml` are the fuller multi-service variants.
+### This device
 
----
+| Command | What it does |
+|---|---|
+| `apgo status` | Network, address, device code, and anything that is wrong. |
+| `apgo join [CODE]` | Join a network. Without `CODE` it asks for it, which keeps the code out of your shell history. `--name NAME` sets what this device is called. |
+| `apgo trust [FINGERPRINT]` | Confirm the network's admin key. Only for a device that joined [without a join code](zero-trust.md#how-a-device-learns-its-admin-key). |
+| `apgo ipv6 on\|off` | Use IPv6 to reach other devices. |
+| `apgo log [LINES]` | The log. `-f` follows it. |
 
-## 6. Platform installers
+### Devices
 
-### macOS
+| Command | What it does |
+|---|---|
+| `apgo peers` | Devices with address, path and delay, and those waiting for approval. |
+| `apgo retry DEVICE` | Try again to connect directly instead of through a relay. |
+| `apgo revocations` | Devices that were locked out. |
+| `apgo services` | Addresses that [several devices serve](#one-service-on-several-devices). |
 
-```bash
-bash macos/install-macos.sh          # build + install /Applications/APGO.app
-bash macos/install-macos.sh --fresh  # ALSO delete ~/.apgo (new node identity)
-bash macos/build.sh                  # just build the .app, no install
-bash mac-ios-easy.sh                 # iOS xcframework + project, then install the Mac app
-```
+`PATH` in `apgo peers` is how packets get there: `lan` over the local network,
+`direct` over another private network, `wan` or `v6` straight over the internet,
+and `relay` through another device, which cannot read them.
 
-`--fresh` is not the default on purpose: it discards `node.key`, so the Mac
-rejoins as an unknown device and, with admission control on, waits in "pending"
-until an admin re-approves it.
+### Your network
 
-### Windows
+These work on a device that manages the network: a server with the dashboard, or a
+Mac or PC with the app. They ask for the network admin password when they need it.
+A server's dashboard can approve devices without it.
 
-```bat
-windows\install.cmd
-```
+| Command | What it does |
+|---|---|
+| `apgo create NAME` | Make a network. `--cidr 10.22.55.0/24` chooses its addresses, `--name NAME` what this device is called. |
+| `apgo join-code` | What a new device needs to join. `--qr` draws it for a phone. |
+| `apgo approve DEVICE...` | Let a waiting device in. `--all` takes every one that waits now. |
+| `apgo deny DEVICE...` | Take the approval back. |
+| `apgo revoke DEVICE...` | Lock a device out of the whole network. `apgo restore DEVICE...` undoes it. |
+| `apgo rename DEVICE NAME` | Give a device a name. |
+| `apgo assign DEVICE ADDRESS` | Give a device a fixed address. |
+| `apgo settings [DEVICE\|all]` | Settings an admin gave a device, or all of them. |
+| `apgo set DEVICE\|all NAME=VALUE...` | [Change settings](#settings-of-any-device-from-here) on any device from here. |
+| `apgo rotate-key` | Replace the network key everywhere. `--name NAME` renames the network too. |
 
-```powershell
-powershell -File windows\install.ps1 -Fresh    # also wipe ~\.apgo (new identity)
-powershell -File windows\install.ps1 -SkipGo   # fail rather than download Go
-```
+### Trust
 
-Installs to `%LOCALAPPDATA%\APGO` with a startup shortcut. No admin rights to
-install; the client elevates via UAC when you press Connect.
+| Command | What it does |
+|---|---|
+| `apgo zt` | [Zero trust](zero-trust.md): state, certificates, what needs attention. |
+| `apgo zt upgrade [--hours 24]` | Switch it on for a network that is not zero trust yet. Nothing is blocked before the time is up. |
+| `apgo zt certify` | Certify approved devices that have no certificate. |
+| `apgo zt enforce` | Start blocking now. |
+| `apgo zt extend [--hours 72]` | Start blocking later, or stop blocking for that long. |
+| `apgo zt renew`, `apgo zt auto-renew` | Renew the certificates now, or let this server do it from now on. |
+| `apgo zt tag DEVICE [TAG...]` | The tags of a device, for the access rules. |
+| `apgo zt rules [FILE]` | Show the [access rules](zero-trust.md#access-rules), or publish the ones in `FILE` (`-` for standard input). |
+| `apgo zt admins` | Other devices that may manage the network. |
+| `apgo zt make-admin` | Make this device one of them. |
+| `apgo zt add-admin KEY --name NAME` | Allow a key that another device showed. `--days 365` sets for how long. `apgo zt remove-admin NAME` takes it back. |
+| `apgo zt off` | Switch zero trust off. |
+| `apgo key` | The network admin key: its fingerprint, and whether this device holds it. |
+| `apgo key create` | Make one for a network that has none. |
+| `apgo key password` | Change the network admin password. |
+| `apgo key adopt` | Use the key file of another network for this one. |
+| `apgo dashboard-login [USER]` | Set the user name and password of the web dashboard. |
 
-### pfSense / OPNsense (FreeBSD)
+### Internet through another device
 
-```bash
-bash pfsense/build-freebsd.sh                              # amd64
-ARCH=arm64 bash pfsense/build-freebsd.sh                   # Netgate 2100/3100
-bash pfsense/install-pfsense.sh admin@192.168.1.1 [amd64|arm64]
-```
+| Command | What it does |
+|---|---|
+| `apgo vpn on [EXIT]` | Send this device's internet traffic through an exit node: the fastest one, always the one you name, or `public` for only [public ones](../README.md#public-exit-nodes). `apgo vpn off` ends it, `apgo vpn` shows it. |
+| `apgo exits` | Exit nodes and their delay. |
+| `apgo exit-node on\|off` | Let your devices use this device's internet connection. |
+| `apgo public-exit on\|off` | Let any APGO user use it. Limits: `up=20mbit down=20mbit quota=200GB max_clients=16`. Not possible on a zero-trust network. |
 
-Cross-compiles from any machine with Go — no FreeBSD host needed. The installer
-copies the binary, `client.yaml` and `pfsense/apgo.rc` over SSH (enable SSH under
-System → Advanced → Secure Shell first). One FreeBSD build serves both pfSense
-and OPNsense.
+### Finding each other
 
-### OpenWrt
+| Command | What it does |
+|---|---|
+| `apgo discovery [NAME=VALUE...]` | Show or change how devices are found: `trackers=on\|off`, `dht=on\|off`, `use_public_relays=on\|off`, and `public_relay=on\|off` with `up= down= quota=` to be a relay for others. |
+| `apgo trackers [add\|remove URL...]` | The tracker list. |
+| `apgo rendezvous [URL...\|on\|off\|test]` | [Discovery over HTTPS](../rendezvous/README.md), for networks that block BitTorrent. |
+| `apgo rendezvous sign-in [--user NAME]` | Its password, or its token without `--user`. `sign-out` forgets it. |
 
-Built as a normal OpenWrt package from `openwrt/apgo` (`GO_PKG` points at
-`client/`), configured through UCI rather than environment variables:
+### More networks
+
+One device can be on several networks at once. See [guest networks](guest-networks.md).
+
+| Command | What it does |
+|---|---|
+| `apgo networks` | The networks this device is on. |
+| `apgo network create [NAME]` | Make a guest network. `--cidr 10.22.60.0/24` chooses its addresses. |
+| `apgo network join [CODE]` | Join another network next to the main one. |
+| `apgo network invite NAME` | Print its join code. |
+| `apgo network on\|off NAME` | Start it, or keep it without running it. |
+| `apgo network remove NAME` | Leave it. |
+| `apgo share DEVICE NETWORK` | Put a device on one of your guest networks. With `--exit-node` it also shares its internet connection there. |
+| `apgo unshare DEVICE NETWORK` | Take it off again. |
+| `apgo shares` | Which device is on which guest network. |
+
+`status`, `peers`, `approve`, `deny`, `revoke`, `restore`, `revocations`, `vpn`,
+`exits`, `get` and `post` work on another network with `--net NAME`.
+
+### A Mac or Windows PC
+
+| Command | What it does |
+|---|---|
+| `apgo connect`, `apgo disconnect` | Start and stop APGO on this computer. |
+| `apgo config [NAME=VALUE...]` | This computer's own settings, for example `apgo config name=laptop`. They apply when you connect next. `apgo help config` lists them. |
+| `apgo autostart [login\|boot on\|off]` | Connect when you log in, or when the computer starts. |
+| `apgo profiles [use NAME\|forget NAME]` | Networks this computer can switch between. |
+
+## How do I…
+
+### Send my internet traffic through a device at home
+
+On the device at home:
 
 ```sh
-uci set apgo.main.enabled='1'
-uci set apgo.main.network_name='my-net'
-uci set apgo.main.psk='base64:…'
-uci commit apgo && /etc/init.d/apgo restart
+apgo exit-node on
 ```
 
-UCI options mirror §1: `friendly_name`, `overlay_cidr`, `overlay_address`,
-`udp_listen_port`, `mtu`, `post_quantum`, `pq_auth`, `ipv6`, `cipher`,
-`use_exit`, `exit_peer`, `exit_node` (internal exit), `use_public_exits`,
-`public_exit` (+ `public_exit_up_limit`, `public_exit_down_limit`,
-`public_exit_quota`, `public_exit_max_clients`), `rendezvous_servers`.
+On a zero-trust network, which every new one is, an admin allows it too:
 
-### Android
-
-```bash
-bash android/build-apk.sh    # installs every prerequisite, then builds a debug APK
-bash android/build-aar.sh    # just the Go core → app/libs/overlaymobile.aar
+```sh
+apgo set nas exit_node=on
 ```
 
-Output: `android/app/build/outputs/apk/play/debug/app-play-debug.apk`. `APGO_VERSION=`
-names the build (`build-release.sh` sets it from the newest git tag).
+On the device that is away:
 
-### iOS
-
-```bash
-bash ios/build-xcframework.sh   # installs prerequisites, builds Overlaymobile.xcframework
-bash ios/bump-build.sh          # bump version + build number
-cd ios && xcodegen generate && open APGO.xcodeproj
+```sh
+apgo vpn on nas
+apgo vpn off
 ```
 
-Needs a Mac with the full Xcode app. Both mobile apps bind the **same** Go core
-in `ios/core` — a vendored copy of `client/`, so a core fix has to be mirrored
-into it.
+`apgo vpn` shows which way the traffic goes. Until the exit node has answered once,
+it still goes out directly. If the exit node disappears later, the traffic waits.
+On a server, `exit-node` and `vpn` last until it restarts. To keep them, set
+`EXIT_NODE=1`, or `USE_EXIT=1` with `VPN_ROUTES=1` and `EXIT_PEER`, in its
+[settings](#settings).
 
----
+#### Full VPN on Linux
 
-## 7. Release tooling
+On a Linux machine, `apgo vpn on` covers what the machine itself starts. It is made
+so that a server stays reachable:
 
-```bash
-./build-release.sh                    # build every installer, publish, cut the next patch version
-./build-release.sh --no-bump          # rebuild the current version
-./build-release.sh --no-push          # build only; inspect release/ first (never bumps)
-./build-release.sh --push-only        # push the staged release/ without rebuilding
-./build-release.sh --torrent-only     # regenerate torrents/magnets/manifest from the existing payload
-./build-release.sh --restore-payload  # re-download the published payload into release/APGO/
-./build-release.sh --publish          # legacy: upload straight to the release API (needs RELEASE_TOKEN)
-./build-release.sh --publish-only     # publish what is already staged
-./build-release.sh --bump patch|minor|major|X.Y.Z   # cut a tag and stop
+- **Connections from outside keep working.** Whoever reaches the machine, for example
+  you over SSH, gets the answers the normal way. So do connections that were open
+  already.
+- **Local networks are reached directly**, and so are containers on the machine.
+- **Containers with a network of their own**, and devices behind the machine if it is
+  a router, keep using its normal connection.
+- **Services that answer over UDP** (a DNS or game server) may not reach people on the
+  internet while it is on.
+- **IPv6** is refused while it is on, so programs use IPv4 through the exit node.
+- **If APGO stops**, traffic goes out directly again.
+
+Nothing of this happens unless you ask for it with `apgo vpn on` or `VPN_ROUTES=1`.
+`USE_EXIT=1` alone leaves the machine's routes as they are, and the exit node gets
+only what you route into the overlay interface yourself:
+
+```sh
+sudo ip route add 198.51.100.0/24 dev ovl0      # these addresses go through the exit node
 ```
+
+`apgo vpn` names the interface; a guest network has its own. Such a route is gone when
+APGO or the machine restarts.
+
+### Lock out a lost or stolen device
+
+```sh
+apgo revoke phone
+apgo rotate-key
+```
+
+`revoke` ends its connections on every device and refuses new ones. `rotate-key`
+gives the remaining devices a new network key, because the lost one still knows
+the old key. Devices that are off at that moment have to join again.
+
+### Give a friend access to one device only
+
+```sh
+apgo network create guests
+apgo share nas guests
+apgo network invite guests            # send this code to your friend
+```
+
+Your friend joins with it, in the app or with `apgo join`. Then let them in:
+
+```sh
+apgo peers --net guests               # compare the device code
+apgo approve friend --net guests
+```
+
+They reach `nas` at its address on the guest network, and nothing else of yours.
+[More about guest networks](guest-networks.md).
+
+### Decide who may reach what
+
+```sh
+apgo zt tag nas server
+apgo zt tag phone phone
+```
+
+Write the rules to a file, one per line. The first one that matches counts:
+
+```
+# FROM     -> TO          PROTO  PORTS
+tag:phone  -> tag:server  tcp    22,443
+*          -> *           icmp   *
+```
+
+```sh
+apgo zt rules rules.txt
+```
+
+From then on everything else is refused. [All about rules](zero-trust.md#access-rules).
+
+### Settings of any device, from here
+
+```sh
+apgo set nas exit_node=on       # one device
+apgo set all dht=on             # every device
+apgo settings nas               # what was set
+```
+
+A device that is off gets them when it connects. Its own setting here wins over
+the one for all. `apgo help set` lists every name.
+
+## Use it in scripts
+
+- `--json` prints JSON instead of a table, for every command that shows something.
+- `--yes` answers the confirmation. Without a terminal, a command that needs one
+  stops and says so.
+- Passwords and join codes are read from standard input when it is not a terminal,
+  one per line:
+
+  ```sh
+  apgo approve nas --yes < admin-password.txt
+  apgo join --name web1 < join-code.txt
+  ```
+
+- The exit status is 0 if it worked, 1 if it did not, and 2 if the command was
+  written wrong.
+- `apgo get PATH` and `apgo post PATH JSON` reach the whole
+  [control API](#the-control-api).
+
+```sh
+# addresses of all connected devices
+apgo peers --json | jq -r '.[].overlay_ip'
+```
+
+## Run a node on a server
+
+You need Linux with podman or docker, and root.
+
+```sh
+git clone https://github.com/augo23/APGO.git && cd APGO
+sudo ./easy-deploy.sh
+```
+
+It builds two images, starts them, and asks whether to make a network or join one.
+
+| Command | What it does |
+|---|---|
+| `./easy-deploy.sh` | Build and start. Run it again after an update (`git pull`); the network stays. |
+| `./easy-deploy.sh --create NAME` | The same, and make a network. |
+| `./easy-deploy.sh --join [CODE]` | The same, and join one. |
+| `./easy-deploy.sh --rebuild` | Build everything again, without the cache. |
+| `./easy-deploy.sh --down` | Stop it. The network and its keys are kept. |
+
+- **The command.** Run as root, it links `apgo` into `/usr/local/bin`. Otherwise
+  use `./apgo` in this folder. The command runs inside the container.
+- **The dashboard** is at `http://127.0.0.1:8788`, on this machine only. Set its
+  login with `apgo dashboard-login`. To open it from elsewhere, use an SSH tunnel
+  (`ssh -L 8788:127.0.0.1:8788 server`) or a reverse proxy with HTTPS.
+- **Settings** go in the file `.env`, one `NAME=value` per line, and apply after
+  `./easy-deploy.sh`.
+- **Back up** the admin key on the machine that made the network:
+  `sudo podman cp overlay-admin:/adminkey apgo-backup` (or `docker`). Nobody can
+  manage the network without it.
+- **Encrypt** the files it keeps: [one key and one line](encryption-at-rest.md#containers-and-servers).
+- **Start over** with `sudo podman-compose -f easy-compose.yml down -v` (or
+  `docker compose`). This deletes the network and its keys from the machine, which
+  is a new device after that.
+- **By hand**, without the script: [`easy-compose.yml`](../easy-compose.yml) shows
+  what the containers need.
+
+Without containers, the client is one program with no arguments:
+
+```sh
+cd client && go build -o overlay-client . && ln -s overlay-client apgo
+sudo CLIENT_CONFIG=/etc/apgo/client.yaml CONTROL_SOCKET=/var/run/apgo/control.sock ./overlay-client
+```
+
+It starts from [`config/client.yaml`](../config/client.yaml), waits for `apgo join`
+if that file names no network, and needs `/dev/net/tun` and root (or
+`CAP_NET_ADMIN`). Name the [state files](#files) too, or they end up in `/state`.
+
+## Settings
+
+A node reads its configuration file (`client.yaml`), and then environment
+variables, which win. In `.env` for the containers, use the variables. A setting
+that an admin made with `apgo set` or on a dashboard wins over both.
+
+Switches take `1` or `0`. Rates are written like `20mbit` or `2MB` (per second),
+amounts like `200GB`.
+
+### The network
+
+`apgo create` and `apgo join` take care of these. Set them only to configure a node
+without either. They have to be the same on every device.
+
+| Variable | In the file | Default | Meaning |
+|---|---|---|---|
+| `APGO_JOIN` | `join_code` | | A join code. It sets everything in this table. A network name, key or fingerprint set next to it must match, or the node does not start. |
+| `NETWORK_NAME` | `network_name` | | The name. Devices find each other by its SHA-1 hash. |
+| `PSK` | `psk` | | The network key: `base64:` and the output of `openssl rand -base64 32`. |
+| `OVERLAY_CIDR` | `overlay_cidr` | `10.22.55.0/24` | The addresses of the network. |
+| | `cipher` | `chacha` | Or `aesgcm`, which is faster on processors with AES instructions. |
+| `POST_QUANTUM` | `post_quantum` | on | The ML-KEM layer. |
+| `PQ_AUTH` | `pq_auth` | on | The network key in the handshake, against quantum computers. |
+| `ADMIN_KEY_FP` | `admin_key_fp` | | The fingerprint of the admin key to trust (`apgo key`). Any other is refused. |
+| `ZERO_TRUST` | `zero_trust` | off | Require [zero trust](zero-trust.md#settings) on this node, whatever the network says. |
+
+A network set up by hand has no admin key. Until you run `apgo key create`, every
+device that knows the network key gets in.
+
+### This device
+
+| Variable | In the file | Default | Meaning |
+|---|---|---|---|
+| `FRIENDLY_NAME` | `friendly_name` | | What it is called. |
+| `OVERLAY_ADDRESS` | `tun.address_cidr` | from its key | A fixed address. `apgo assign` is the better way: nobody can contest that one. |
+| | `tun.name` | `ovl0` | The network interface. |
+| | `tun.mtu` | `1280` | Its packet size. |
+| | `udp_listen_port` | `6969` | The UDP port. Forward it on your router if you can: that device then helps the others. |
+| `ADVERTISE_PORT` | `advertise_port` | | The port others should use, if it is a different one (a port forward, a Kubernetes `hostPort`). |
+| `EXTRA_CANDIDATES` | `extra_candidates` | | More `address:port` at which it can be reached, with commas. |
+| `IPV6` | `ipv6` | on | Use IPv6 between devices. |
+| `KEEPALIVE_SECONDS` | `keepalive_seconds` | `10` | Time between the packets that keep a connection open, 5 to 120. |
+| `PORT_PREDICTION` | `port_prediction` | automatic | Guess the ports of a NAT that uses a new one for every destination. `1` does it always. |
+| `NAT_SPRAY` | `nat_spray` | off | Try many ports at once if the other side's NAT picks them at random. Without it, such a pair uses a relay. |
+| | `static_peers` | | Devices with a known public `address:port`, tried first. |
+| | `compression` | off | Compress packets. |
+| `IP_BINDING` | `ip_binding` | | `strict` accepts no address that a device gave itself by hand. |
+| `APGO_NICE` | | `-10` | Priority of the client on Linux, so that pings do not wait on a busy machine. `off` leaves it alone. |
+
+### Finding each other
+
+At least one of trackers, DHT and rendezvous stays on. With all three off the node
+could not find its network, so it keeps the trackers on and says so in the log.
+
+| Variable | In the file | Default | Meaning |
+|---|---|---|---|
+| `TRACKERS_ENABLED` | `trackers_enabled` | on | Find devices through BitTorrent trackers. |
+| `TRACKERS_FILE` | `trackers`, `tracker_list_file` | `/state/trackers.txt` | The list, one URL per line. A list in this file wins over the ones in the configuration. |
+| | `tracker_mode` | `bootstrap` | `passive`: find others, but do not appear on the trackers yourself. |
+| | `min_announce_interval_seconds` | `900` | Shortest time between two announces. |
+| `DHT` | `dht` | off | Find devices through the BitTorrent DHT. |
+| `RENDEZVOUS_SERVERS` | `rendezvous_servers` | | HTTPS servers for networks that block BitTorrent, with commas. |
+| `RENDEZVOUS_ENABLED` | `rendezvous_enabled` | on | Use them. |
+| `RENDEZVOUS_USER`, `RENDEZVOUS_PASSWORD` | `rendezvous_user`, `rendezvous_password` | | Their sign-in, |
+| `RENDEZVOUS_TOKEN` | `rendezvous_token` | | or a token. |
+| `RENDEZVOUS_AUTH` | `rendezvous_auth` | | Either one in a single value: `user:password`, or a token. |
+| | `stun_servers` | Google, Twilio | Servers that tell a device its public address. |
+| `DHT_PUBLIC_KEY` | `dht_public_key` | off | Leave it off. It lets anyone who guesses the network name list your devices' addresses. |
+
+### Exit nodes and relays
+
+| Variable | In the file | Default | Meaning |
+|---|---|---|---|
+| `EXIT_NODE` | `exit_node` | off | Let your devices use this device's internet connection. |
+| `EXIT_ALLOW_LAN` | `exit_allow_lan` | off | Also let them into this device's local network. |
+| `USE_EXIT` | `use_exit` | off | Send this device's internet traffic through an exit node. |
+| `VPN_ROUTES` | `vpn_routes` | off | On Linux: let `USE_EXIT` cover [everything this machine starts](#full-vpn-on-linux). macOS and Windows always do that. |
+| `EXIT_PEER` | `exit_peer` | the fastest | Always this one: a name or address. `public`: only public ones. |
+| `USE_PUBLIC_EXITS` | `use_public_exits` | off | Use a public exit node if none of yours is online. |
+| `STATIC_PUBLIC_EXITS` | `static_public_exits` | | Public exit nodes to try as well, `address:port` with commas. |
+| `USE_PUBLIC_RELAYS` | `use_public_relays` | off | Use strangers' relays if there is no other path. They cannot read the traffic. |
+| `STATIC_RELAYS` | `static_relays` | | Relays to use, `address:port` with commas. |
+| `PUBLIC_RELAY` | `public_relay` | off | Be a relay for any APGO user. |
+| `RELAY_UP_LIMIT`, `RELAY_DOWN_LIMIT` | `relay_up_limit`, `relay_down_limit` | `1MB` | Its bandwidth. |
+| `RELAY_QUOTA`, `RELAY_QUOTA_DAYS` | `relay_quota`, `relay_quota_days` | none, `30` | Its volume, and for how many days. |
+| `RELAY_MAX_CIRCUITS`, `RELAY_MAX_PER_IP` | `relay_max_circuits`, `relay_max_per_ip` | `64`, `4` | Connections at once: all, and from one address. |
+| `RELAY_PER_CIRCUIT_LIMIT` | `relay_per_circuit_limit` | `256kB` | Bandwidth of one connection. |
+| `PUBLIC_EXIT` | `public_exit` | off | Let any APGO user use this device's internet connection. Needs `DHT=1` and `PUBLIC_RELAY=1`, and a network without zero trust. |
+| `PUBLIC_EXIT_UP_LIMIT`, `PUBLIC_EXIT_DOWN_LIMIT` | `public_exit_up_limit`, `public_exit_down_limit` | none | Its bandwidth. |
+| `PUBLIC_EXIT_QUOTA` | `public_exit_quota`, `public_exit_quota_days` | none, `30` | Its volume, and for how many days. |
+| `PUBLIC_EXIT_MAX_CLIENTS` | `public_exit_max_clients` | `16` | Users at once. |
+| `PUBLIC_EXIT_PER_CLIENT_LIMIT` | `public_exit_per_client_limit` | `10mbit` | Bandwidth of one user. |
+| | `public_exit_block_ports` | `[25]` | Ports they may not use. |
+| `PUBLIC_EXIT_MANUAL_NAT` | `public_exit_manual_nat` | off | pfSense only: you made the [firewall rules](../pfsense/README.md#public-exit-node). |
+
+### A SOCKS5 proxy
+
+For programs that should use the network without the whole device being on it.
+
+| Variable | In the file | Default | Meaning |
+|---|---|---|---|
+| `SOCKS5_LISTEN` | `socks5_listen` | off | `127.0.0.1:1080`, for example. |
+| `SOCKS5_USER`, `SOCKS5_PASS` | `socks5_user`, `socks5_pass` | | Its sign-in. Required unless it listens on this device only. |
+| `SOCKS5_OVERLAY_ONLY` | `socks5_overlay_only` | off | Reach only the network, not the internet. |
+
+### One service on several devices
+
+Copies of a service can run on several devices. Others then use the address of one
+device and reach the nearest copy that works. Set this on the device that has the
+address:
+
+| Variable | In the file | Meaning |
+|---|---|---|
+| `REPLICA_PORTS` | `replica_ports` | Its port, and the one the copies use: `tcp/80=8080,tcp/443=8443`. |
+| `REPLICA_NODES` | `replica_nodes` | The addresses of the devices with a copy, with commas. |
+
+`apgo services` on any device shows which copy it uses. Phones always use the
+device that has the address.
+
+### Admin key and approval
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ADMIN_PUBLIC_KEY` | | The whole public admin key, instead of its fingerprint. |
+| `ADMIN_TOFU` | off | Trust the first admin key another device offers. Off, a person has to confirm it (`apgo trust`). |
+| `ADMISSION_ENFORCE` | automatic | On a network without zero trust: `1` always blocks devices that are not approved, `0` never does. Automatic starts with the first approval. |
+| `REVOCATION_TTL_SECONDS` | `1800` | How long a device stays locked out on a network without an admin key. With one it is until you undo it. |
+| `APGO_RESET_ADMIN` | | `1` for one start: forget the admin key. |
+
+### Files
+
+The images and packages set these. If you run the client yourself, give it at least
+the ones without a default. Without them, that information is lost on a restart.
+
+| Variable | Default | Holds |
+|---|---|---|
+| `CLIENT_CONFIG` | `/config/client.yaml` | The configuration. It may be missing. |
+| `NODE_KEY_FILE` (`node_private_key`) | `/state/node.key` | **The identity of this device.** Without it, the device is a new one. |
+| `SETUP_FILE` | `/state/setup.json` | The network from `apgo create` or `apgo join`. |
+| `REVOCATIONS_FILE` | | Locked-out devices. |
+| `PROVISIONS_FILE` | | Names and addresses an admin assigned. |
+| `ADMIN_PUBKEY_FILE` | | The public admin key. |
+| `SEALED_ADMIN_KEY_FILE` | | The admin key, locked with the admin password (networks without zero trust). |
+| `APPROVALS_FILE` | `/state/approvals.json` | Approved devices. |
+| `ZT_STATE_FILE` | next to `APPROVALS_FILE` | Certificates and rules. |
+| `NETCONFIG_FILE` | `/state/netconfig.json` | A network name and key that an admin rotated to. |
+| `POLICY_FILE` | `/state/policy.json` | Network-wide settings. |
+| `NODE_CONFIG_FILE` | `/state/nodeconfig.json` | Settings an admin gave to devices. |
+| `NODE_SETTINGS_FILE` | next to `NODE_CONFIG_FILE` | Settings made on this device. |
+| `NETSHARES_FILE`, `APGO_NETWORKS_DIR` | `/state/netshares.json`, `/state/networks` | Guest networks. |
+| `RELAY_STATE_FILE`, `EXIT_STATE_FILE`, `PUBLIC_EXIT_STATE_FILE`, `DHT_STATE_FILE`, `SELF_ENDPOINTS_FILE` | next to the others | Volume used, and addresses to start from. |
+| `LOG_FILE` | | Write the log here as well. |
+| `CONTROL_SOCKET` | | Where the node listens for `apgo` and the dashboard. |
+| `CONTROL_SOCKET_OWNER`, `CONTROL_SOCKET_MODE` | the folder's owner | Who may use it: `1000:1000`, `660`. Whoever may controls the node. |
+| `APGO_STATE_KEY_FILE` | | The key that [encrypts these files](encryption-at-rest.md). |
+
+### The container image
 
 | Variable | Meaning |
 |---|---|
-| `APGO_BUMP` | Bump level for a normal build: `patch` (default), `minor`, `major`, or `X.Y.Z`. |
-| `APGO_VERSION` | Name this build explicitly; suppresses the bump. |
-| `RELEASE_TOKEN` | Only needed for the direct `--publish` paths. |
+| `FORCE_CONFIG_RESEED` | `1` replaces `client.yaml` and `trackers.txt` in `/config` with the ones of the image. |
+| `NODE_NAME`, `NODE_PUBLIC_IPS` | For Kubernetes: the machine this pod runs on, and the public address of each machine (`node1=203.0.113.10,node2=203.0.113.11`). The pod then tells others the right one. |
+| `LAN_CANDIDATES` | `off`: do not tell others the machine's local addresses. The pod can only find them if the machine's `/proc` is mounted at `/host/proc`. |
 
-`--torrent-only` exists because the info-hash is computed over the payload, not
-the announce URLs: regenerating from an unchanged payload keeps the same
-info-hash, so published magnets and tracker registrations stay valid. Do not run
-this script with sudo.
+### The dashboard
 
-```bash
-./push-github.sh [url]    # publish a filtered snapshot to GitHub
+The dashboard is its own program, `overlay-admin`, next to the node on servers.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ADMIN_LISTEN` | `:8088` (`:8788` in `easy-compose.yml`) | Where it listens. |
+| `ADMIN_USER`, `ADMIN_PASSWORD` | `admin`, none | Its login. Without a password, set one with `apgo dashboard-login`, or on the first visit with the setup code from its log. |
+| `ADMIN_TLS_CERT`, `ADMIN_TLS_KEY` | | Files for HTTPS. |
+| `CONTROL_SOCKET` | `/shared/control.sock` | The node it manages. |
+| `LOG_FILE` | `/shared/overlay-client.log` | The log it shows. |
+| `ADMIN_KEY_FILE` | `/adminkey/admin.key` | The network admin key. Back it up. |
+| `ADMIN_CREDS_FILE`, `ADMIN_THROTTLE_FILE` | in `/adminkey` | The login, and failed attempts. |
+| `APGO_STATE_KEY_FILE` | | The key that [encrypts these files](encryption-at-rest.md). |
+
+## The control API
+
+The app, the dashboard and `apgo` all talk to the node over a local socket. It
+speaks HTTP and JSON, and has no login: whoever may open the file controls the node.
+
+```sh
+apgo get /api/info
+apgo post /api/use-exit '{"use_exit": true}'
 ```
 
-Pushes a single squashed snapshot commit with private paths (the ones holding
-the PSK) removed — `git push` would publish them in history.
+To use it without `apgo`:
 
----
-
-## 8. Diagnostics
-
-```bash
-curl --unix-socket $SOCK http://x/api/info | jq '{overlay_ip, key_fp, nat_type, self_approved, ip_conflict}'
+```sh
+curl --unix-socket /shared/control.sock http://apgo/api/info
 ```
 
-| Symptom | What to look at |
+| Where | Socket |
 |---|---|
-| Peers listed, nothing reachable | `self_approved` in `/api/info` — an unapproved node's data is dropped while its control traffic flows, so it looks connected. |
-| Overlay IP is not the one you set | `ip_conflict` in `/api/info` — an address another node held is vacated automatically and the banner says where it went. |
-| "Already in use" after a reinstall | `ip_conflict.stale` — a leftover claim from the old node key. Re-provision the address onto `ip_conflict.self_fp`. |
-| Everything relayed | `nat_type` — two symmetric NATs cannot punch; traffic still flows, with one extra hop. |
-| Nothing found on the same Wi-Fi | `lan_targets` / `lan_peer` — zero targets means no local addresses; targets with no peer usually means AP/client isolation. |
+| Containers | `/shared/control.sock` |
+| OpenWrt, pfSense | `/var/run/apgo/control.sock` |
+| macOS | `/Library/Application Support/APGO/control.sock` |
+| Windows | `%USERPROFILE%\.apgo\control.sock` |
+
+| Path | Method | |
+|---|---|---|
+| `/api/info` | GET | This device: address, device code, NAT, counters, problems. |
+| `/api/sessions` | GET | Connected devices. |
+| `/api/revocations` | GET | Locked-out devices. |
+| `/api/exits` | GET | Exit nodes, and which one is used. |
+| `/api/use-exit` | POST | `{"use_exit": true}`, on Linux with `"vpn_routes": true` for everything |
+| `/api/exit-pin` | POST | `{"pin": "10.22.55.7"}`, empty for the fastest. |
+| `/api/use-public-exits` | POST | `{"use_public_exits": true}`: fall back to public ones. |
+| `/api/exit-node` | POST | `{"exit_node": true}` |
+| `/api/public-exit` | GET, POST | `{"enabled": true, "up": "50mbit"}` |
+| `/api/discovery` | GET, POST | Trackers, DHT and relays. |
+| `/api/trackers` | GET, POST | The tracker list. |
+| `/api/rendezvous-config` | GET, POST | Discovery over HTTPS. `/api/rendezvous-test` (POST) tries it. |
+| `/api/services` | GET | Services with copies on several devices. |
+| `/api/retry-direct` | POST | `{"overlay_ip": "10.22.55.7"}`: try a direct connection again. |
+| `/api/set-ipv6` | POST | `{"enabled": true}` |
+| `/api/networks`, `/api/network-add`, `/api/network-set`, `/api/network-remove`, `/api/network-profile`, `/api/netshares` | GET, POST | More networks. `network-profile` contains the network's key. |
+| `/api/node-config` | GET | Settings an admin gave to devices. |
+| `/api/zt` | GET, POST | [Zero trust](zero-trust.md#control-api). |
+| `/api/join-info` | GET | The contents of the join code, with the network key. |
+| `/api/setup` | POST | Give a node without a network one. |
+| `/api/trust-admin-key` | POST | `{"fingerprint": "sha256:..."}` |
+| `/api/revoke` | POST | Lock a device out for a while, on a network without an admin key. |
+
+What changes the network for everyone (`/api/approve-signed`, `/api/revoke-signed`,
+`/api/provision-signed`, `/api/policy-signed`, `/api/network-config-signed`,
+`/api/node-config-record`, `/api/netshare-signed`) takes records signed with the
+admin key. `apgo` and the dashboard make those.
+
+## When something does not work
+
+Start with `apgo status`. It names the problem if it knows it.
+
+| What you see | What to do |
+|---|---|
+| `apgo: ... does not answer` | The node is not running. Server: `./easy-deploy.sh`. Mac, PC: `apgo connect`. |
+| `Approved  NO` | Run `apgo approve` on the device that manages the network. Until then the device looks connected but reaches nothing. |
+| No devices at all | Compare the network name in `apgo status` on both, and look for `[tracker]` lines in `apgo log 200`. If the network blocks BitTorrent, use a [rendezvous server](../rendezvous/README.md). |
+| `PATH` says `relay` | Neither side can be reached from outside. It works, with more delay. Forward UDP port 6969 on one router, or use IPv6. `apgo retry DEVICE` tries again. |
+| `relay` between devices on the same Wi-Fi | The access point keeps devices apart ("client isolation", often on guest Wi-Fi). |
+| Another address than you set | Another device has it. `apgo assign DEVICE ADDRESS` settles whose it is. |
+| "Already in use" after a reinstall | The address still belongs to the old installation. Assign it to the new one the same way. |
+| Internet stops with `vpn on` | No exit node can be reached. See `apgo exits`. |
+| "does not allow serving strangers as a public exit" | Public exit nodes are not possible on a zero-trust network. |

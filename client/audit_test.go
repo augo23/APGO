@@ -22,12 +22,12 @@ func setOverlay(t *testing.T, cidr string) {
 func TestCandidateFiltering(t *testing.T) {
 	setOverlay(t, "10.22.55.0/24")
 	cases := []struct{ addr string; punchable, validPeer bool; why string }{
-		{"198.51.100.127:6970", true, true, "public endpoint"},
+		{"192.0.2.127:6970", true, true, "public endpoint"},
 		{"10.22.55.7:6970", false, false, "overlay addr: NEVER a transport endpoint (see isPunchableAddr)"},
 		{"192.168.1.5:6970", true, false, "LAN addr: punchable, not a public peer record"},
 		{":6970", false, false, "unexpanded template"},
 		{"127.0.0.1:6970", false, false, "loopback"},
-		{"198.51.100.127:0", false, false, "port 0"},
+		{"192.0.2.127:0", false, false, "port 0"},
 		{"garbage", false, false, "malformed"},
 	}
 	for _, c := range cases {
@@ -46,7 +46,7 @@ func TestOnlyOwnedAddressesAreAdvertised(t *testing.T) {
 	setOverlay(t, "10.22.55.0/24")
 	myUDPPort = 6970
 	extraCandidates = nil
-	for _, c := range []string{"10.22.55.7:6970", "198.51.100.127:6970"} {
+	for _, c := range []string{"10.22.55.7:6970", "192.0.2.127:6970"} {
 		if isPunchableAddr(c) {
 			extraCandidates = append(extraCandidates, c)
 		}
@@ -56,7 +56,7 @@ func TestOnlyOwnedAddressesAreAdvertised(t *testing.T) {
 	if strings.Contains(got, "10.22.55.7") {
 		t.Errorf("overlay address must never be advertised; got %q", got)
 	}
-	if !strings.Contains(got, "198.51.100.127:6970") {
+	if !strings.Contains(got, "192.0.2.127:6970") {
 		t.Errorf("the real public endpoint must be advertised; got %q", got)
 	}
 }
@@ -64,9 +64,9 @@ func TestOnlyOwnedAddressesAreAdvertised(t *testing.T) {
 // 3. A configured public candidate must override a misleading STUN result.
 func TestFirstPublicExtraCandidateHost(t *testing.T) {
 	setOverlay(t, "10.22.55.0/24")
-	extraCandidates = []string{"10.22.55.7:6970", "192.168.1.9:6970", "198.51.100.127:6970"}
+	extraCandidates = []string{"10.22.55.7:6970", "192.168.1.9:6970", "192.0.2.127:6970"}
 	defer func() { extraCandidates = nil }()
-	if got := firstPublicExtraCandidateHost(); got != "198.51.100.127" {
+	if got := firstPublicExtraCandidateHost(); got != "192.0.2.127" {
 		t.Errorf("want the public host, got %q (overlay/LAN must be skipped)", got)
 	}
 	extraCandidates = []string{"10.22.55.7:6970"}
@@ -199,12 +199,12 @@ func TestOverlayAddressIsNeverAdvertisedAsOwnEndpoint(t *testing.T) {
 	}
 
 	// A real address the host owns must still be advertised, first.
-	extraCandidates = filter([]string{"10.22.55.7:6970", "198.51.100.127:6970"})
-	if len(extraCandidates) != 1 || extraCandidates[0] != "198.51.100.127:6970" {
+	extraCandidates = filter([]string{"10.22.55.7:6970", "192.0.2.127:6970"})
+	if len(extraCandidates) != 1 || extraCandidates[0] != "192.0.2.127:6970" {
 		t.Fatalf("public candidate must survive filtering, got %v", extraCandidates)
 	}
 	got := myConnectCandidates()
-	if !strings.Contains(got, "198.51.100.127:6970") {
+	if !strings.Contains(got, "192.0.2.127:6970") {
 		t.Errorf("public candidate must be advertised; got %q", got)
 	}
 	if strings.Contains(got, "10.22.55.7") {
@@ -226,7 +226,7 @@ func TestOverlayEndpointBlockedAtEveryStage(t *testing.T) {
 	setOverlay(t, "10.22.55.0/24")
 	myUDPPort = 6970
 	const bad = "10.22.55.7:6970"  // another node's overlay address
-	const good = "198.51.100.127:6970"
+	const good = "192.0.2.127:6970"
 
 	// 2 + 3
 	if isPunchableAddr(bad) { t.Error("stage 2: isPunchableAddr accepted an overlay address") }
@@ -241,7 +241,7 @@ func TestOverlayEndpointBlockedAtEveryStage(t *testing.T) {
 	defer func() { extraCandidates = nil }()
 	if got := myConnectCandidates(); strings.Contains(got, "10.22.55.7") {
 		t.Errorf("stage 1: advertised an overlay address: %q", got)
-	} else if !strings.Contains(got, "198.51.100.127") {
+	} else if !strings.Contains(got, "192.0.2.127") {
 		t.Errorf("stage 1: dropped the real endpoint too: %q", got)
 	}
 
@@ -303,7 +303,7 @@ func TestExpiringStateHasRefreshMargin(t *testing.T) {
 func TestRosterBeatsKeyDerivationForPeerIP(t *testing.T) {
 	setOverlay(t, "10.22.55.0/24")
 	var pub [32]byte
-	copy(pub[:], []byte("a-server-key-0123456789abcdefgh!"))
+	copy(pub[:], []byte("some-node-key-0123456789abcdefg!"))
 
 	// Nothing known yet -> a derived guess is the only option.
 	rosterMu.Lock(); rosterNodes = map[string]rosterView{}; rosterMu.Unlock()

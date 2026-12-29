@@ -139,7 +139,7 @@ func TestPruneSupersededAddressClaims(t *testing.T) {
 	s.recs[oldest] = SignedProvision{PubKey: oldestB64, Address: "10.22.55.115/24", Name: "mac", Seq: 100}
 	s.recs[older] = SignedProvision{PubKey: olderB64, Address: "10.22.55.115", Name: "mac", Seq: 200}
 	s.recs[current] = SignedProvision{PubKey: currentB64, Address: "10.22.55.115/24", Name: "mac", Seq: 300}
-	s.recs[other] = SignedProvision{PubKey: otherB64, Address: "10.22.55.7", Name: "node7", Seq: 50}
+	s.recs[other] = SignedProvision{PubKey: otherB64, Address: "10.22.55.7", Name: "nas", Seq: 50}
 
 	s.pruneSupersededAddresses()
 
@@ -172,7 +172,7 @@ func TestPruneIgnoresAddresslessProvisions(t *testing.T) {
 	var a, b [32]byte
 	a[0], b[0] = 9, 10
 	s.recs[a] = SignedProvision{PubKey: "a", Address: "", Name: "ios", Seq: 1}
-	s.recs[b] = SignedProvision{PubKey: "b", Address: "", Name: "k8s-node", Seq: 2}
+	s.recs[b] = SignedProvision{PubKey: "b", Address: "", Name: "server", Seq: 2}
 	s.pruneSupersededAddresses()
 	if len(s.recs) != 2 {
 		t.Errorf("address-less provisions must not be pruned, got %d", len(s.recs))

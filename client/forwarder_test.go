@@ -47,7 +47,7 @@ func confirmNow(addr *net.UDPAddr) {
 // Two phones leave the same Wi-Fi together: for a moment both know only their
 // old address, and a good path looks like a forwarded one.
 func TestBothEndsRoamTogether(t *testing.T) {
-	const peerNow, meNow = "172.56.10.4:6970", "172.58.20.5:6969"
+	const peerNow, meNow = "203.0.113.44:6970", "198.19.20.5:6969"
 	say := func(addr *net.UDPAddr, own string) {
 		body, _ := json.Marshal(pathReport{Seen: meNow, Own: []string{own}})
 		handlePathReport(addr, body)
@@ -57,18 +57,18 @@ func TestBothEndsRoamTogether(t *testing.T) {
 	}
 
 	addr, _ := pathNet(t, peerNow)
-	say(addr, "203.0.113.10")
+	say(addr, "198.18.31.80")
 	if !alive(addr) {
 		t.Fatal("dropped on the first report")
 	}
-	say(addr, "172.56.10.4") // the peer has asked STUN again
+	say(addr, "203.0.113.44") // the peer has asked STUN again
 	confirmNow(addr)
 	if !alive(addr) {
 		t.Fatal("dropped although the peer knows its address now")
 	}
 
 	addr, _ = pathNet(t, peerNow)
-	say(addr, "203.0.113.10")
+	say(addr, "198.18.31.80")
 	noteOwnPublicEndpoint(meNow) // we have
 	confirmNow(addr)
 	if !alive(addr) {
@@ -77,7 +77,7 @@ func TestBothEndsRoamTogether(t *testing.T) {
 
 	// Judged wrongly all the same: learning our address takes it back.
 	addr, _ = pathNet(t, peerNow)
-	say(addr, "203.0.113.10")
+	say(addr, "198.18.31.80")
 	confirmNow(addr)
 	if alive(addr) {
 		t.Fatal("not dropped")
@@ -90,7 +90,7 @@ func TestBothEndsRoamTogether(t *testing.T) {
 
 func TestForwardedPathIsDropped(t *testing.T) {
 	report := func(seen string, own ...string) pathReport { return pathReport{Seen: seen, Own: own} }
-	keep, bad := report("198.51.100.210:59929", "203.0.113.10"), report("198.51.100.210:59929", "203.0.113.10")
+	keep, bad := report("192.0.2.210:59929", "198.18.31.80"), report("192.0.2.210:59929", "198.18.31.80")
 	keep.Keep, bad.Bad = true, true
 	for name, c := range map[string]struct {
 		at     string
@@ -98,19 +98,19 @@ func TestForwardedPathIsDropped(t *testing.T) {
 		noSTUN bool
 		drop   bool
 	}{
-		"both ends see a stranger":           {"198.51.100.210:59962", report("198.51.100.210:59929", "203.0.113.10"), false, true},
-		"the same, different machines":       {"198.51.101.118:1278", report("192.0.2.178:2676", "203.0.113.10"), false, true},
-		"a direct path":                      {"203.0.113.10:6970", report("198.51.100.7:6969", "203.0.113.10"), false, false},
-		"our second internet connection":     {"203.0.113.10:6970", report("203.0.113.9:6969", "203.0.113.10"), false, false},
-		"the peer's second connection":       {"192.0.2.60:6970", report("198.51.100.7:6969", "203.0.113.10"), false, false},
-		"another address of the same block":  {"203.0.114.1:6970", report("203.0.113.9:6969", "203.0.113.10"), false, false},
-		"the peer does not know its address": {"198.51.100.210:59962", report("198.51.100.210:59929"), false, false},
-		"we do not know ours":                {"198.51.100.210:59962", report("198.51.100.210:59929", "203.0.113.10"), true, false},
-		"we do not, but the peer is sure":    {"198.51.100.210:59962", bad, true, true},
-		"the peer wants it":                  {"198.51.100.210:59962", keep, false, false},
-		"the peer calls a direct path bad":   {"203.0.113.10:6970", bad, false, false},
-		"on a LAN":                           {"192.168.2.205:6970", report("192.168.22.192:6969", "203.0.113.10"), false, false},
-		"a relay circuit":                    {"240.1.2.3:1", report("240.3.2.1:1", "203.0.113.10"), false, false},
+		"both ends see a stranger":           {"192.0.2.210:59962", report("192.0.2.210:59929", "198.18.31.80"), false, true},
+		"the same, different machines":       {"192.0.2.118:1278", report("198.19.30.178:2676", "198.18.31.80"), false, true},
+		"a direct path":                      {"198.18.31.80:6970", report("198.51.100.7:6969", "198.18.31.80"), false, false},
+		"our second internet connection":     {"198.18.31.80:6970", report("203.0.113.9:6969", "198.18.31.80"), false, false},
+		"the peer's second connection":       {"192.0.2.60:6970", report("198.51.100.7:6969", "198.18.31.80"), false, false},
+		"another address of the same block":  {"198.18.200.1:6970", report("203.0.113.9:6969", "198.18.31.80"), false, false},
+		"the peer does not know its address": {"192.0.2.210:59962", report("192.0.2.210:59929"), false, false},
+		"we do not know ours":                {"192.0.2.210:59962", report("192.0.2.210:59929", "198.18.31.80"), true, false},
+		"we do not, but the peer is sure":    {"192.0.2.210:59962", bad, true, true},
+		"the peer wants it":                  {"192.0.2.210:59962", keep, false, false},
+		"the peer calls a direct path bad":   {"198.18.31.80:6970", bad, false, false},
+		"on a LAN":                           {"192.168.20.205:6970", report("192.168.22.192:6969", "198.18.31.80"), false, false},
+		"a relay circuit":                    {"240.1.2.3:1", report("240.3.2.1:1", "198.18.31.80"), false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			addr, _ := pathNet(t, c.at)
@@ -139,13 +139,13 @@ func TestForwardedPathIsDropped(t *testing.T) {
 }
 
 func TestForwarderSetUpOnPurpose(t *testing.T) {
-	addr, _ := pathNet(t, "198.51.100.210:59962")
+	addr, _ := pathNet(t, "192.0.2.210:59962")
 	wantPath(addr.String())
 	var r pathReport
 	if json.Unmarshal(buildPathReport(addr)[len(ctlMagic)+1:], &r) != nil || !r.Keep || r.Seen != addr.String() || len(r.Own) != 1 {
 		t.Fatalf("report %+v", r)
 	}
-	body, _ := json.Marshal(pathReport{Seen: "198.51.100.210:59929", Own: []string{"203.0.113.10"}})
+	body, _ := json.Marshal(pathReport{Seen: "192.0.2.210:59929", Own: []string{"198.18.31.80"}})
 	handlePathReport(addr, body)
 	confirmNow(addr)
 	if GlobalSessions.GetByAddr(addr) == nil {
@@ -158,9 +158,9 @@ func TestForwarderSetUpOnPurpose(t *testing.T) {
 
 // A stand-in is forgotten after a while: the address may be somebody's again.
 func TestForwardedPathExpires(t *testing.T) {
-	addr, _ := pathNet(t, "198.51.100.210:59962")
-	dropForwardedPath(addr, netip.MustParseAddrPort("198.51.100.210:59929"), false)
-	if !isForwardedPath(net.UDPAddrFromAddrPort(netip.MustParseAddrPort("198.51.100.210:59929"))) {
+	addr, _ := pathNet(t, "192.0.2.210:59962")
+	dropForwardedPath(addr, netip.MustParseAddrPort("192.0.2.210:59929"), false)
+	if !isForwardedPath(net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.0.2.210:59929"))) {
 		t.Fatal("we would dial our own stand-in")
 	}
 	pathState.Lock()
@@ -172,7 +172,7 @@ func TestForwardedPathExpires(t *testing.T) {
 }
 
 func TestDHTNodeBehindForwarderIsNotUsed(t *testing.T) {
-	pathNet(t, "203.0.113.10:6970")
+	pathNet(t, "198.18.31.80:6970")
 	old := gDHT
 	t.Cleanup(func() { gDHT = old })
 	gDHT = &dhtState{table: &dhtRoutingTable{}, tx: map[string]chan map[string]interface{}{}, peers: map[string]map[string]time.Time{}}
@@ -190,7 +190,7 @@ func TestDHTNodeBehindForwarderIsNotUsed(t *testing.T) {
 		}
 		dhtHandlePacket(b, &net.UDPAddr{IP: net.IPv4(89, 149, 204, node), Port: 6881})
 	}
-	reply(1, "198.51.100.210:59967")
+	reply(1, "192.0.2.210:59967")
 	if n := gDHT.table.Count(); n != 0 {
 		t.Fatalf("a node that sees us as somebody else is used (%d)", n)
 	}

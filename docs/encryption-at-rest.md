@@ -35,7 +35,7 @@ openssl rand -base64 32
 Then point `APGO_STATE_KEY_FILE` at a file with it, in the client **and** the
 admin panel.
 
-**Kubernetes** (the Secret can come from OpenBao or Vault):
+**Kubernetes:**
 
 ```yaml
 env:
@@ -51,7 +51,14 @@ volumes:
       secretName: apgo-state-key
 ```
 
-**Docker Compose**: see the commented `secrets` lines in `compose.yml`.
+**[`easy-deploy.sh`](../easy-deploy.sh)** mounts its folder `secrets` into both
+containers:
+
+```sh
+sudo sh -c 'umask 077; mkdir -p secrets; openssl rand -base64 32 > secrets/state-key'
+echo 'APGO_STATE_KEY_FILE=/run/secrets/apgo/state-key' | sudo tee -a .env
+sudo ./easy-deploy.sh
+```
 
 **systemd** can tie the key to the machine's TPM:
 
@@ -92,10 +99,11 @@ fingerprint, and the logs. Logs do show device names and IP addresses.
 
 Encrypting a file does not reach older copies of it in backups and snapshots, or
 blocks the disk has not reused yet. If a copy of an unencrypted `~/.apgo` or
-state volume may be in the wrong hands, change the network key: Settings →
-**Network** → **Rotate network identity** on a server's admin panel, or Settings →
-Network → **identity rotation** in the desktop app. Update every device first, and
-have them online: a device that is off when you do it has to join again.
+state volume may be in the wrong hands, change the network key with
+`apgo rotate-key`, or under Settings → **Network** → **Rotate network identity** on a
+server's admin panel, or Settings → Network → **identity rotation** in the desktop
+app. Update every device first, and have them online: a device that is off when you
+do it has to join again.
 
 ## Going back, moving, and lost keys
 
@@ -104,5 +112,6 @@ have them online: a device that is off when you do it has to join again.
 - **A new Mac** set up with Migration Assistant, or restored from Time Machine,
   brings the login Keychain along and keeps working.
 - **A new phone** makes its own key and joins its networks again.
-- **A lost key**: the app shows *Locked*. Join the network again in Settings. The
-  old files stay next to the new ones, with `.unreadable` in their names.
+- **A lost key**: the app shows *Locked*. Join the network again in Settings, or with
+  `apgo join`. The old files stay next to the new ones, with `.unreadable` in their
+  names.

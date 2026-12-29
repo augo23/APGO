@@ -579,6 +579,7 @@ func (a *sprayAttempt) runAux(ep *net.UDPAddr) {
 		if err != nil {
 			break
 		}
+		markOwnUDP(c)
 		auxSockets.Add(1)
 		socks = append(socks, c)
 		go a.readAux(c)

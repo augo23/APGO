@@ -31,7 +31,7 @@ func TestFullVPNPanelPinsAnExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	fc := startFakeClient(t, http.StatusOK,
-		`{"use_exit":false,"pin":"","use_public_exits":false,"exits":[{"overlay_ip":"10.22.55.7","name":"node7","key_fp":"9af9a5e5cf4a","rtt_ms":21,"reachable":true}]}`)
+		`{"use_exit":false,"pin":"","use_public_exits":false,"exits":[{"overlay_ip":"10.22.55.7","name":"nas","key_fp":"9af9a5e5cf4a","rtt_ms":21,"reachable":true}]}`)
 
 	w := httptest.NewRecorder()
 	handlePanelFullVPN(w, httptest.NewRequest("GET", "/api/full-vpn", nil))

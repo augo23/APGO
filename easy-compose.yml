@@ -1,0 +1,67 @@
+# APGO on one Linux machine: the node, and the web dashboard to manage it.
+# easy-deploy.sh builds the two images and starts this file. By hand:
+#
+#   touch .env; mkdir -p secrets
+#   podman-compose -f easy-compose.yml up -d     (or docker compose)
+#
+# Settings go in the file .env next to this one, one NAME=value per line; every
+# variable of docs/cli.md works there. The network itself needs none: make one
+# with ./apgo create NAME, or join one with ./apgo join.
+services:
+  client:
+    image: apgo-client:latest
+    container_name: overlay-client
+    restart: always
+    # The machine's own network: devices cannot reach each other directly
+    # through a second NAT.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    env_file:
+      - .env
+    environment:
+      - NODE_KEY_FILE=/state/node.key
+      - CONTROL_SOCKET=/shared/control.sock
+      - LOG_FILE=/shared/overlay-client.log
+      - REVOCATIONS_FILE=/state/revocations.json
+      - PROVISIONS_FILE=/state/provisions.json
+      - ADMIN_PUBKEY_FILE=/state/admin-pubkey
+      - SEALED_ADMIN_KEY_FILE=/state/admin-key-sealed.json
+      - NODE_SETTINGS_FILE=/state/node-settings.json
+    volumes:
+      - overlay-shared:/shared
+      - overlay-state:/state
+      # For the key that encrypts the volumes: docs/encryption-at-rest.md
+      - ./secrets:/run/secrets/apgo:ro,z
+
+  admin:
+    image: apgo-admin:latest
+    container_name: overlay-admin
+    restart: always
+    depends_on:
+      - client
+    env_file:
+      - .env
+    environment:
+      - ADMIN_LISTEN=:8788
+      - CONTROL_SOCKET=/shared/control.sock
+      - LOG_FILE=/shared/overlay-client.log
+      - ADMIN_CREDS_FILE=/adminkey/credentials.json
+      - ADMIN_KEY_FILE=/adminkey/admin.key
+    ports:
+      # Only this machine can open the dashboard. To reach it from elsewhere, put
+      # a reverse proxy with HTTPS in front of it, or use an SSH tunnel.
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - overlay-shared:/shared
+      - overlay-adminkey:/adminkey
+      - ./secrets:/run/secrets/apgo:ro,z
+
+# Back up the admin key of your network:
+#   podman cp overlay-admin:/adminkey apgo-backup
+volumes:
+  overlay-shared:
+  overlay-state:
+  overlay-adminkey:

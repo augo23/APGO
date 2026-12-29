@@ -204,7 +204,7 @@ func TestResignUnboundApprovals(t *testing.T) {
 	if tag != "tag-net-r" {
 		t.Fatalf("network tag %q", tag)
 	}
-	resignUnboundApprovals(pw, controlSocket, tag)
+	resignUnboundApprovals(pw, controlSocket, tag, false)
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	if len(fc.posted) != 2 {

@@ -5,7 +5,7 @@ package main
 //
 // Where the key comes from, first match wins:
 //
-//   - APGO_STATE_KEY_FILE: a mounted Kubernetes, Docker or OpenBao secret;
+//   - APGO_STATE_KEY_FILE: a mounted Kubernetes or Docker secret;
 //   - $CREDENTIALS_DIRECTORY/apgo-state-key: a systemd credential, which
 //     systemd can bind to the machine's TPM;
 //   - on macOS and Windows, this computer's own store (statekey_<os>.go),

@@ -112,7 +112,7 @@ func hexToBytesLE(s string) ([]byte, error) {
 // primaryOutboundIP finds the local IP the kernel would use to reach the
 // internet (no packets are actually sent — UDP connect just picks a route).
 func primaryOutboundIP() net.IP {
-	c, err := net.Dial("udp4", "8.8.8.8:80")
+	c, err := (&net.Dialer{Control: markOwnDial}).Dial("udp4", "8.8.8.8:80")
 	if err != nil {
 		return nil
 	}

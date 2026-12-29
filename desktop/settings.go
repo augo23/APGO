@@ -602,7 +602,7 @@ const newNetworkHTML = `<label class="check"><input type="radio" name="net_actio
 
       <div data-net="create">
         <label for="new_network_name">Network name</label>
-        <input id="new_network_name" name="new_network_name" type="text" spellcheck="false" autocapitalize="off" placeholder="e.g. home">
+        <input id="new_network_name" name="new_network_name" type="text" spellcheck="false" autocapitalize="off" placeholder="e.g. blue-heron-42" title="Pick a name nobody else is likely to use: your devices find each other by it.">
         <label for="new_admin_password">Network admin password (min 12 characters)</label>
         <input id="new_admin_password" name="new_admin_password" type="password" autocomplete="new-password">
         <label for="new_admin_password_confirm">Confirm the network admin password</label>
@@ -677,7 +677,7 @@ const settingsTmpl = `<!DOCTYPE html>
       <p class="sub">Settings for this computer only.</p>
 
       <label for="friendly_name">Device name</label>
-      <input id="friendly_name" name="friendly_name" type="text" value="{{FRIENDLY}}" spellcheck="false" autocapitalize="off" placeholder="e.g. my-macbook">
+      <input id="friendly_name" name="friendly_name" type="text" value="{{FRIENDLY}}" spellcheck="false" autocapitalize="off" placeholder="e.g. laptop">
       <div class="hint">Shown next to this device in every dashboard.</div>
 
       <label for="last_octet">Overlay IP</label>

@@ -52,7 +52,8 @@ func handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "No admin key exists yet. Create one on the Admin key page.", http.StatusBadRequest)
 		return
 	}
-	if req.Password == "" && passwordNeeded(false) {
+	other := otherNetwork(req.Net)
+	if req.Password == "" && passwordNeeded(other) {
 		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
@@ -63,7 +64,7 @@ func handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	netTag := networkTagOn(sock)
-	rec, err := signApprovalBound(req.Password, req.PubKey, req.Action, netTag)
+	rec, err := signApprovalBound(req.Password, req.PubKey, req.Action, netTag, other)
 	if err == errWrongPassword {
 		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
 		return
@@ -79,8 +80,11 @@ func handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 	code, resp, err := ctlPostOn(sock, "/api/approve-signed", recBytes)
 	// The key is unlocked now: migrate this network's older, unbound
 	// approvals so they can no longer be replayed elsewhere.
-	go resignUnboundApprovals(req.Password, sock, netTag)
-	if err == nil && code == http.StatusOK && req.Action == "approve" && (req.Net == "" || req.Net == "main") {
+	inBackground(func() { resignUnboundApprovals(req.Password, sock, netTag, other) })
+	if err == nil && code == http.StatusOK && req.Action == "approve" && other {
+		approveOnOther(req.Password, sock, "")
+	}
+	if err == nil && code == http.StatusOK && req.Action == "approve" && !other {
 		if msg := ztCertifyApproved(req.Password, req.PubKey); msg != "" {
 			log.Printf("[zt] device %s: %s", req.PubKey, msg)
 			resp, _ = json.Marshal(map[string]any{"ok": true, "message": msg})

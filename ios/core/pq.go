@@ -224,8 +224,8 @@ var pqWrapPool = sync.Pool{New: func() any { b := make([]byte, maxFrameSize); re
 // BATTERY: the old version allocated the nonce, the magic prefix, and then
 // grew that prefix twice inside Seal, on every datagram, with the GC set to
 // collect at +20% (bridge.go). The nonce is still RANDOM, exactly as before
-// (the salt+counter scheme was reverted on 2026-08-10, see
-// docs/ios-lan-relay-diagnosis.md); it is just read straight into the frame.
+// (the salt+counter scheme was reverted on 2026-08-10); it is just read
+// straight into the frame.
 // On Apple platforms crypto/rand is arc4random_buf, which makes no syscall.
 // This is an output buffer only: it never aliases the receive buffer.
 func pqWrapTo(dst []byte, peer [32]byte, pkt []byte) ([]byte, bool) {

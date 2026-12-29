@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run an apgo command in the APGO container on this machine: ./apgo help
+# easy-deploy.sh links it to /usr/local/bin, so that "apgo help" works anywhere.
+#
+# It uses the dashboard's container if there is one, as that one can also manage
+# the network, and the node's container otherwise. To name another one, set
+# APGO_CONTAINER.
+for engine in podman docker; do
+  command -v "$engine" >/dev/null 2>&1 || continue
+  for c in ${APGO_CONTAINER:-overlay-admin overlay-client}; do
+    [ "$("$engine" inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || continue
+    if [ -t 0 ] && [ -t 1 ]; then
+      exec "$engine" exec -it "$c" apgo "$@"
+    fi
+    exec "$engine" exec -i "$c" apgo "$@"
+  done
+done
+# The containers belong to root, who alone can see them.
+if [ "$(id -u)" != 0 ] && [ -z "$APGO_SUDO" ] && command -v sudo >/dev/null 2>&1; then
+  exec sudo APGO_SUDO=1 APGO_CONTAINER="$APGO_CONTAINER" "$0" "$@"
+fi
+echo "apgo: no APGO container is running here. Start it with: ./easy-deploy.sh" >&2
+exit 1

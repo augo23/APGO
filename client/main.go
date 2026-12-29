@@ -301,6 +301,11 @@ type ClientConfig struct {
 	// EXIT_ALLOW_LAN overrides it.
 	ExitAllowLAN bool `yaml:"exit_allow_lan"`
 	UseExit      bool `yaml:"use_exit"`
+	// VPNRoutes lets use_exit cover this machine's own internet traffic on
+	// Linux (vpnroutes_linux.go). Off, the exit gets only what the operator
+	// routes into the overlay interface. macOS and Windows always do it.
+	// Env: VPN_ROUTES (1/0).
+	VPNRoutes bool `yaml:"vpn_routes"`
 	// UsePublicExits lets full VPN fall back to PUBLIC exit nodes (other APGO
 	// users sharing their connection, pubexit_client.go) when no internal exit
 	// is reachable. exit_peer "public" uses public exits only.
@@ -815,7 +820,7 @@ func loadConfig() (*ClientConfig, error) {
 	}
 	// Rendezvous credential. RENDEZVOUS_AUTH takes the combined form
 	// ("user:pass" or a bare token); the split forms exist because Kubernetes
-	// Secrets / OpenBao usually project each field separately.
+	// Secrets usually project each field separately.
 	if env := strings.TrimSpace(os.Getenv("RENDEZVOUS_AUTH")); env != "" {
 		cfg.RendezvousAuth = env
 	}
@@ -879,6 +884,9 @@ func loadConfig() (*ClientConfig, error) {
 	switch strings.ToLower(os.Getenv("USE_EXIT")) {
 	case "1", "true", "yes", "on":
 		cfg.UseExit = true
+	}
+	if v := os.Getenv("VPN_ROUTES"); v != "" {
+		cfg.VPNRoutes = envTruthy(v)
 	}
 	// EXIT_PEER pins one specific node as the outproxy (overlay IP, friendly
 	// name, base64 public key, or key-fingerprint prefix). Blank = fastest.
@@ -1834,7 +1842,7 @@ func punchCandidates(peerOverlayIP, candidateList string, kp keypair, psk []byte
 	// IS THIS PEER AT OUR SITE? If any candidate it advertises carries our
 	// OWN public IP, we sit behind the same NAT, and its private addresses
 	// may well be routable from here — real sites routinely span several
-	// subnets or VLANs (192.168.2.x and 192.168.3.x behind one address).
+	// subnets or VLANs (192.168.20.x and 192.168.30.x behind one address).
 	//
 	// If it is NOT same-site, its private candidates are unreachable BY
 	// DEFINITION: we are not on that LAN and never will be. Dialing them
@@ -1898,7 +1906,7 @@ func punchCandidateDialable(c string, addr *net.UDPAddr, sameSite bool) bool {
 // broke: an APGO pod scheduled onto a node on the SAME LAN as a laptop. The
 // working path was pod -> laptop, egressing via the node and SNAT'd to the
 // node's LAN address — a genuine direct connection. The laptop's candidate
-// (192.168.3.60) is private and is not on the pod's 10.42.1.0/24, so the filter
+// (192.168.30.60) is private and is not on the pod's 10.42.1.0/24, so the filter
 // discarded it and the pair fell back to relay. The one path that worked was
 // the one thrown away.
 //
@@ -2013,7 +2021,7 @@ func doHTTPTrackerAnnounce(trackerURL string, infoHash []byte, peerID string, po
 		u.RawQuery = raw
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: ownHTTP}
 	resp, err := client.Get(u.String())
 	if err != nil {
 		return TrackerResponse{}, err
@@ -3363,7 +3371,7 @@ func controllerHeartbeatLoop(baseURL, peerID string) {
 		pub := lastPublicIP
 		mu.Unlock()
 
-		client := &http.Client{Timeout: 5 * time.Second}
+		client := &http.Client{Timeout: 5 * time.Second, Transport: ownHTTP}
 		resp, err := client.Post(
 			baseURL+"/api/heartbeat",
 			"application/json",
@@ -3938,7 +3946,7 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 			bc.Write([]byte(beacon))
 			bc.Close()
 			// Also send to each interface's subnet-directed broadcast
-			// (e.g. 192.168.2.255). Some APs/switches drop the limited
+			// (e.g. 192.168.20.255). Some APs/switches drop the limited
 			// 255.255.255.255 broadcast but pass subnet-directed ones.
 			for _, ba := range subnetBroadcastAddrs() {
 				sc, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ba, Port: discPort})
@@ -4216,6 +4224,7 @@ func isVirtualInterface(name string) bool {
 		"utun",       // macOS tun (our overlay + other VPNs)
 		"tun", "tap", // generic tun/tap
 		"ovl",                                                      // our overlay interface
+		"apg",                                                      // our other networks' interfaces (multinet.go)
 		"wg",                                                       // WireGuard
 		"docker", "br-", "veth", "virbr", "cni", "flannel", "cali", // containers/bridges
 		"ppp", "ipsec", "gpd0", "tap-",
@@ -4229,7 +4238,7 @@ func isVirtualInterface(name string) bool {
 }
 
 // subnetBroadcastAddrs returns the directed broadcast address of every
-// non-loopback physical IPv4 interface (e.g. 192.168.2.255 for 192.168.2.203/24).
+// non-loopback physical IPv4 interface (e.g. 192.168.20.255 for 192.168.20.203/24).
 // Used as a fallback for LAN peer discovery on networks that drop
 // 255.255.255.255. Virtual/overlay interfaces are excluded.
 func subnetBroadcastAddrs() []net.IP {
@@ -4273,6 +4282,9 @@ func subnetBroadcastAddrs() []net.IP {
 }
 
 func main() {
+	if isCLI(os.Args) {
+		os.Exit(runCLI(clientCLI(), os.Args[1:]))
+	}
 	// Secondary-network child instances tag every log line so the shared log
 	// stays readable when several networks write to it (see multinet.go).
 	if id := os.Getenv("APGO_NET_CHILD"); id != "" {
@@ -4569,11 +4581,11 @@ func main() {
 	// (replicas.go). Idle when there are none.
 	go replicaProbeLoop()
 
-	// Full-VPN mode on macOS/Windows: pin the transport socket to the physical
-	// interface (so encrypted UDP to peers never loops back into the TUN), then
-	// steer all internet-bound traffic into the TUN with two half-default
-	// routes. On Linux this is a no-op (container/host routing handles it).
+	// Full-VPN mode: keep the transport socket out of the tunnel (so encrypted
+	// UDP to peers never loops back into the TUN), then steer internet-bound
+	// traffic into the TUN. On Linux only with vpn_routes.
 	// (fulltunnel.go — the same path the control API uses to switch it live.)
+	prepareFullTunnel()
 	if usingExit() {
 		_ = applyUseExit(true, udpConn)
 	}
@@ -5003,6 +5015,11 @@ func main() {
 			// The overlay carries IPv4 only — drop IPv6 immediately instead of
 			// letting it fall through to the relay-flood path (pure waste).
 			if n > 0 && ip[0]>>4 == 6 {
+				if usingExit() && vpnRoutes.Load() {
+					if no := rejectIPv6(ip); no != nil {
+						_, _ = globalTunIF.Write(no)
+					}
+				}
 				continue
 			}
 			// Replies for public-exit clients (their private pool addresses)
@@ -5616,6 +5633,7 @@ func main() {
 		select {
 		case <-stop:
 			log.Println("shutdown requested")
+			dropFullTunnelSteering(udpConn)
 			GlobalSessions.Close()
 			return
 		case <-wakeCh:

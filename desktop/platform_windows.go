@@ -90,6 +90,9 @@ func doDisconnect() {
 }
 
 func notify(msg string) {
+	if cliSaid(msg) {
+		return
+	}
 	ps := fmt.Sprintf("Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show(%s,'APGO')", psQuote(msg))
 	// Fire-and-forget so it doesn't block the tray loop.
 	_ = exec.Command(psExe(), "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps).Start()

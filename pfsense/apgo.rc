@@ -32,12 +32,16 @@ apgo_bin="/usr/local/bin/overlay-client"
 start_precmd="apgo_precmd"
 command_args="-r -P ${pidfile} -o ${apgo_log} env \
 CLIENT_CONFIG=${apgo_config} \
+CONTROL_SOCKET=/var/run/apgo/control.sock \
+SETUP_FILE=${apgo_dir}/setup.json \
 ADMIN_PUBKEY_FILE=${apgo_dir}/admin-pubkey \
 PROVISIONS_FILE=${apgo_dir}/provisions.json \
 REVOCATIONS_FILE=${apgo_dir}/revocations.json \
 SEALED_ADMIN_KEY_FILE=${apgo_dir}/admin-key-sealed.json \
 APPROVALS_FILE=${apgo_dir}/approvals.json \
 NETCONFIG_FILE=${apgo_dir}/netconfig.json \
+NETSHARES_FILE=${apgo_dir}/netshares.json \
+APGO_NETWORKS_DIR=${apgo_dir}/networks \
 TRACKERS_FILE=${apgo_dir}/trackers.txt \
 POLICY_FILE=${apgo_dir}/policy.json \
 NODE_CONFIG_FILE=${apgo_dir}/nodeconfig.json \
@@ -54,7 +58,8 @@ apgo_precmd()
         echo "apgo: ${apgo_config} missing — copy client.yaml.sample and edit it" >&2
         return 1
     fi
-    mkdir -p "${apgo_dir}"
+    mkdir -p "${apgo_dir}" /var/run/apgo
+    chmod 700 /var/run/apgo
 }
 
 load_rc_config $name

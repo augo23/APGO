@@ -58,7 +58,8 @@ define Package/apgo/description
   APGO (Another Pretty Good Overlay) joins this router to a self-organizing,
   end-to-end encrypted peer-to-peer overlay network — quantum-safe by
   default, no central server, no account. Same client as the Docker image.
-  Configure in /etc/config/apgo (UCI); service: /etc/init.d/apgo.
+  Configure in /etc/config/apgo (UCI); service: /etc/init.d/apgo;
+  command line: apgo help.
 endef
 
 # The Go module lives in client/ inside the repo tarball.
@@ -74,6 +75,7 @@ endef
 define Package/apgo/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/client $(1)/usr/bin/overlay-client
+	$(LN) overlay-client $(1)/usr/bin/apgo
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/apgo.init $(1)/etc/init.d/apgo
 	$(INSTALL_DIR) $(1)/etc/config

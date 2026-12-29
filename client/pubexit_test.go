@@ -98,7 +98,7 @@ func TestPxRewriteKeepsChecksumsValid(t *testing.T) {
 			t.Fatal("source not rewritten")
 		}
 		pxChecksumsValid(t, p)
-		if !pxRewrite(p, false, [4]byte{10, 22, 22, 53}) {
+		if !pxRewrite(p, false, [4]byte{10, 22, 55, 53}) {
 			t.Fatal("rewrite failed")
 		}
 		pxChecksumsValid(t, p)
@@ -121,12 +121,12 @@ func TestPxRewriteICMPErrorInnerHeader(t *testing.T) {
 	copy(p[20:], icmp)
 	binary.BigEndian.PutUint16(p[10:12], pxChecksum(p[:20]))
 	pxFixL4(p)
-	if !pxRewrite(p, false, [4]byte{10, 22, 22, 53}) {
+	if !pxRewrite(p, false, [4]byte{10, 22, 55, 53}) {
 		t.Fatal("rewrite failed")
 	}
 	pxChecksumsValid(t, p)
 	inner := p[28:]
-	if !bytes.Equal(inner[12:16], []byte{10, 22, 22, 53}) {
+	if !bytes.Equal(inner[12:16], []byte{10, 22, 55, 53}) {
 		t.Fatal("quoted header not rewritten — path-MTU discovery would break")
 	}
 	if pxChecksum(inner[:20]) != 0 {

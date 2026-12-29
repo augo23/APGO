@@ -14,7 +14,7 @@ func TestRendezvousURLPolicy(t *testing.T) {
 		"https://apgo.example.com":          "https://apgo.example.com/api/rendezvous",
 		"https://apgo.example.com/":         "https://apgo.example.com/api/rendezvous",
 		"https://apgo.example.com/rv/":      "https://apgo.example.com/rv/api/rendezvous",
-		"http://192.168.2.5:8080":            "http://192.168.2.5:8080/api/rendezvous", // LAN server
+		"http://192.168.20.5:8080":          "http://192.168.20.5:8080/api/rendezvous", // LAN server
 		"  https://apgo.example.com:8443  ": "https://apgo.example.com:8443/api/rendezvous",
 	}
 	for in, want := range good {

@@ -9,7 +9,7 @@ import (
 // attempt afterwards must still back off.
 func TestLiftBackoffForCoordinatedPunch(t *testing.T) {
 	st := NewSessionTable(nil)
-	addr := &net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 57390}
+	addr := &net.UDPAddr{IP: net.ParseIP("203.0.113.80"), Port: 57390}
 
 	for i := 0; i < staleEndpointFailures; i++ {
 		st.RecordFailure(addr)

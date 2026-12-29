@@ -22,7 +22,7 @@ RUN apk add --no-cache ca-certificates tini
 COPY --from=build /out/rendezvous /usr/local/bin/rendezvous
 
 # Runs unprivileged: it binds 8080 (not a privileged port), holds no state on
-# disk, and needs no capabilities. Put TLS in front (ingress/NPM) or point
+# disk, and needs no capabilities. Put TLS in front (a reverse proxy) or point
 # TLS_CERT_FILE / TLS_KEY_FILE at a mounted cert.
 USER 65532:65532
 

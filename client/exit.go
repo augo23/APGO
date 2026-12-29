@@ -87,6 +87,7 @@ func initExit(cfg *ClientConfig) {
 		exitAllowLAN = v == "1" || v == "true" || v == "yes" || v == "on"
 	}
 	useExitFlag.Store(cfg.UseExit)
+	vpnRoutes.Store(cfg.VPNRoutes)
 	exitPin = strings.TrimSpace(cfg.ExitPeer)
 	if _, n, err := net.ParseCIDR(cfg.OverlayCIDR); err == nil {
 		overlayNet = n

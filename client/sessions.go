@@ -1070,7 +1070,7 @@ func (t *SessionTable) SuspectDesync(s *session) bool {
 // established sessions (same static key). It returns the session that opened
 // the frame and the plaintext, or nil.
 //
-// MULTI-HOMED PEERS (2026-11-23, node3). Sessions are keyed by address, and a
+// MULTI-HOMED PEERS (2026-11-23). Sessions are keyed by address, and a
 // peer keys its sessions by OUR address. When the peer has two uplinks (dual-
 // WAN router, cellular failover) we hold a session at each of its public
 // addresses, but it sees both handshakes come from our one address, so it
@@ -1527,8 +1527,12 @@ func (t *SessionTable) Deliver(raddr *net.UDPAddr, typ byte, body []byte, kp key
 	// Established session + non-msg1 handshake byte. A msg2 here means the
 	// responder never saw our msg3 (lost in flight) and is retransmitting;
 	// resend msg3 so it can complete its side. Anything else is a stale
-	// fragment — drop.
-	if s != nil && s.Established() && typ != PktMsg1 {
+	// fragment — drop. Except the msg3 of a handshake we are answering: the
+	// peer restarted and already uses the new keys, so without it the two ends
+	// could not read each other until both had given up their session.
+	pending := t.pendingByAddr[key]
+	answering := typ == PktMsg3 && pending != nil && pending.isResponder
+	if s != nil && s.Established() && typ != PktMsg1 && !answering {
 		var resend []byte
 		if typ == PktMsg2 && s.msg3Frame != nil {
 			resend = s.msg3Frame

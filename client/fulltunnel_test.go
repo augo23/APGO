@@ -17,7 +17,7 @@ func TestApplyUseExitLive(t *testing.T) {
 	if usingExit() {
 		t.Fatal("setup: full VPN should be off")
 	}
-	if err := applyUseExitRequest(true, strPtr("node-x")); err != nil {
+	if err := applyUseExitRequest(true, strPtr("node-x"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if !usingExit() || currentExitPin() != "node-x" {

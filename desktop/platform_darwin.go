@@ -217,6 +217,12 @@ func doDisconnect() {
 
 // runAdmin runs a shell command as root via the macOS authentication prompt.
 func runAdmin(cmd string) error {
+	if cliMode { // on a terminal, which can be an SSH session without a screen
+		// Closing the terminal must not stop the client this starts.
+		sh := exec.Command("/usr/bin/sudo", "/bin/sh", "-c", "trap '' HUP; "+cmd)
+		sh.Stdin, sh.Stdout, sh.Stderr = os.Stdin, os.Stderr, os.Stderr
+		return sh.Run()
+	}
 	esc := strings.ReplaceAll(cmd, "\\", "\\\\")
 	esc = strings.ReplaceAll(esc, "\"", "\\\"")
 	script := "do shell script \"" + esc + "\" with administrator privileges"

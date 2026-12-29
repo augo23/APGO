@@ -27,8 +27,12 @@ Anywhere with a public IP (a small VPS is plenty):
 
 ```
 docker build -t apgo-rendezvous ./rendezvous
-docker run -d --name apgo-rendezvous -p 8080:8080 apgo-rendezvous
+docker run -d --name apgo-rendezvous --restart always -p 127.0.0.1:8080:8080 \
+  -e AUTH_USERS="alice:$(openssl rand -hex 16)" apgo-rendezvous
+docker inspect -f '{{.Config.Env}}' apgo-rendezvous     # shows the password it made
 ```
+
+It does not start without a [sign-in](#authentication). `podman` works the same.
 
 Then put TLS in front on 443 (recommended — that's what makes it look like
 ordinary HTTPS). Easiest is Caddy:
@@ -44,6 +48,7 @@ Or serve HTTPS directly:
 
 ```
 docker run -d -p 443:8443 \
+  -e AUTH_TOKENS="$TOKEN" \
   -e LISTEN_ADDR=:8443 \
   -e TLS_CERT_FILE=/certs/fullchain.pem -e TLS_KEY_FILE=/certs/privkey.pem \
   -v /etc/letsencrypt/live/rv.example.com:/certs:ro \
@@ -52,27 +57,46 @@ docker run -d -p 443:8443 \
 
 ## Point nodes at it
 
-Use the **same value on every node** that should find each other:
+Use the **same server on every device** that should find each other. On the command
+line, on one device:
 
-- **Docker nodes:** set `RENDEZVOUS_SERVERS=https://rv.example.com` (compose reads
-  it from the environment).
-- **Mac/Windows app:** Settings → *Discovery servers* → `https://rv.example.com`.
-- **iOS/Android:** the mobile core accepts a `rendezvous_servers` array in its
-  config JSON (add it to the app's config payload).
-- **Raw client config:** `rendezvous_servers: ["https://rv.example.com"]`, or the
-  `RENDEZVOUS_SERVERS` env var (comma-separated).
+```sh
+apgo rendezvous https://rv.example.com
+apgo rendezvous sign-in --user alice      # asks for the password
+apgo rendezvous test
+```
 
-Nodes announce to the rendezvous on the same cadence as trackers and dial back
-any peers it returns; trackers still run too, so a mixed fleet (some blocked,
-some not) all converges.
+or for the whole network at once, from the device that manages it. It asks for the
+sign-in:
 
-## Env
+```sh
+apgo set all rendezvous=https://rv.example.com rendezvous_auth=
+```
 
-| Var | Default | Meaning |
+Elsewhere:
+
+- **Dashboard and desktop app:** Settings → *Discovery & relays*. For every
+  device: Network → *Discovery for every node*.
+- **Phones:** Settings → *Discovery*. A join QR or code carries the servers and the
+  sign-in too.
+- **Configuration file or environment:** `rendezvous_servers` and
+  `rendezvous_auth`, or `RENDEZVOUS_SERVERS` and `RENDEZVOUS_AUTH`
+  ([all settings](../docs/cli.md#finding-each-other)).
+
+Devices ask it as often as trackers. Trackers still run too, so devices behind a
+filter and others find each other.
+
+## Settings
+
+Environment variables. The sign-in is described [below](#authentication).
+
+| Variable | Default | Meaning |
 |-----|---------|---------|
-| `LISTEN_ADDR` | `:8080` | bind address |
+| `LISTEN_ADDR` | `:8080` | where it listens |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | — | serve HTTPS directly (optional) |
-| `PEER_TTL_SECONDS` | `300` | how long an endpoint stays advertised |
+| `PEER_TTL_SECONDS` | `300` | how long an endpoint stays listed |
+| `RATE_PER_SECOND` / `RATE_BURST` | `2` / `30` | requests per client address |
+| `TRUST_PROXY_HEADERS` | automatic | see [Abuse protection](#abuse-protection) |
 
 ## Authentication
 
@@ -95,20 +119,11 @@ curl -s -o /dev/null -w '%{http_code}\n' https://rv.example.com/api/auth-check  
 curl -s -o /dev/null -w '%{http_code}\n' -u USER:PASS https://rv.example.com/api/auth-check # 200
 ```
 
-Clients configure **one** field that covers both schemes — a value containing a
-colon is sent as HTTP Basic, anything else as a Bearer token:
+On the devices, one value covers both schemes: with a colon it is sent as HTTP Basic,
+without one as a bearer token.
 
-- **Desktop (macOS/Windows)**: Settings → *Rendezvous username or token* / *password*
-- **Container / headless**: `rendezvous_auth` in `client.yaml`, or
-  `RENDEZVOUS_AUTH` / `RENDEZVOUS_TOKEN` / `RENDEZVOUS_USER`+`RENDEZVOUS_PASSWORD`
-- **Admin panel** (any platform): Settings → *Rendezvous discovery*
-- **iOS / Android**: Settings → Discovery → *Rendezvous username or token* / *password*
-  (or scan a Join QR, which carries the servers and the credential)
-
-Every app can switch the rendezvous, public trackers and the DHT on or off
-independently; at least one stays on. Admin panels can set this for every
-node at once (Network → *Discovery for every node*).
-- **Mobile**: carried automatically in the **Join QR**, or Settings → *Rendezvous servers*
+The rendezvous, public trackers and the DHT can each be switched on or off, for one
+device or for all (`apgo discovery`, `apgo set all`). At least one stays on.
 
 `/healthz` stays unauthenticated (probes and load balancers have no
 credential, and it reveals nothing). `/api/auth-check` requires the credential

@@ -12,5 +12,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/overlay-admin ./
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tini
 COPY --from=build /out/overlay-admin /usr/local/bin/overlay-admin
+# The apgo command is the dashboard under another name (admin/cli.go).
+RUN ln -s overlay-admin /usr/local/bin/apgo
 EXPOSE 8788
 ENTRYPOINT ["tini", "--", "/usr/local/bin/overlay-admin"]

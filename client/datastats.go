@@ -238,8 +238,12 @@ func dataPathVerdict() string {
 		why string
 	}
 	worst := reason{}
+	dropAdmit := statRxDropAdmit.Load()
+	if !unadmittedPeerConnected() {
+		dropAdmit = 0 // from before those peers were approved: no longer a reason
+	}
 	for _, r := range []reason{
-		{statRxDropAdmit.Load(), "every data frame is being DROPPED BY ADMISSION CONTROL — those peers are not approved on THIS node"},
+		{dropAdmit, "every data frame is being DROPPED BY ADMISSION CONTROL — those peers are not approved on THIS node"},
 		{statRxDropPQ.Load(), "every data frame fails the post-quantum unwrap — the ML-KEM layer is keyed to a session generation that no longer exists; disable post_quantum or force a re-handshake"},
 		{statRxDropNotForUs.Load(), "data frames arrive addressed to OTHER overlay IPs — this node is being used as a transit path, and nothing is addressed to it"},
 		{statRxDropRevoked.Load(), "data frames are being dropped as revoked"},
@@ -263,6 +267,27 @@ func dataPathVerdict() string {
 			"check for a DUPLICATE claim on this node's overlay IP (provisions bound to another key)"
 	}
 	return "data frames arrive but none are delivered, for no counted reason (please report)"
+}
+
+// unadmittedPeerConnected: some connected peer may not send us data.
+func unadmittedPeerConnected() bool {
+	if GlobalSessions == nil {
+		return false
+	}
+	var peers [][32]byte // checked after unlocking: admitted takes other locks
+	GlobalSessions.mu.RLock()
+	for _, s := range GlobalSessions.byAddr {
+		if s.established {
+			peers = append(peers, s.peerStatic)
+		}
+	}
+	GlobalSessions.mu.RUnlock()
+	for _, p := range peers {
+		if !admitted(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // noteSendError counts a failed transmit and logs the first few with the exact

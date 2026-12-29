@@ -440,6 +440,13 @@ xattr -dr com.apple.quarantine /Applications/APGO.app 2>/dev/null || true
 # to replace it there. The app never writes to its own bundle.
 sudo chown -R root:wheel /Applications/APGO.app
 sudo chmod -R u+rwX,go+rX,go-w /Applications/APGO.app
+# The `apgo` command is the app's own program under another name.
+if [[ -L /usr/local/bin/apgo || ! -e /usr/local/bin/apgo ]]; then
+  sudo mkdir -p /usr/local/bin
+  sudo ln -sfn /Applications/APGO.app/Contents/MacOS/APGO /usr/local/bin/apgo
+else
+  warn "/usr/local/bin/apgo is another program; the apgo command was not installed."
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Launch the new version (build artifacts are removed by the EXIT trap)
@@ -513,7 +520,7 @@ if (( HAD_BOOT_DAEMON )); then
   if (( _up )); then
     log "Overlay client is running (pid $(pgrep -x overlay-client | head -1))."
   else
-    warn "Overlay client did not start within 10s — check ~/.apgo/overlay-client.log"
+    warn "Overlay client did not start within 10s — check it with: apgo log"
     warn "and 'sudo launchctl print system/com.apgo.client' for the launchd error."
   fi
 fi
@@ -521,4 +528,5 @@ fi
 echo
 log "Installed and updated: /Applications/APGO.app"
 echo "Click the menu-bar mesh icon → Settings… (one window) → Connect."
-echo "Log:  ~/.apgo/overlay-client.log  (also via the app's \"Open log\" item)"
+echo "Or use the command line:  apgo help"
+echo "Log:  apgo log            (also via the app's \"Open log\" item)"

@@ -337,5 +337,10 @@ func handleAPIShare(w http.ResponseWriter, r *http.Request) {
 	}
 	recBytes, _ := json.Marshal(rec)
 	code, resp, err := ctlPost("/api/netshare-signed", recBytes)
+	if err == nil && code == http.StatusOK && req.Action == "share" {
+		if sock, err := netSocketByID(netIDFor(req.NetworkName)); err == nil {
+			approveOnOther(req.Password, sock, req.PubKey)
+		}
+	}
 	proxyJSON(w, code, resp, err)
 }

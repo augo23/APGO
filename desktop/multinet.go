@@ -308,5 +308,11 @@ func handlePanelShare(w http.ResponseWriter, r *http.Request) {
 		pushAdminPubKey(pub)
 	}
 	recBytes, _ := json.Marshal(rec)
-	proxyCtl(w, "POST", "/api/netshare-signed", recBytes)
+	code, resp, err := ctlDo("POST", "/api/netshare-signed", recBytes)
+	if err == nil && code == http.StatusOK && req.Action == "share" {
+		if sock, err := netSocketByID(netIDFor(req.NetworkName)); err == nil {
+			approveOnOther(req.Password, sock, req.PubKey)
+		}
+	}
+	writeCtlReply(w, code, resp, err)
 }

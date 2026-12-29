@@ -59,6 +59,10 @@ func main() {
 		runJoinCode()
 		return
 	}
+	// `apgo ...` (a link to this program): the command line, cli.go.
+	if isCLI(os.Args) {
+		os.Exit(runCLI(panelCLI(), os.Args[1:]))
+	}
 
 	loadLoginThrottle() // restore brute-force backoff state across restarts
 	if mustSetup() {
@@ -71,6 +75,54 @@ func main() {
 		log.Println("============================================================")
 	}
 
+	mux := panelMux()
+	startZTRenewer()
+
+	// If we hold the admin key locally, distribute the encrypted blob to our
+	// client so it (and every node) can trust + store it.
+	if adminKeyConfigured() {
+		go func() {
+			if akf, err := loadAdminKeyFile(); err == nil {
+				distributeSealedKey(akf)
+			}
+		}()
+	}
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           securityHeaders(crossOriginGuard(mux)),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// WAIT FOR THE ADDRESS TO EXIST.
+	//
+	// ADMIN_LISTEN is normally pinned to the node's OVERLAY address so the
+	// dashboard is published on the overlay and nowhere else. That address
+	// only exists once the overlay client has created and configured its TUN
+	// — and in a multi-container pod both start at the same instant, so this
+	// process routinely gets here first and bind() fails with EADDRNOTAVAIL.
+	//
+	// Exiting would be wrong: the container restarts, races again, and can
+	// crash-loop indefinitely while the cause ("the interface isn't up yet")
+	// looks like a configuration error. Retry instead — the interface appears
+	// within a second or two of the client starting, and the wait is bounded
+	// so a genuinely bad address is still reported clearly.
+	ln, err := listenWhenAddressAppears(listenAddr, 3*time.Minute)
+	if err != nil {
+		log.Fatalf("[admin] cannot listen on %s: %v", listenAddr, err)
+	}
+
+	if tlsCert != "" && tlsKey != "" {
+		log.Printf("overlay-admin listening on %s (https)", listenAddr)
+		log.Fatal(srv.ServeTLS(ln, tlsCert, tlsKey))
+	}
+	log.Printf("overlay-admin listening on %s (http) — put it behind TLS or an SSH tunnel for real use", listenAddr)
+	log.Fatal(srv.Serve(ln))
+}
+
+// panelMux is the dashboard: its pages and the API behind their buttons. The
+// command line uses the same API (cliglue.go).
+func panelMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login", handleLogin)
 	mux.HandleFunc("/setup", handleSetup)
@@ -129,47 +181,7 @@ func main() {
 	mux.HandleFunc("/network-setup", handleNetworkSetup)
 	registerZT(mux)
 	mux.HandleFunc("/", handleIndex)
-
-	// If we hold the admin key locally, distribute the encrypted blob to our
-	// client so it (and every node) can trust + store it.
-	if adminKeyConfigured() {
-		go func() {
-			if akf, err := loadAdminKeyFile(); err == nil {
-				distributeSealedKey(akf)
-			}
-		}()
-	}
-
-	srv := &http.Server{
-		Addr:              listenAddr,
-		Handler:           securityHeaders(crossOriginGuard(mux)),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	// WAIT FOR THE ADDRESS TO EXIST.
-	//
-	// ADMIN_LISTEN is normally pinned to the node's OVERLAY address so the
-	// dashboard is published on the overlay and nowhere else. That address
-	// only exists once the overlay client has created and configured its TUN
-	// — and in a multi-container pod both start at the same instant, so this
-	// process routinely gets here first and bind() fails with EADDRNOTAVAIL.
-	//
-	// Exiting would be wrong: the container restarts, races again, and can
-	// crash-loop indefinitely while the cause ("the interface isn't up yet")
-	// looks like a configuration error. Retry instead — the interface appears
-	// within a second or two of the client starting, and the wait is bounded
-	// so a genuinely bad address is still reported clearly.
-	ln, err := listenWhenAddressAppears(listenAddr, 3*time.Minute)
-	if err != nil {
-		log.Fatalf("[admin] cannot listen on %s: %v", listenAddr, err)
-	}
-
-	if tlsCert != "" && tlsKey != "" {
-		log.Printf("overlay-admin listening on %s (https)", listenAddr)
-		log.Fatal(srv.ServeTLS(ln, tlsCert, tlsKey))
-	}
-	log.Printf("overlay-admin listening on %s (http) — put it behind TLS or an SSH tunnel for real use", listenAddr)
-	log.Fatal(srv.Serve(ln))
+	return mux
 }
 
 // listenWhenAddressAppears binds addr, retrying while the failure is "that
@@ -428,17 +440,11 @@ func handleNetworkSetup(w http.ResponseWriter, r *http.Request) {
 			fail("choose how this node gets its network")
 			return
 		}
-		payload, _ := json.Marshal(setup)
-		code, body, err := ctlPost("/api/setup", payload)
-		if err != nil || code != 200 {
+		if err := setUpNode(setup); err != nil {
 			if action == "create" {
 				created.discard()
 			}
-			msg := "the client isn't reachable"
-			if err == nil {
-				msg = strings.TrimSpace(string(body))
-			}
-			fail(msg)
+			fail(err.Error())
 			return
 		}
 		if action == "create" {
@@ -451,6 +457,20 @@ func handleNetworkSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fmt.Fprint(w, networkSetupPage(""))
+}
+
+// setUpNode gives a node without a network its settings. It saves them and
+// restarts.
+func setUpNode(setup map[string]any) error {
+	payload, _ := json.Marshal(setup)
+	code, body, err := ctlPost("/api/setup", payload)
+	if err != nil {
+		return errors.New("the client isn't reachable")
+	}
+	if code != http.StatusOK {
+		return errors.New(strings.TrimSpace(string(body)))
+	}
+	return nil
 }
 
 func networkSetupPage(msg string) string {
@@ -485,7 +505,7 @@ func networkSetupPage(msg string) string {
 
   <div data-net="create">
     <label for="new_network_name">Network name</label>
-    <input id="new_network_name" name="new_network_name" type="text" spellcheck="false" autocapitalize="off" placeholder="e.g. home">
+    <input id="new_network_name" name="new_network_name" type="text" spellcheck="false" autocapitalize="off" placeholder="e.g. blue-heron-42" title="Pick a name nobody else is likely to use: your devices find each other by it.">
     <label for="new_admin_password">Network admin password (min 12 characters)</label>
     <input id="new_admin_password" name="new_admin_password" type="password" autocomplete="new-password">
     <label for="new_admin_password_confirm">Confirm the network admin password</label>
@@ -1042,7 +1062,8 @@ func handleAPIRevoke(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "peer public key required", http.StatusBadRequest)
 			return
 		}
-		if req.Password == "" && passwordNeeded(false) {
+		other := otherNetwork(req.Net)
+		if req.Password == "" && passwordNeeded(other) {
 			http.Error(w, "admin password required", http.StatusUnauthorized)
 			return
 		}
@@ -1050,7 +1071,7 @@ func handleAPIRevoke(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "restore" {
 			action = "restore"
 		}
-		rec, err := signRevocation(req.Password, req.PubKey, action)
+		rec, err := signRevocation(req.Password, req.PubKey, action, other)
 		if err == errWrongPassword {
 			http.Error(w, "incorrect admin password", http.StatusUnauthorized)
 			return

@@ -586,6 +586,19 @@ func ztClaimedName(pub [32]byte) string {
 	return ztClaimedNames.m[pub]
 }
 
+// ztAdmittedName names an admitted device that has not told its name since: it
+// repeats that only every few minutes. The name is the one in its certificate, or
+// else the one it gave itself before it was admitted.
+func ztAdmittedName(pub [32]byte) string {
+	c, ok := ztCertFor(pub)
+	if !ok || c.rec.Name != "" {
+		return c.rec.Name
+	}
+	ztClaimedNames.Lock()
+	defer ztClaimedNames.Unlock()
+	return ztClaimedNames.m[pub]
+}
+
 // --- verification and storage ----------------------------------------------
 
 func ztDecodeSig(s string) ([]byte, bool) {

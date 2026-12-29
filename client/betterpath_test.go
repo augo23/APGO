@@ -45,7 +45,7 @@ func udpAt(t *testing.T, s string) *net.UDPAddr {
 func TestPathGoodEnough(t *testing.T) {
 	setPublicIPForTest(t, "203.0.113.80:6969")
 	const (
-		atHome  = "192.168.2.205:6970,10.42.4.36:6970,203.0.113.80:6970,nat=stable"
+		atHome  = "192.168.20.205:6970,10.42.4.36:6970,203.0.113.80:6970,nat=stable"
 		farAway = "192.168.7.4:32555,198.51.100.76:34172,nat=stable"
 	)
 	for _, c := range []struct {
@@ -54,7 +54,7 @@ func TestPathGoodEnough(t *testing.T) {
 	}{
 		{"device at home, through a forwarder", "192.0.2.210:59962", atHome, false},
 		{"device at home, through our own router", "203.0.113.80:6970", atHome, false},
-		{"device at home, over the LAN", "192.168.2.205:6970", atHome, true},
+		{"device at home, over the LAN", "192.168.20.205:6970", atHome, true},
 		{"device elsewhere, at its own address", "198.51.100.76:34172", farAway, true},
 		{"device elsewhere, own address with another port", "198.51.100.76:1234", farAway, true},
 		{"device elsewhere, through a forwarder", "192.0.2.210:59941", farAway, false},
@@ -70,7 +70,7 @@ func TestBetterPathLadder(t *testing.T) {
 	setPublicIPForTest(t, "203.0.113.80:6969")
 	resetBetterPathForTest(t)
 	const ip = "10.22.55.22"
-	rememberCandidates(ip, "192.168.2.205:6970,203.0.113.80:6970")
+	rememberCandidates(ip, "192.168.20.205:6970,203.0.113.80:6970")
 	now := time.Unix(1_800_000_000, 0)
 	detour := udpAt(t, "192.0.2.210:59962")
 
@@ -98,7 +98,7 @@ func TestBetterPathLadder(t *testing.T) {
 		t.Fatal("a port change of our own counted as a network change")
 	}
 	// The LAN path ends the search.
-	if betterPathDue(ip, udpAt(t, "192.168.2.205:6970"), now.Add(9999*time.Second)) {
+	if betterPathDue(ip, udpAt(t, "192.168.20.205:6970"), now.Add(9999*time.Second)) {
 		t.Fatal("still asking on the LAN path")
 	}
 }
@@ -114,11 +114,11 @@ func TestLANMateReached(t *testing.T) {
 	pub[0] = 9
 	const ip = "10.22.55.9"
 	setPeerOverlayIP(pub, ip)
-	rememberCandidates(ip, "192.168.2.202:32555,203.0.113.80:32555")
+	rememberCandidates(ip, "192.168.20.202:32555,203.0.113.80:32555")
 	if lanMateReached("203.0.113.80:32555") {
 		t.Fatal("no session yet, but counted as reached")
 	}
-	lan := udpAt(t, "192.168.2.202:32555")
+	lan := udpAt(t, "192.168.20.202:32555")
 	GlobalSessions.set(lan, &session{addr: lan, send: &noise.CipherState{}, recv: &noise.CipherState{},
 		established: true, lastSeen: time.Now(), peerStatic: pub, createdAt: time.Now()})
 	if !lanMateReached("203.0.113.80:32555") {

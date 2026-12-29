@@ -155,8 +155,8 @@ func needsSetup(cfg *ClientConfig) bool {
 }
 
 // runSetupServerAndWait serves the setup API on the control socket and blocks.
-// On a successful POST it persists the config and exits(0) so the supervisor
-// (Compose restart policy / Kubernetes) restarts the client, now configured.
+// On a successful POST it persists the config and restarts the client, now
+// configured (restartNode).
 func runSetupServerAndWait(sock string) {
 	if sock == "" {
 		log.Fatalf("no network config (network_name + psk) and no CONTROL_SOCKET for web setup — set them in config/env or via the admin dashboard")
@@ -235,7 +235,7 @@ func runSetupServerAndWait(sock string) {
 			log.Printf("[setup] joining with a join code: the network admin key is pinned to %s", s.Join.AdminKeyFP)
 		}
 		log.Printf("[setup] network configured via dashboard — restarting to apply")
-		go func() { time.Sleep(500 * time.Millisecond); _ = ln.Close(); os.Exit(0) }()
+		go func() { time.Sleep(500 * time.Millisecond); _ = ln.Close(); restartNode() }()
 	})
 
 	// The web-setup POST is not the only way a parked node gets configured. On
@@ -257,7 +257,7 @@ func runSetupServerAndWait(sock string) {
 				// fresh start asks for it (initStateKey).
 				log.Printf("[setup] encrypted network configuration detected — restarting to unlock it")
 				_ = ln.Close()
-				os.Exit(0)
+				restartNode()
 			}
 			if err != nil || cfg == nil {
 				continue
@@ -266,7 +266,7 @@ func runSetupServerAndWait(sock string) {
 			if !needsSetup(cfg) {
 				log.Printf("[setup] network configuration detected — restarting to apply")
 				_ = ln.Close()
-				os.Exit(0)
+				restartNode()
 			}
 		}
 	}()

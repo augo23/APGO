@@ -6,11 +6,9 @@ package main
 //
 // WHY
 //
-// A service people reach by name (NPM behind *.kube.example, resolving to
-// 10.22.55.22) is owned by one node, so every client paid the round trip to
-// wherever that node ran: a laptop at home reaching a service at home went
-// home -> remote site -> home and back again, even with a copy of the same
-// service (a read-only NPM) running on a machine next to it.
+// A service people reach by name (a web server at 10.22.55.22, say) is owned by
+// one node, so every client paid the round trip to wherever that node ran, even
+// with a copy of the same service running on a machine next to it.
 //
 // HOW
 //

@@ -82,7 +82,7 @@ func preferredV6Source() (addr string, ifname string) {
 	// "udp6" + Dial performs the route lookup and source selection; no
 	// datagram is transmitted. A host with no v6 default route fails here
 	// immediately rather than blocking.
-	c, err := net.Dial("udp6", v6ProbeDest)
+	c, err := (&net.Dialer{Control: markOwnDial}).Dial("udp6", v6ProbeDest)
 	if err != nil {
 		return "", ""
 	}

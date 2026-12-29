@@ -292,7 +292,7 @@ func resolvePeerName(pub [32]byte) string {
 	if rec, ok := provisions.get(pub); ok && rec.Name != "" {
 		return rec.Name
 	}
-	return ""
+	return ztAdmittedName(pub)
 }
 
 func peerKeyFingerprint(pub []byte) string {

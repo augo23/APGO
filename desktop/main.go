@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -40,6 +41,9 @@ var (
 
 func main() {
 	setupLogging()
+	if isCLI(os.Args) { // `apgo ...`: the command line, cli.go
+		os.Exit(runCLI(desktopCLI(), os.Args[1:]))
+	}
 	systray.Run(onReady, func() {})
 }
 
@@ -220,6 +224,12 @@ func doAddNetwork() {
 
 func refreshStatus() {
 	info, ok := fetchInfo()
+	if cliMode { // no menu to update
+		if ok && !appKeySynced.Load() {
+			syncStateKey()
+		}
+		return
+	}
 	if ok {
 		if !appKeySynced.Load() {
 			safeGo("encrypt files", syncStateKey)
@@ -389,6 +399,9 @@ func fetchInfoOnce() (map[string]any, bool) {
 // saving returns to the dashboard. (The standalone settings window in
 // settings.go remains as a fallback but is no longer the primary entry.)
 func doSettings() {
+	if cliMode {
+		return // the command says what is missing
+	}
 	if adminAddr == "" {
 		openSettingsWindow()
 		return
@@ -734,12 +747,26 @@ func adminPubKeyPath() string { return filepath.Join(appDir(), "admin-pubkey") }
 // app with the variable pointing at its own binary, and the user's approval of
 // the admin prompt would install it as the boot daemon.
 func clientBinary() string {
-	exe, err := os.Executable()
+	exe, err := appExe()
 	if err != nil {
 		return clientExeName
+	}
+	return filepath.Join(filepath.Dir(exe), clientExeName)
+}
+
+// appExe is the app's own program, also when this process is the apgo command:
+// a link to the app on macOS, and a second build of it in the folder cli on
+// Windows, where a program is either for a console or for a window.
+func appExe() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
 	}
 	if real, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = real
 	}
-	return filepath.Join(filepath.Dir(exe), clientExeName)
+	if dir := filepath.Dir(exe); runtime.GOOS == "windows" && strings.EqualFold(filepath.Base(dir), "cli") {
+		exe = filepath.Join(filepath.Dir(dir), "APGO.exe")
+	}
+	return exe, nil
 }

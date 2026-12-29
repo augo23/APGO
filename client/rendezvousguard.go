@@ -104,7 +104,7 @@ func rendezvousIPAllowed(ip net.IP) bool {
 	return true
 }
 
-func rendezvousDialControl(_, address string, _ syscall.RawConn) error {
+func rendezvousDialControl(network, address string, c syscall.RawConn) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
@@ -113,7 +113,7 @@ func rendezvousDialControl(_, address string, _ syscall.RawConn) error {
 	if ip == nil || !rendezvousIPAllowed(ip) {
 		return fmt.Errorf("%s: %w", host, errRendezvousTarget)
 	}
-	return nil
+	return markOwnDial(network, address, c)
 }
 
 // rendezvousHTTP is the client every announce uses.

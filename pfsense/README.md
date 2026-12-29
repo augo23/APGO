@@ -1,15 +1,12 @@
-# APGO for pfSense
+# APGO for pfSense and OPNsense
 
-Runs the same headless overlay client as the Docker container, natively on
-pfSense (FreeBSD) — the router becomes a node on your mesh, so every device
-on the mesh can reach it (and, with a couple of GUI rules, the LAN behind it).
-
-The FreeBSD data plane lives in `client/tun_freebsd.go` (wireguard-go's tun
-device + ifconfig/route), added alongside the Linux/macOS/Windows ones.
+Runs the APGO client on the router itself, so the router is a device on your
+network: every other device can reach it and, with a couple of rules in the web
+interface, the LAN behind it. It comes with the command `apgo`.
 
 ## Install
 
-1. **Build** (any machine with Go ≥ 1.23; cross-compiles, no FreeBSD needed):
+1. **Build** it on any machine with [Go](https://go.dev/dl/). No FreeBSD is needed:
 
    ```
    bash pfsense/build-freebsd.sh              # amd64
@@ -22,20 +19,24 @@ device + ifconfig/route), added alongside the Linux/macOS/Windows ones.
    bash pfsense/install-pfsense.sh admin@<router-ip> [amd64|arm64]
    ```
 
-   This installs `/usr/local/bin/overlay-client`, the boot service
-   `/usr/local/etc/rc.d/apgo.sh`, and a sample config.
+   This installs `/usr/local/bin/overlay-client` and the command `apgo`, the boot
+   service `/usr/local/etc/rc.d/apgo.sh`, and a configuration file.
 
-3. **Configure**: edit `/usr/local/etc/apgo/client.yaml` (Diagnostics → Command
-   Prompt → Edit File works too). Set `join_code` to the join code from the
-   *Join QR* page of an admin panel, and delete the `network_name`, `psk`,
-   `overlay_cidr` and `cipher` lines. Then:
+3. **Join** your network, on the router:
 
    ```
    service apgo.sh start
+   apgo join                # paste the join code of your network
+   apgo status
    ```
 
-   Log: `/var/log/apgo.log`. The router appears in every admin panel like any
-   other node, with a stable overlay IP on `ovl0`.
+   Get the join code with `apgo join-code` on the device that manages the network,
+   or from *Join QR* on its dashboard, and approve the router there.
+
+The router has a stable address on `ovl0`. Settings are in
+`/usr/local/etc/apgo/client.yaml`, and the log is in `/var/log/apgo.log`
+(`apgo log -f`). Every command is in [docs/cli.md](../docs/cli.md). The commands that
+manage the network run on the device with the dashboard.
 
 ## Firewall (pfSense GUI)
 
@@ -56,16 +57,17 @@ device + ifconfig/route), added alongside the Linux/macOS/Windows ones.
 
 ## Internal exit node (full-VPN outproxy for your network)
 
-`exit_node: true` works, but unlike Linux the NAT isn't set up automatically
-(that path uses iptables). Add it in the GUI once: Firewall → NAT → Outbound
-→ switch to Hybrid mode, and add a rule translating source =
-your `overlay_cidr` (e.g. `10.22.55.0/24`) → WAN address. Devices that enable
-"Route all traffic via an exit node" will then egress through your pfSense
-WAN.
+Set `exit_node: true` in `client.yaml`, and add the NAT rule once in the web
+interface, because pfSense manages its firewall itself: Firewall → NAT → Outbound →
+Hybrid mode, and a rule that translates source = your `overlay_cidr` (for example
+`10.22.55.0/24`) to the WAN address. On a zero-trust network an admin allows it too:
+`apgo set pfsense-router exit_node=on`. Then `apgo vpn on pfsense-router` on another
+device, or *Full VPN* in its app, uses it.
 
 ## Public exit node
 
-A public exit shares your WAN with **any APGO user** (public internet only).
+A public exit shares your WAN with **any APGO user** (public internet only). It is not
+possible on a zero-trust network.
 pfSense manages pf itself, so the client cannot install the rules; add them
 once, then set `public_exit_manual_nat: true` (plus `dht: true`,
 `public_relay: true`, `public_exit: true`). The client refuses to start the

@@ -269,6 +269,12 @@ try {
         # -H=windowsgui: no console window for the tray app.
         & go build -trimpath -ldflags '-H=windowsgui' -o (Join-Path $build 'APGO.exe') .
         $buildRc = $LASTEXITCODE
+        # The apgo command: the same program, built for a console. In a folder of
+        # its own, as Windows takes APGO.exe and apgo.exe for one name.
+        if (-not $buildRc) {
+            & go build -trimpath -o (Join-Path $build 'cli\apgo.exe') .
+            $buildRc = $LASTEXITCODE
+        }
         Remove-Item $syso -ErrorAction SilentlyContinue
         if ($buildRc) { throw "tray app build failed (exit $buildRc)" }
     } finally { Pop-Location }
@@ -289,16 +295,18 @@ try {
     if ($got -ne $WintunDllSha256[$arch]) { throw "wintun.dll checksum mismatch: expected $($WintunDllSha256[$arch]), got $got" }
 
     Write-Host "Installing to $install ..."
-    New-Item -ItemType Directory -Force -Path $install | Out-Null
-    foreach ($f in 'overlay-client.exe','APGO.exe','wintun.dll') {
+    New-Item -ItemType Directory -Force -Path (Join-Path $install 'cli') | Out-Null
+    foreach ($f in 'overlay-client.exe','APGO.exe','wintun.dll','cli\apgo.exe') {
         try {
-            Copy-Item (Join-Path $build $f) $install -Force
+            Copy-Item (Join-Path $build $f) (Join-Path $install $f) -Force
         } catch {
             throw "could not replace $install\$f — APGO is probably still running. " +
                   "Disconnect from the tray icon (or run 'taskkill /F /IM overlay-client.exe' " +
                   "in an Administrator terminal) and re-run this installer.`n  $($_.Exception.Message)"
         }
     }
+
+    & (Join-Path $install 'cli\apgo.exe') path add
 
     Write-Host "Adding to startup..."
     $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'APGO.lnk'
@@ -313,7 +321,8 @@ try {
 
     Write-Host ""
     Write-Host "Installed to $install. The APGO tray icon should appear." -ForegroundColor Green
-    Write-Host "Click it -> Settings (set the same network name/PSK as your other nodes) -> Connect (UAC prompt)."
+    Write-Host "Click it -> Settings (create a network, or join one with a join code) -> Connect (UAC prompt)."
+    Write-Host "Or use the command line, in a new terminal:  apgo help"
     Write-Host ""
     Write-Host "The client adds its own Windows Firewall rule for inbound UDP the first" -ForegroundColor DarkGray
     Write-Host "time it connects (it is elevated at that point; this installer is not)." -ForegroundColor DarkGray

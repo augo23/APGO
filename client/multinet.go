@@ -5,8 +5,8 @@ package main
 // A node can belong to several overlay networks at once. Each ADDITIONAL
 // network runs as a CHILD PROCESS of this client (same binary, re-exec'd),
 // with its own generated config, TUN interface, UDP port, control socket and
-// state directory — the architecture already proven by two clients sharing a
-// host (docs/two-nodes-same-host.md), now supervised from inside the client.
+// state directory, like two clients that share a host, but supervised from
+// inside the client.
 // Process-per-network keeps every existing single-network invariant intact:
 // no global state is shared between networks, a crash in one network cannot
 // take down another, and membership isolation stays cryptographic (a node
@@ -70,6 +70,9 @@ type SecondaryNetwork struct {
 	ExitNode bool   `yaml:"exit_node,omitempty" json:"exit_node,omitempty"`
 	UseExit  bool   `yaml:"use_exit,omitempty" json:"use_exit,omitempty"`
 	ExitPeer string `yaml:"exit_peer,omitempty" json:"exit_peer,omitempty"`
+	// VPNRoutes: on Linux, UseExit covers all of this machine's own internet
+	// traffic (vpnroutes_linux.go).
+	VPNRoutes bool `yaml:"vpn_routes,omitempty" json:"vpn_routes,omitempty"`
 
 	StaticPeers       []string `yaml:"static_peers,omitempty" json:"static_peers,omitempty"`
 	RendezvousServers []string `yaml:"rendezvous_servers,omitempty" json:"rendezvous_servers,omitempty"`
@@ -232,7 +235,7 @@ func reconcileNetworks() {
 		return
 	}
 	desired := map[string]SecondaryNetwork{}
-	exitClaimed := supParent.UseExit
+	exitClaimed, childSteers := supParent.UseExit, false
 	for _, n := range effectiveNetworks(supParent) {
 		if !n.enabled() {
 			continue
@@ -243,10 +246,12 @@ func reconcileNetworks() {
 				n.UseExit = false
 			} else {
 				exitClaimed = true
+				childSteers = n.VPNRoutes
 			}
 		}
 		desired[n.id()] = n
 	}
+	noteChildSteers(childSteers)
 	// Stop children that are no longer wanted.
 	for id, c := range supChildren {
 		if _, ok := desired[id]; !ok {
@@ -349,7 +354,7 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 	// the per-network ones. The child inherits everything else (PATH, LOG_FILE…).
 	drop := map[string]bool{
 		"NETWORK_NAME": true, "PSK": true, "OVERLAY_CIDR": true, "OVERLAY_ADDRESS": true,
-		"EXIT_NODE": true, "USE_EXIT": true, "EXIT_PEER": true, "NODE_KEY_FILE": true,
+		"EXIT_NODE": true, "USE_EXIT": true, "EXIT_PEER": true, "VPN_ROUTES": true, "NODE_KEY_FILE": true,
 		"POST_QUANTUM": true, "PQ_AUTH": true, "RENDEZVOUS_SERVERS": true,
 		"CLIENT_CONFIG": true, "CONTROL_SOCKET": true, "APGO_NET_CHILD": true,
 		"POLICY_FILE": true, "NETCONFIG_FILE": true, "REVOCATIONS_FILE": true,
@@ -476,6 +481,7 @@ func childConfig(parent *ClientConfig, n SecondaryNetwork) *ClientConfig {
 		ExitNode:                   n.ExitNode,
 		UseExit:                    n.UseExit,
 		ExitPeer:                   n.ExitPeer,
+		VPNRoutes:                  n.VPNRoutes,
 	}
 	return cc
 }
@@ -591,6 +597,13 @@ func registerMultinetAPI(mux *http.ServeMux) {
 			if n.NetworkName == "" {
 				n.NetworkName = fmt.Sprintf("%s.guest-%s", parent.NetworkName, netIDFor(generatePSK()))
 			}
+			// Saving it would replace that one, and its key would be gone.
+			for _, have := range effectiveNetworks(parent) {
+				if have.NetworkName == n.NetworkName {
+					http.Error(w, "this device is on a network with that name already", http.StatusConflict)
+					return
+				}
+			}
 			if n.PSK == "" {
 				n.PSK = generatePSK()
 			}
@@ -675,6 +688,7 @@ func registerMultinetAPI(mux *http.ServeMux) {
 			UseExit     *bool   `json:"use_exit,omitempty"`
 			ExitPeer    *string `json:"exit_peer,omitempty"`
 			ExitNode    *bool   `json:"exit_node,omitempty"`
+			VPNRoutes   *bool   `json:"vpn_routes,omitempty"`
 		}
 		if json.NewDecoder(r.Body).Decode(&req) != nil || req.NetworkName == "" {
 			http.Error(w, "network_name required", http.StatusBadRequest)
@@ -698,7 +712,7 @@ func registerMultinetAPI(mux *http.ServeMux) {
 				if req.UseExit != nil {
 					on = *req.UseExit
 				}
-				if err := applyUseExitRequest(on, req.ExitPeer); err != nil {
+				if err := applyUseExitRequest(on, req.ExitPeer, req.VPNRoutes); err != nil {
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}
@@ -724,6 +738,9 @@ func registerMultinetAPI(mux *http.ServeMux) {
 		}
 		if req.UseExit != nil {
 			target.UseExit = *req.UseExit
+		}
+		if req.VPNRoutes != nil {
+			target.VPNRoutes = *req.VPNRoutes
 		}
 		if req.ExitPeer != nil {
 			target.ExitPeer = *req.ExitPeer
