@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/systray"
@@ -219,6 +221,9 @@ func doAddNetwork() {
 func refreshStatus() {
 	info, ok := fetchInfo()
 	if ok {
+		if !appKeySynced.Load() {
+			safeGo("encrypt files", syncStateKey)
+		}
 		// A client parked in setup mode (started before the network was
 		// configured) answers /api/info too — it is NOT connected. Showing
 		// "● Connected" for it hid the real state and disabled the Connect
@@ -248,7 +253,10 @@ func refreshStatus() {
 		// client. Say which, so the case where the client is fine and the app
 		// is locked out (root-owned ~/.apgo) is not mistaken for an outage.
 		d := controlSocketDiagnosis()
-		if strings.Contains(d, "permission denied") || strings.Contains(d, "owned by root") {
+		if clientLocked.Load() {
+			d = lockedHelp
+			mStatus.SetTitle("⚠ Locked: open Settings")
+		} else if strings.Contains(d, "permission denied") || strings.Contains(d, "owned by root") {
 			mStatus.SetTitle("⚠ Cannot reach client (permissions)")
 		} else if strings.Contains(d, "did not answer") {
 			mStatus.SetTitle("⚠ Client not responding")
@@ -313,7 +321,33 @@ func controlSocketDiagnosis() string {
 	return "stale control socket at " + sock + " (nothing is listening) — the client exited. Click Connect."
 }
 
+// clientLocked: the client is up but waits for the key to its files, and this
+// app does not have it (statekey.go).
+var clientLocked atomic.Bool
+
 func fetchInfo() (map[string]any, bool) {
+	m, ok := fetchInfoOnce()
+	id, locked := m["needs_state_key"].(string)
+	if !ok || !locked {
+		clientLocked.Store(false)
+		return m, ok
+	}
+	if !unlockClient(id) {
+		clientLocked.Store(true)
+		return nil, false
+	}
+	// It goes on starting: report what it says once it is up.
+	for i := 0; i < 20; i++ {
+		time.Sleep(500 * time.Millisecond)
+		if m, ok := fetchInfoOnce(); ok && m["needs_state_key"] == nil {
+			clientLocked.Store(false)
+			return m, true
+		}
+	}
+	return nil, false
+}
+
+func fetchInfoOnce() (map[string]any, bool) {
 	cl := &http.Client{
 		// 6s, not 2s. This result decides whether a client is ALREADY
 		// RUNNING, and a false "no" is expensive: Connect then launches a
@@ -553,12 +587,17 @@ func overlayAddrFromInput(input, cidr string) string {
 	return octs[0] + "." + octs[1] + "." + octs[2] + "." + input
 }
 
+var sealedNotice sync.Once
+
 func loadConfig() mConfig {
 	// Post-quantum is ON by default; an absent post_quantum key stays true (yaml
 	// only overwrites keys present in the file). Set it false to disable.
 	c := mConfig{PostQuantum: true, IPv6: true, PortPrediction: true}
-	if data, err := os.ReadFile(configPath()); err == nil {
+	if data, err := readAppFile(configPath()); err == nil {
 		_ = yaml.Unmarshal(data, &c)
+	} else if errors.Is(err, errSealed) {
+		log.Printf("[seal] %v", err)
+		sealedNotice.Do(func() { notify(lockedHelp) })
 	}
 	return c
 }
@@ -587,27 +626,30 @@ func saveConfig(c mConfig) error {
 	if err != nil {
 		return err
 	}
-	existing, err := os.ReadFile(configPath())
+	existing, err := readAppFile(configPath())
+	if errors.Is(err, errSealed) {
+		startOverWithoutKey()
+	}
 	if err != nil {
 		// No file yet (first run) — nothing to preserve.
-		return os.WriteFile(configPath(), data, 0o600)
+		return writeAppFile(configPath(), data, 0o600)
 	}
 	var prev, next map[string]any
 	if yaml.Unmarshal(existing, &prev) != nil || prev == nil {
 		// Unparseable or empty: do not try to be clever with it.
-		return os.WriteFile(configPath(), data, 0o600)
+		return writeAppFile(configPath(), data, 0o600)
 	}
 	if err := yaml.Unmarshal(data, &next); err != nil || next == nil {
-		return os.WriteFile(configPath(), data, 0o600)
+		return writeAppFile(configPath(), data, 0o600)
 	}
 	for k, v := range next {
 		prev[k] = v
 	}
 	merged, err := yaml.Marshal(prev)
 	if err != nil {
-		return os.WriteFile(configPath(), data, 0o600)
+		return writeAppFile(configPath(), data, 0o600)
 	}
-	return os.WriteFile(configPath(), merged, 0o600)
+	return writeAppFile(configPath(), merged, 0o600)
 }
 
 func appDir() string {
@@ -626,6 +668,11 @@ func netConfigPath() string   { return filepath.Join(appDir(), "netconfig.json")
 func trackersPath() string    { return filepath.Join(appDir(), "trackers.txt") }
 func policyPath() string      { return filepath.Join(appDir(), "policy.json") }
 func netSharesPath() string   { return filepath.Join(appDir(), "netshares.json") }
+
+// nodeConfigPath is where the client keeps the admin's per-device settings.
+// Without it the client forgot them on every start, and a computer the admin
+// had taken out of exit duty offered itself again until a peer objected.
+func nodeConfigPath() string { return filepath.Join(appDir(), "nodeconfig.json") }
 
 // networksStateDir holds secondary-network profiles + per-network child state
 // (see client/multinet.go). NOT the tray's profile-switcher dir ("networks").

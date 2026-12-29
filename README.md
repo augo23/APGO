@@ -175,6 +175,7 @@ Set machine-local values in `.env` (or the environment). Common ones:
 - `OVERLAY_ADDRESS=10.22.55.2` — pin this node's overlay IP (otherwise auto-derived from its key).
 - `EXIT_NODE=1` — make this host an **internal exit node** (full-VPN outproxy for this network). It forwards to the **public internet only**; add `EXIT_ALLOW_LAN=1` (`exit_allow_lan: true`) if devices should also reach this host's LAN, link-local or cloud-metadata addresses through it.
 - `PUBLIC_EXIT=1` — make this host a **public exit node** for any APGO user (see below).
+- `APGO_STATE_KEY_FILE=/run/secrets/…` — encrypt this node's files on disk with a key you mount. Desktops and phones do this by themselves ([docs/encryption-at-rest.md](docs/encryption-at-rest.md)).
 - `POST_QUANTUM=0`, `PQ_AUTH=0`, `PORT_PREDICTION=0` — opt out of a default (keep the fleet consistent).
 - `RENDEZVOUS_SERVERS=https://rv.example.com` — HTTPS discovery for BitTorrent-blocked networks.
 
@@ -257,6 +258,11 @@ There are two kinds of exit:
   grants it); desktop exits need the client running privileged (the macOS
   LaunchDaemon and the Windows elevated launch already are). Phones can *use*
   an exit but not *be* one (the mobile OS sandbox doesn't allow NAT).
+  Being an exit is a **network admin** setting: the admin's choice for a device
+  outranks that device's own config, so changing the checkbox asks for the
+  network admin password. A laptop is an exit only while it is awake and online;
+  on a Mac, turn on *System Settings → Battery → Options → Prevent automatic
+  sleeping on power adapter when the display is off*, and keep the lid open.
 - **Use it.** Flip **Full VPN** in the iOS/Android app or the macOS/Windows
   app's Settings (raw client: `use_exit: true` / `USE_EXIT=1`). The client
   routes every non-overlay packet to the exit, so all your traffic egresses

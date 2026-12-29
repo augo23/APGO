@@ -167,6 +167,9 @@ func handlePeerExchange(payload []byte, kp keypair, psk []byte) {
 			continue
 		}
 		addKnownPeer(ep)
+		if dormant.Load() {
+			continue // power.go
+		}
 		go connectToPeer(ep, kp, psk)
 	}
 }

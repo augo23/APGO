@@ -109,7 +109,7 @@ func distributeSealedKey(akf adminKeyFile) error {
 // loadAdminKeyFile (adminkeybind.go) for anything that signs or distributes.
 func loadAdminKeyFileRaw() (adminKeyFile, error) {
 	var akf adminKeyFile
-	data, err := os.ReadFile(adminKeyPath())
+	data, err := readAppFile(adminKeyPath())
 	if err != nil {
 		return akf, err
 	}
@@ -121,11 +121,7 @@ func saveAdminKeyFile(akf adminKeyFile) error {
 	if err != nil {
 		return err
 	}
-	tmp := adminKeyPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, adminKeyPath())
+	return writeAppFile(adminKeyPath(), data, 0o600)
 }
 
 // adminPublicKeyB64 returns the network admin public key for display, or "".

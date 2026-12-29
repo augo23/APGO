@@ -72,6 +72,7 @@ enum SecretStore {
     static let accessGroup = "group.com.you.APGOverlay"
     static let profileService = "apgo.profile"
     static let tunnelService = "apgo.tunnel"
+    static let stateService = "apgo.state"
 
     enum ReadResult {
         case found(OverlaySecrets)
@@ -111,6 +112,54 @@ enum SecretStore {
         default:
             return .failed(st)
         }
+    }
+
+    enum StateKeyResult {
+        case found(String)
+        /// As in ReadResult: not the same as "no key". Making a new one here
+        /// would leave the phone unable to read its own files.
+        case failed(OSStatus)
+    }
+
+    /// The key the core encrypts its files with (ios/core/statekey.go), made on
+    /// first use. Like the network keys it never leaves this phone.
+    static func stateKey() -> StateKeyResult {
+        let account = "files"
+        func readKey() -> (OSStatus, String?) {
+            var q = baseQuery(service: stateService, account: account)
+            q[kSecReturnData as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var out: CFTypeRef?
+            let st = SecItemCopyMatching(q as CFDictionary, &out)
+            guard st == errSecSuccess else { return (st, nil) }
+            guard let d = out as? Data, d.count == 32 else { return (errSecDecode, nil) }
+            return (st, d.base64EncodedString())
+        }
+        let (st, key) = readKey()
+        if let key { return .found(key) }
+        guard st == errSecItemNotFound else { return .failed(st) }
+
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let rnd = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard rnd == errSecSuccess else { return .failed(rnd) }
+        var add = baseQuery(service: stateService, account: account)
+        add[kSecValueData as String] = Data(bytes)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let added = SecItemAdd(add as CFDictionary, nil)
+        guard added == errSecSuccess || added == errSecDuplicateItem else { return .failed(added) }
+        // Read it back: only a key the Keychain really holds may be used.
+        let (st2, kept) = readKey()
+        if let kept { return .found(kept) }
+        return .failed(st2)
+    }
+
+    /// Adds the state key to a core config JSON. nil if `json` doesn't parse.
+    static func inject(stateKey: String, into json: String) -> String? {
+        guard let data = json.data(using: .utf8),
+              var dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        dict["state_key"] = stateKey
+        guard let out = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+        return String(data: out, encoding: .utf8)
     }
 
     /// Creates or replaces one item. Returns false if the Keychain refused.

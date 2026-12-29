@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -33,6 +34,20 @@ func doConnect() {
 	}
 	applyDefaults(&c)
 	_ = saveConfig(c)
+
+	// A client that waits for the key to its files: fetchInfo gives it the key if
+	// this app has it. Starting a second one would not help.
+	info, up := fetchInfo()
+	if clientLocked.Load() {
+		notify(lockedHelp)
+		doSettings()
+		return
+	}
+	if ns, _ := info["needs_setup"].(bool); up && !ns {
+		refreshStatus()
+		notify("Already connected.")
+		return
+	}
 
 	// Build the launcher batch, then — in ONE elevated step — create the
 	// protected %ProgramData%\APGO, install the client there, write the
@@ -126,6 +141,8 @@ func clientLaunchBatch(c mConfig) (string, error) {
 		{"POLICY_FILE", policyPath()},
 		{"NETSHARES_FILE", netSharesPath()},
 		{"APGO_NETWORKS_DIR", networksStateDir()},
+		{"NODE_CONFIG_FILE", nodeConfigPath()},
+		{"NODE_SETTINGS_IN_CONFIG", "1"},
 	}
 	if c.AdminPublicKey != "" {
 		vars = append(vars, [2]string{"ADMIN_PUBLIC_KEY", c.AdminPublicKey})
@@ -162,15 +179,25 @@ func prepareSysDirPS() string {
 		"if (Test-Path -LiteralPath $d) { $i = Get-Item -LiteralPath $d -Force; " +
 		"if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { $i.Delete() } }\n" +
 		"New-Item -ItemType Directory -Force -Path $bin | Out-Null\n" +
+		// The client's file encryption key (client/statekey_windows.go). One that
+		// an ordinary user put there is not the client's: delete it before the
+		// next line makes it look as if it were.
+		"$key = Join-Path $d 'state.key'\n" +
+		"if (Test-Path -LiteralPath $key) { $o = (Get-Acl -LiteralPath $key).GetOwner([Security.Principal.SecurityIdentifier]).Value; " +
+		"if (@('S-1-5-18', 'S-1-5-32-544') -notcontains $o) { Remove-Item -LiteralPath $key -Force } }\n" +
 		"& " + psQuote(system32("icacls.exe")) + " $d /setowner '*S-1-5-32-544' /T /C /Q | Out-Null\n" +
 		"& " + psQuote(system32("icacls.exe")) + " $d /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q | Out-Null\n" +
 		"if ($LASTEXITCODE -ne 0) { throw 'could not secure ' + $d }\n" +
-		"& " + psQuote(system32("icacls.exe")) + " (Join-Path $d '*') /reset /T /C /Q | Out-Null\n" +
+		// Everything but that key goes back to the folder's permissions, which let
+		// users read (the app shows them the log).
+		"Get-ChildItem -LiteralPath $d -Force | Where-Object { $_.Name -ne 'state.key' } | ForEach-Object { " +
+		"& " + psQuote(system32("icacls.exe")) + " $_.FullName /reset /T /C /Q | Out-Null }\n" +
 		"$src = " + psQuote(src) + "\n" +
 		"foreach ($f in @(" + psQuote(clientExeName) + ", 'wintun.dll')) {\n" +
 		"  $s = Join-Path $src $f\n" +
 		"  if (Test-Path -LiteralPath $s) { Copy-Item -LiteralPath $s -Destination (Join-Path $bin $f) -Force }\n" +
 		"}\n" +
+		verifyWintunPS(runtime.GOARCH) +
 		"if (-not (Test-Path -LiteralPath " + psQuote(installedClient()) + ")) { throw 'overlay-client.exe not found next to APGO.exe' }\n"
 }
 

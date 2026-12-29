@@ -527,6 +527,19 @@ func (c *relayClientState) refreshDue() {
 	}
 }
 
+// dropCircuit forgets a circuit the relay has closed while the phone was dormant
+// (power.go), and its session. refresh opens new ones.
+func (c *relayClientState) dropCircuit(synth *net.UDPAddr) {
+	c.mu.Lock()
+	if cc := c.bySynth[synth.String()]; cc != nil {
+		delete(c.circuits, cc.id)
+		delete(c.bySynth, synth.String())
+	}
+	c.mu.Unlock()
+	GlobalSessions.Evict(synth)
+	ipLearning.ForgetAddr(synth)
+}
+
 // loop maintains reservations and rediscovers relays.
 func (c *relayClientState) loop() {
 	resT := time.NewTicker(relayClientReserveEvery)
@@ -540,11 +553,11 @@ func (c *relayClientState) loop() {
 			if gRelayClient != c {
 				return // replaced by a restart
 			}
-			if !deviceAsleep() {
+			if !deviceQuiet() {
 				c.refresh()
 			}
 		case <-discT.C:
-			if !deviceAsleep() {
+			if !deviceQuiet() {
 				c.discover()
 			}
 		}

@@ -58,6 +58,9 @@ func bootEnvPlist() string {
 		"NETCONFIG_FILE":        netConfigPath(),
 		"TRACKERS_FILE":         trackersPath(),
 		"POLICY_FILE":           policyPath(),
+		"NODE_CONFIG_FILE":      nodeConfigPath(),
+		// client/nodesettings.go: these live in client.yaml on a desktop.
+		"NODE_SETTINGS_IN_CONFIG": "1",
 	}
 	c := loadConfig()
 	if k := c.AdminPublicKey; k != "" {

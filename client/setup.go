@@ -158,6 +158,7 @@ func runSetupServerAndWait(sock string) {
 	secureControlSocket(sock)
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/state-key", handleStateKeyGet)
 	mux.HandleFunc("/api/info", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"needs_setup": true})
 	})
@@ -231,6 +232,13 @@ func runSetupServerAndWait(sock string) {
 		for {
 			time.Sleep(2 * time.Second)
 			cfg, err := loadConfig()
+			if errors.Is(err, errSealed) {
+				// The app saved it with a key this node does not have yet; a
+				// fresh start asks for it (initStateKey).
+				log.Printf("[setup] encrypted network configuration detected — restarting to unlock it")
+				_ = ln.Close()
+				os.Exit(0)
+			}
 			if err != nil || cfg == nil {
 				continue
 			}

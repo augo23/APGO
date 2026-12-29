@@ -113,6 +113,13 @@ $GoSha256 = @{
 }
 $arch     = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
 
+# wintun.dll 0.14.1. The same values are in desktop/wintunpin.go, which checks
+# them again in the elevated step.
+$WintunDllSha256 = @{
+    'amd64' = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
+    'arm64' = 'f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80'
+}
+
 function Get-GoVersion {
     $cmd = Get-Command go -ErrorAction SilentlyContinue
     if (-not $cmd) { return $null }
@@ -237,15 +244,20 @@ try {
         $ico  = Join-Path $repo 'windows\app.ico'
         if (Test-Path $ico) {
             try {
-                $gopath = (& go env GOPATH)
-                $rsrc   = Join-Path $gopath 'bin\rsrc.exe'
-                if (-not (Test-Path $rsrc)) {
-                    Write-Host "  fetching rsrc (for the exe icon; optional)..."
-                    $job = Start-Job { param($p) $env:PATH = $p; & go install github.com/akavel/rsrc@latest } -ArgumentList $env:PATH
-                    if (Wait-Job $job -Timeout 90) { Receive-Job $job -ErrorAction SilentlyContinue | Out-Null }
-                    else { Stop-Job $job -ErrorAction SilentlyContinue; Write-Host "  (rsrc fetch timed out; skipping the icon)" }
-                    Remove-Job $job -Force -ErrorAction SilentlyContinue
-                }
+                # A fixed version, which go checks against the public checksum
+                # database, built into this run's own folder. Never @latest, and
+                # never an rsrc.exe that was already lying in GOPATH\bin.
+                $rsrc = Join-Path $build 'rsrc.exe'
+                Write-Host "  fetching rsrc (for the exe icon; optional)..."
+                $job = Start-Job {
+                    param($path, $bin)
+                    $env:PATH = $path; $env:GOBIN = $bin
+                    $env:GOSUMDB = 'sum.golang.org'; $env:GONOSUMDB = 'none'; $env:GOPRIVATE = 'none'; $env:GOFLAGS = ''
+                    & go install github.com/akavel/rsrc@v0.10.2
+                } -ArgumentList $env:PATH, $build
+                if (Wait-Job $job -Timeout 90) { Receive-Job $job -ErrorAction SilentlyContinue | Out-Null }
+                else { Stop-Job $job -ErrorAction SilentlyContinue; Write-Host "  (rsrc fetch timed out; skipping the icon)" }
+                Remove-Job $job -Force -ErrorAction SilentlyContinue
                 if (Test-Path $rsrc) {
                     # -arch must match the build target, or the linker rejects
                     # the .syso and the whole tray build fails on ARM64 — a
@@ -262,15 +274,19 @@ try {
     } finally { Pop-Location }
 
     Write-Host "Fetching wintun.dll..."
-    $zip  = Join-Path $env:TEMP 'wintun.zip'
+    # In this run's own folder, not a fixed name in TEMP that another program
+    # could prepare or swap. The DLL is loaded by the elevated client, so the
+    # extracted file is checked as well, on the copy that gets installed.
+    $zip  = Join-Path $build 'wintun.zip'
     Get-File -Url 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip `
         -Sha256 '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
-    $wdst = Join-Path $env:TEMP 'wintun-extract'
-    Remove-Item -Recurse -Force $wdst -ErrorAction SilentlyContinue
+    $wdst = Join-Path $build 'wintun-extract'
     Expand-Zip -Zip $zip -Dest $wdst
     $dll = Join-Path $wdst "wintun\bin\$arch\wintun.dll"
     if (-not (Test-Path $dll)) { throw "wintun.dll for $arch not found in the downloaded archive" }
     Copy-Item $dll (Join-Path $build 'wintun.dll') -Force
+    $got = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $build 'wintun.dll')).Hash.ToLowerInvariant()
+    if ($got -ne $WintunDllSha256[$arch]) { throw "wintun.dll checksum mismatch: expected $($WintunDllSha256[$arch]), got $got" }
 
     Write-Host "Installing to $install ..."
     New-Item -ItemType Directory -Force -Path $install | Out-Null

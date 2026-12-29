@@ -775,7 +775,7 @@ func loadZTState() {
 	if path == "" {
 		return
 	}
-	data, err := os.ReadFile(path)
+	data, err := readStateFile(path)
 	if err != nil {
 		return
 	}
@@ -861,11 +861,13 @@ func ztFramesFor(peer *[32]byte) [][]byte {
 // only goes to peers allowed to see it (see ztFramesFor).
 func ztFlood(frames [][]byte) {
 	if GlobalSessions != nil {
-		ztFloodTo(GlobalSessions.EstablishedAddrs(), frames)
+		ztFloodTo(GlobalSessions.EstablishedAddrs(), frames, false)
 	}
 }
 
-func ztFloodTo(targets peerAddrs, frames [][]byte) {
+// ztFloodTo sends frames to targets. repeat marks the periodic refresh, which
+// leaves out what a peer already has (recordsync.go).
+func ztFloodTo(targets peerAddrs, frames [][]byte, repeat bool) {
 	if GlobalSessions == nil || GlobalConn == nil || len(frames) == 0 {
 		return
 	}
@@ -879,7 +881,11 @@ func ztFloodTo(targets peerAddrs, frames [][]byte) {
 			if f == nil || (restricted && !ztFrameForStranger(f, s.peerStatic)) {
 				continue
 			}
-			_ = sendPacket(GlobalConn, addr, s, f)
+			if repeat {
+				sendRecord(addr, s, f)
+			} else {
+				_ = sendPacket(GlobalConn, addr, s, f)
+			}
 		}
 	}
 }
@@ -901,7 +907,7 @@ func ztFrameForStranger(frame []byte, peer [32]byte) bool {
 }
 
 // gossipZT re-floods every record (periodic safety net).
-func gossipZT(targets peerAddrs) { ztFloodTo(targets, ztFrames()) }
+func gossipZT(targets peerAddrs) { ztFloodTo(targets, ztFrames(), true) }
 
 // handleZTGossip processes a 'J' frame body (after the 'J').
 func handleZTGossip(body []byte) {

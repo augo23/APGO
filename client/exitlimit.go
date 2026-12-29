@@ -145,7 +145,7 @@ func setExitNodeEnabled(on bool) error {
 			"(platform NAT rules left in place; they forward nothing while exit mode is off)")
 		return nil
 	}
-	if err := setupExitNAT(); err != nil {
+	if err := exitNATSetup(); err != nil {
 		amExit = false
 		exitNATErr = err.Error()
 		startExitNATRetry()

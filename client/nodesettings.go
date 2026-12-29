@@ -165,6 +165,11 @@ func nodeSettingsPath() string {
 	if p := os.Getenv("NODE_SETTINGS_FILE"); p != "" {
 		return p
 	}
+	// The desktop app keeps these settings in client.yaml. A second copy here
+	// would win over what the user picks in Settings.
+	if envTruthy(os.Getenv("NODE_SETTINGS_IN_CONFIG")) {
+		return ""
+	}
 	dir := filepath.Dir(nodeConfigFilePath())
 	if st, err := os.Stat(dir); err == nil && st.IsDir() {
 		return filepath.Join(dir, "node-settings.json")

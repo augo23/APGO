@@ -15,7 +15,7 @@ package main
 // be truncated. Hard links count too. They are not links to Lstat or
 // O_NOFOLLOW, but writing to one changes the other file.
 //
-// Reads go through readStateFile, which refuses a file the directory's owner
+// Reads go through readPlainStateFile, which refuses a file the directory's owner
 // could not have read themselves.
 
 import (
@@ -24,8 +24,9 @@ import (
 	"path/filepath"
 )
 
-// writeFileNoFollow is os.WriteFile that never writes through a link.
-func writeFileNoFollow(name string, data []byte, perm os.FileMode) error {
+// writePlainNoFollow is os.WriteFile that never writes through a link. State
+// files go through writeFileNoFollow (statekey.go), which encrypts first.
+func writePlainNoFollow(name string, data []byte, perm os.FileMode) error {
 	if err := removeIfLink(name); err != nil {
 		return err
 	}

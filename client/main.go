@@ -611,6 +611,19 @@ func shouldHandleConnect(kind byte, srcIP, cands string) bool {
 	return true
 }
 
+// gossipSignedRecords is the periodic refresh of everything admin-signed, plus
+// our name. Peers are only sent what they may have missed (recordsync.go).
+func gossipSignedRecords(targets peerAddrs) {
+	gossipNameAndProvisions(targets)
+	gossipRevocations(targets)
+	gossipApprovals(targets)
+	gossipNetConfig(targets)
+	gossipPolicy(targets)
+	gossipNodeConfigs(targets)
+	gossipNetShares(targets)
+	gossipZT(targets)
+}
+
 // forwardControlToward relays SOMEONE ELSE'S control frame one hop, and ONLY
 // over a direct session to the destination. It never broadcasts: that would
 // let two relays that both lack a direct route bounce the frame back and
@@ -618,7 +631,10 @@ func shouldHandleConnect(kind byte, srcIP, cands string) bool {
 // — some other relay that does will carry it.
 func forwardControlToward(overlayIP string, frame []byte) {
 	if a := ipLearning.Lookup(overlayIP); a != nil {
-		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() {
+		// Not to a phone whose session is on hold: nodes ask for a direct path
+		// over and over in the background, and each one would wake it. User
+		// traffic for it is still relayed.
+		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() && !s.held() {
 			_ = sendPacket(GlobalConn, a, s, frame)
 		}
 	}
@@ -638,11 +654,15 @@ var (
 	GlobalConn     *net.UDPConn
 )
 
-func loadConfig() (*ClientConfig, error) {
-	p := os.Getenv("CLIENT_CONFIG")
-	if p == "" {
-		p = "/config/client.yaml"
+func clientConfigPath() string {
+	if p := os.Getenv("CLIENT_CONFIG"); p != "" {
+		return p
 	}
+	return "/config/client.yaml"
+}
+
+func loadConfig() (*ClientConfig, error) {
+	p := clientConfigPath()
 	// Post-quantum is ON by default (confidentiality AND handshake auth): absent
 	// keys stay true; only an explicit `post_quantum: false` / `pq_auth: false`
 	// (or POST_QUANTUM=0 / PQ_AUTH=0) disables them. yaml.v3 only overwrites keys
@@ -650,7 +670,7 @@ func loadConfig() (*ClientConfig, error) {
 	// the handshake wire format — every node must run a build that has it (any
 	// recent build does), so keep the whole fleet on the same version.
 	cfg := ClientConfig{PostQuantum: true, PQAuth: true} // IPv6: nil = on (ipv6FromConfig)
-	if b, err := readStateFile(p); err == nil {
+	if b, err := readConfigFile(p); err == nil {
 		if err := yaml.NewDecoder(bytes.NewReader(b)).Decode(&cfg); err != nil {
 			return nil, err
 		}
@@ -4251,6 +4271,9 @@ func main() {
 	// waiting for a CPU (prio_linux.go).
 	raiseProcessPriority()
 
+	// Before the first state file is read.
+	initStateKey()
+
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatalf("load config: %v", err)
@@ -4320,10 +4343,6 @@ func main() {
 	// An admin-signed network policy (set from any admin panel) overrides the
 	// local post_quantum default, so PQ can be toggled network-wide.
 	applyPolicyFile()
-	// Restore admin-signed per-node config (DHT / relay / exit duty and their
-	// bandwidth budgets) before the transport starts, so a rebooted node keeps
-	// what an admin gave it instead of reverting until the mesh re-gossips.
-	loadNodeConfigs()
 	// Keeps an automatically-budgeted public relay at 80% of this node's
 	// estimated capacity (relayshare.go). Harmless when no relay is running.
 	startRelayShareGovernor()
@@ -4390,6 +4409,13 @@ func main() {
 	// Now that our static key is known, apply any persisted per-node PQ policy
 	// that targets this node.
 	recomputeSelfPolicy()
+	// Restore admin-signed per-node config (DHT / relay / exit duty and their
+	// bandwidth budgets) before the transport starts, so a rebooted node keeps
+	// what an admin gave it. This needs both keys: the admin key to verify the
+	// records and our own to know which one is ours. It used to run before
+	// either was loaded, so nothing was applied, and since the record was then
+	// already stored, a peer repeating it was ignored as well.
+	loadNodeConfigs()
 	// ...and settle discovery: config/env, this node's panel settings and any
 	// persisted admin-signed record (for this node or the whole network),
 	// BEFORE the first announce, so a node told to stop using public trackers
@@ -5090,7 +5116,7 @@ func main() {
 				}
 			}
 
-			for _, addr := range GlobalSessions.EstablishedAddrs() {
+			for _, addr := range floodTargets(dst) {
 				// This is a BROADCAST of real payload to every direct peer, so
 				// it is the easiest place to leak data to a pending device.
 				// Admitted peers only.
@@ -5370,13 +5396,13 @@ func main() {
 				}
 				// Noop through the normal (nonce-framed, locked) send path.
 				_ = sendPacket(GlobalConn, addr, s, keepalive)
-				if seed != nil {
+				if seed != nil && adminSeedDue(s.peerStatic, seed) {
 					_ = sendPacket(GlobalConn, addr, s, seed)
 				}
 				// The sealed admin key only goes to ADMITTED peers — never
 				// hand a pending device an offline guess at the password.
-				if sealed != nil && mayReceiveAdminSecrets(s.peerStatic) {
-					_ = sendPacket(GlobalConn, addr, s, sealed)
+				if mayReceiveAdminSecrets(s.peerStatic) {
+					sendRecord(addr, s, sealed)
 				}
 				if exitAd != nil {
 					_ = sendPacket(GlobalConn, addr, s, exitAd)
@@ -5424,15 +5450,7 @@ func main() {
 			if heavy {
 				// Periodic safety refresh of the signed records (seq-deduped on
 				// receipt); the primary delivery is on-connect + on-change.
-				refresh := refreshTargets() // sleeping phones only now and then (quietpeer.go)
-				gossipNameAndProvisions(refresh)
-				gossipRevocations(refresh)
-				gossipApprovals(refresh)
-				gossipNetConfig(refresh)
-				gossipPolicy(refresh)
-				gossipNodeConfigs(refresh)
-				gossipNetShares(refresh)
-				gossipZT(refresh)
+				gossipSignedRecords(refreshTargets())
 			}
 		}
 	}()
@@ -5492,6 +5510,8 @@ func main() {
 			log.Printf("[public-exit] public exit node NOT started: %v", err)
 		}
 	}
+	// Everything a node record can switch exists now.
+	restoreNodeConfig()
 	mu.Lock()
 	lastAnnounceTime = time.Now()
 	mu.Unlock()
@@ -5551,7 +5571,7 @@ func main() {
 
 	for {
 		wait := baseTick
-		if len(GlobalSessions.EstablishedAddrs()) == 0 {
+		if awakeSessions() == 0 {
 			wait = isolationTick
 		}
 		select {
@@ -5568,6 +5588,9 @@ func main() {
 			addrs := GlobalSessions.EstablishedAddrs()
 			log.Printf("[wake] dropping %d stale session(s) and re-announcing", len(addrs))
 			for _, addr := range addrs {
+				if GlobalSessions.GetByAddr(addr).held() {
+					continue // a sleeping phone: silent by agreement, not stale
+				}
 				GlobalSessions.Evict(addr)
 				ipLearning.ForgetAddr(addr)
 			}
@@ -5583,7 +5606,7 @@ func main() {
 				pubNow = lastPublicIP
 				mu.Unlock()
 			}
-			isolated := len(GlobalSessions.EstablishedAddrs()) == 0
+			isolated := awakeSessions() == 0
 			mu.Lock()
 			changed := pubNow != "" && pubNow != lastPublicIP
 			staleRegistration := time.Since(lastAnnounceTime) > 25*time.Minute

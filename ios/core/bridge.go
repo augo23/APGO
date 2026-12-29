@@ -67,7 +67,13 @@ type mobileConfig struct {
 	// UseRelays: reach peers through a public relay when no direct path can be
 	// punched (symmetric NAT / CGNAT). Pointer so an ABSENT field keeps the
 	// default ON — an older app build must not silently turn relaying off.
-	UseRelays *bool  `json:"use_public_relays"`
+	UseRelays *bool `json:"use_public_relays"`
+	// StayReachable: keep the sleeping phone reachable from other networks. Off
+	// by default, because it costs battery (power.go).
+	StayReachable bool   `json:"stay_reachable"`
+	// StateKey encrypts the files this core keeps (statekey.go). The app holds
+	// it in the Keychain / Keystore and passes it on every start.
+	StateKey string `json:"state_key"`
 	UDPPort   int    `json:"udp_listen_port"`
 	Cipher    string `json:"cipher"`
 	// KeepaliveSeconds tunes the NAT keepalive (0 = default 10s).
@@ -159,6 +165,11 @@ func Start(tunFD int, configJSON string) error {
 	// network). Must run BEFORE the env paths below are read by run().
 	if mc.WipeStateNonce != "" {
 		maybeWipeState(filepath.Dir(cfg.NodePrivateKey), mc.WipeStateNonce)
+	}
+
+	// Before anything reads or writes a state file.
+	if err := useStateKey(mc.StateKey, filepath.Dir(cfg.NodePrivateKey)); err != nil {
+		return err
 	}
 
 	// loadAdminPublicKey reads ADMIN_PUBLIC_KEY from the environment; set it so
@@ -331,6 +342,7 @@ func PeersJSON() string {
 	if !up || GlobalSessions == nil {
 		return "[]"
 	}
+	noteAppOpen() // only the app on screen asks (power.go)
 	b, err := json.Marshal(GlobalSessions.Snapshot())
 	if err != nil {
 		return "[]"
@@ -518,6 +530,7 @@ func toClientConfig(mc mobileConfig) *ClientConfig {
 		ExitPeer:       mc.ExitPeer,
 		UsePublicExits: mc.UsePublicExits,
 		UseRelays:      mc.UseRelays,
+		StayReachable:  mc.StayReachable,
 		NodePrivateKey: keyPathOrDefault(mc.KeyPath),
 	}
 	if cfg.OverlayCIDR == "" {

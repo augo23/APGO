@@ -213,6 +213,7 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	}
 	send := func(f []byte) {
 		if f != nil {
+			recordPushed(s.peerStatic, f) // no need to repeat it soon (recordsync.go)
 			_ = sendPacket(GlobalConn, raddr, s, f)
 		}
 	}

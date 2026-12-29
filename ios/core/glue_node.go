@@ -13,6 +13,7 @@ func e2eSelfIP() string { return myOverlayIP }
 
 // e2eDeliver hands a verified, end-to-end-decrypted packet to the OS tunnel.
 func e2eDeliver(pkt []byte) {
+	noteUse() // power.go
 	tunIF.Write(pkt)
 }
 

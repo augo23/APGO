@@ -190,6 +190,16 @@ struct ContentView: View {
                         }
                     Text("When no direct path can be punched to a peer (symmetric NAT, CGNAT), route through a volunteer relay. The relay carries ciphertext only — it holds no key. Off means such peers are simply unreachable.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("Stay reachable while asleep", isOn: Binding(
+                        get: { config.stayReachable ?? false },
+                        set: { config.stayReachable = $0 }))
+                        .onChange(of: config.stayReachable) {
+                            if isConnected || isBusy {
+                                Task { await tunnel.reconnect(config: config) }
+                            }
+                        }
+                    Text("Off saves the most battery: while this device sleeps and nothing uses the network, APGO goes silent and reconnects the moment you or an app needs it. Turn this on only if other devices must reach this one while it is locked.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
 
                 // --- Overlay address collision ---------------------------------

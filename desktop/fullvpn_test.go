@@ -45,6 +45,10 @@ func startFakeClient(t *testing.T, status int, exits string) *fakeClient {
 			_, _ = w.Write([]byte(`{"exit_node":false}`))
 			return
 		}
+		if r.URL.Path == "/api/state-key" { // a client from before statekey.go
+			http.NotFound(w, r)
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		fc.mu.Lock()
 		fc.calls = append(fc.calls, r.URL.Path+" "+string(b))

@@ -3,12 +3,20 @@ package org.apgo.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import org.apgo.overlaymobile.Overlaymobile   // gomobile-generated .aar
 import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 // OverlayVpnService runs the APGO overlay inside an Android VpnService. The app
 // starts it with a "configJSON" extra; we build the tun, hand its fd to the Go
@@ -16,6 +24,56 @@ import org.json.JSONObject
 class OverlayVpnService : VpnService() {
 
     private var tun: ParcelFileDescriptor? = null
+
+    // Tells the core when the screen goes off and on and when the phone moves to
+    // another network, so that it can go quiet (ios/core/power.go). The calls run
+    // one after the other on their own thread: going to sleep waits up to a
+    // second for the peers to confirm.
+    private var power: ExecutorService? = null
+    private val screen = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> tellCore { Overlaymobile.deviceSleep() }
+                Intent.ACTION_SCREEN_ON -> tellCore { Overlaymobile.deviceWake() }
+            }
+        }
+    }
+    private val network = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            tellCore { Overlaymobile.networkChanged() }
+        }
+    }
+
+    private fun tellCore(f: () -> Unit) {
+        try { power?.execute { try { f() } catch (_: Throwable) {} } } catch (_: Throwable) {}
+    }
+
+    private fun watchPower() {
+        if (power != null) return
+        power = Executors.newSingleThreadExecutor()
+        registerReceiver(screen, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        })
+        // Not essential: the core also looks for itself, only less often.
+        try {
+            getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
+        } catch (_: Exception) {}
+        // Always-on VPN starts this service with the screen off.
+        if (!getSystemService(PowerManager::class.java).isInteractive) {
+            tellCore { Overlaymobile.deviceSleep() }
+        }
+    }
+
+    private fun unwatchPower() {
+        val p = power ?: return
+        power = null
+        p.shutdown()
+        try { unregisterReceiver(screen) } catch (_: Exception) {}
+        try {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
+        } catch (_: Exception) {}
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -29,7 +87,7 @@ class OverlayVpnService : VpnService() {
         // last-used config so the tunnel comes back by itself instead of
         // silently dying.
         val json = intent?.getStringExtra("configJSON")
-            ?: prefs().getString(KEY_LAST_CONFIG, null)
+            ?: SecretBox.get(this, PREFS, KEY_LAST_CONFIG)
             ?: run { stopSelf(); return START_NOT_STICKY }
 
         startForeground(NOTIF_ID, buildNotification())
@@ -74,17 +132,19 @@ class OverlayVpnService : VpnService() {
         tun = pfd
 
         try {
-            Overlaymobile.start(pfd.fd.toLong(), json)
+            // The key to the core's own files goes along on every start and is
+            // not part of the config we save.
+            val withKey = cfg.put("state_key", SecretBox.stateKey(this)).toString()
+            Overlaymobile.start(pfd.fd.toLong(), withKey)
         } catch (e: Exception) {
             stopOverlay()
             return START_NOT_STICKY
         }
+        watchPower()
         // Remember the working config for always-on / sticky restarts.
-        prefs().edit().putString(KEY_LAST_CONFIG, json).apply()
+        SecretBox.put(this, PREFS, KEY_LAST_CONFIG, json)
         return START_STICKY
     }
-
-    private fun prefs() = getSharedPreferences("apgo_vpn", MODE_PRIVATE)
 
     override fun onDestroy() {
         stopOverlay()
@@ -92,6 +152,7 @@ class OverlayVpnService : VpnService() {
     }
 
     private fun stopOverlay() {
+        unwatchPower()
         try { Overlaymobile.stop() } catch (_: Throwable) {}
         try { tun?.close() } catch (_: Throwable) {}
         tun = null
@@ -118,6 +179,7 @@ class OverlayVpnService : VpnService() {
         const val ACTION_STOP = "org.apgo.app.STOP"
         private const val CHANNEL_ID = "apgo_vpn"
         private const val NOTIF_ID = 1
+        private const val PREFS = "apgo_vpn"
         private const val KEY_LAST_CONFIG = "last_config"
     }
 }

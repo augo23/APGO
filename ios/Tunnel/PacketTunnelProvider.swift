@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 import Overlaymobile   // gomobile-generated framework (from ios/core)
 
@@ -11,6 +12,11 @@ import Overlaymobile   // gomobile-generated framework (from ios/core)
 // WireGuard's iOS app uses: scan low fds for the one whose UTUN_OPT_IFNAME
 // getsockopt succeeds and whose interface name matches the packetFlow's.
 class PacketTunnelProvider: NEPacketTunnelProvider {
+
+    // Tells the core when the phone moves to another network. One after the
+    // other with sleep and wake, away from the queue iOS calls us on.
+    private let powerQueue = DispatchQueue(label: "org.apgo.power")
+    private var pathMonitor: NWPathMonitor?
 
     override func startTunnel(options: [String: NSObject]?,
                               completionHandler: @escaping (Error?) -> Void) {
@@ -51,6 +57,22 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 fail("the network key is not readable yet (Keychain status \(st)) — unlock the device")
                 return
             }
+        }
+
+        // The key the core encrypts its own files with. Never saved in the
+        // VPN profile: read here on every start.
+        switch SecretStore.stateKey() {
+        case .found(let key):
+            guard let merged = SecretStore.inject(stateKey: key, into: json) else {
+                completionHandler(NSError(domain: "APGO", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "invalid tunnel configuration"]))
+                return
+            }
+            json = merged
+        case .failed(let st):
+            completionHandler(NSError(domain: "APGO", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "the file key is not readable yet (Keychain status \(st)) — unlock the device"]))
+            return
         }
 
         // Assign the overlay IP. In full-VPN mode route EVERYTHING through the
@@ -101,28 +123,41 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             // hand any failure straight to the completion handler.
             var startErr: NSError?
             OverlaymobileStart(Int(fd), json, &startErr)
+            if startErr == nil {
+                let monitor = NWPathMonitor()
+                monitor.pathUpdateHandler = { path in
+                    if path.status == .satisfied { OverlaymobileNetworkChanged() }
+                }
+                monitor.start(queue: self.powerQueue)
+                self.pathMonitor?.cancel()
+                self.pathMonitor = monitor
+            }
             completionHandler(startErr)
         }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
+        pathMonitor?.cancel()
+        pathMonitor = nil
         OverlaymobileStop()
         completionHandler()
     }
 
-    // iOS says when the device goes to sleep and wakes up. Asleep, the core runs
-    // one short keepalive round for all peers every 25s and asks them to stay
-    // quiet in between, so the radio can power down (ios/core/power.go).
-    // Neither call blocks. completionHandler must always be called: iOS waits
-    // for it before it lets the device sleep.
+    // iOS says when the device goes to sleep and wakes up. Asleep and unused, the
+    // core asks its peers to hold their sessions and then sends nothing at all,
+    // so the radio can power down (ios/core/power.go). It waits up to a second
+    // for them to confirm. completionHandler must always be called: iOS waits for
+    // it before it lets the device sleep.
     override func sleep(completionHandler: @escaping () -> Void) {
-        OverlaymobileDeviceSleep()
-        completionHandler()
+        powerQueue.async {
+            OverlaymobileDeviceSleep()
+            completionHandler()
+        }
     }
 
     override func wake() {
-        OverlaymobileDeviceWake()
+        powerQueue.async { OverlaymobileDeviceWake() }
     }
 
     // The app asks the running extension for live data via sendProviderMessage.

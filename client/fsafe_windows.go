@@ -134,10 +134,13 @@ func openStateFileForWrite(name string, _ os.FileMode) (*os.File, error) {
 	return f, err
 }
 
-// readStateFile is os.ReadFile for a file in the state or config directory.
+// readPlainStateFile is os.ReadFile for a file in the state or config directory.
 // The client runs as SYSTEM there and the directory belongs to the user, so a
 // link is refused: it could name a file the user may not read.
-func readStateFile(name string) ([]byte, error) {
+// keepOwner does nothing here: access follows the folder's permissions.
+func keepOwner(string, os.FileInfo) {}
+
+func readPlainStateFile(name string) ([]byte, error) {
 	f, err := openVerified(name, windows.GENERIC_READ, windows.OPEN_EXISTING)
 	if err != nil {
 		return nil, err

@@ -306,8 +306,24 @@ func (r *publicRelay) connect(group [20]byte, addr *net.UDPAddr) {
 	}
 	now := time.Now()
 	var opened []*relayCircuit
+	paired := map[string]*relayCircuit{}
+	for _, c := range r.circuits {
+		if c.a.String() == addr.String() {
+			paired[c.b.String()] = c
+		} else if c.b.String() == addr.String() {
+			paired[c.a.String()] = c
+		}
+	}
 	for _, res := range list {
 		if now.After(res.expires) || res.addr.String() == addr.String() {
+			continue
+		}
+		// Members ask again every 45s, to find ones that joined since. A pair
+		// that has a circuit is told about that one again: opening another each
+		// time made both ends shake hands and sync from scratch every 45s, which
+		// a phone pays for with its battery.
+		if c := paired[res.addr.String()]; c != nil {
+			opened = append(opened, c)
 			continue
 		}
 		if len(r.circuits) >= r.maxCircuits {
@@ -341,6 +357,9 @@ func (r *publicRelay) connect(group [20]byte, addr *net.UDPAddr) {
 		// decision.
 		r.send(c.b, relayConnectOK, idb[:])
 		r.send(c.a, relayOpen, idb[:])
+		if !c.created.Equal(now) {
+			continue // told again
+		}
 		r.statCircuits.Add(1)
 		r.limits.NoteCircuit()
 	}

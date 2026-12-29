@@ -70,6 +70,9 @@ func handleTransportPacket(pkt []byte, raddr *net.UDPAddr, kp keypair, psk []byt
 		pqHealClassical(s.peerStatic, raddr, pt)
 	}
 	if bytes.HasPrefix(pt, ctlMagic) {
+		if muteWhileDormant(raddr, pt[len(ctlMagic):]) {
+			return // power.go
+		}
 		handleControl(pt[len(ctlMagic):], raddr)
 		return
 	}
@@ -144,5 +147,6 @@ func handleTransportPacket(pkt []byte, raddr *net.UDPAddr, kp keypair, psk []byt
 	if !ztIngressAllowed(s.peerStatic, pt) {
 		return
 	}
+	noteUse() // power.go
 	tunIF.Write(pt)
 }

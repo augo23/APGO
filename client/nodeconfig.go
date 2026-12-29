@@ -221,6 +221,10 @@ var (
 	nodeCfgMu       sync.Mutex
 	nodeConfigs     = map[string]SignedNodeConfig{} // key: PubKey ("" = network-wide)
 	appliedCfgEpoch int64
+
+	// nodeCfgApplyMu keeps two records (one restored at startup, one arriving
+	// from a peer at that moment) from being applied at the same time.
+	nodeCfgApplyMu sync.Mutex
 )
 
 func nodeConfigFilePath() string {
@@ -273,6 +277,12 @@ func saveNodeConfigs() {
 // otherwise a relay would silently revert to "not a relay" on every restart
 // until the mesh re-gossiped, which is the kind of gap nobody notices until the
 // relay is needed.
+//
+// Each record is verified again against the admin key trusted NOW: the desktop
+// app can switch networks, and another network's records must not apply here.
+//
+// This only stores the records. Discovery and exit mode read them when they
+// start; restoreNodeConfig applies the rest once it all exists.
 func loadNodeConfigs() {
 	data, err := readStateFile(nodeConfigFilePath())
 	if err != nil {
@@ -284,12 +294,32 @@ func loadNodeConfigs() {
 	}
 	nodeCfgMu.Lock()
 	for _, c := range list {
+		if !verifyNodeConfig(c) {
+			continue
+		}
 		if cur, ok := nodeConfigs[c.PubKey]; !ok || c.Epoch > cur.Epoch {
 			nodeConfigs[c.PubKey] = c
 		}
 	}
 	nodeCfgMu.Unlock()
-	recomputeSelfNodeConfig()
+}
+
+// restoreNodeConfig applies this node's stored record at the end of startup.
+// The relay, its bandwidth meter and the public exit are created late, and a
+// record applied before they exist changes nothing.
+func restoreNodeConfig() {
+	self := selfPubB64()
+	if self == "" {
+		return
+	}
+	nodeCfgApplyMu.Lock()
+	defer nodeCfgApplyMu.Unlock()
+	c := effectiveNodeConfig(self)
+	if c.Epoch == 0 || c.Epoch < appliedCfgEpoch {
+		return
+	}
+	appliedCfgEpoch = c.Epoch
+	applyNodeConfigLive(c, "admin, restored at startup")
 }
 
 // effectiveNodeConfig merges the network-wide record with the one targeting
@@ -449,7 +479,7 @@ func gossipNodeConfigs(targets peerAddrs) {
 			continue
 		}
 		for _, f := range frames {
-			_ = sendPacket(GlobalConn, addr, s, f)
+			sendRecord(addr, s, f)
 		}
 	}
 }
@@ -575,8 +605,10 @@ var _ = log.Printf
 func recomputeSelfNodeConfig() {
 	self := selfPubB64()
 	if self == "" {
-		return // key not loaded yet; loadNodeConfigs runs again after it is
+		return
 	}
+	nodeCfgApplyMu.Lock()
+	defer nodeCfgApplyMu.Unlock()
 	c := effectiveNodeConfig(self)
 	if c.Epoch != 0 && c.Epoch <= appliedCfgEpoch {
 		return

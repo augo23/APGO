@@ -40,12 +40,33 @@ package main
 // Older builds ignore unknown control frames: they never agree, so the asker
 // keeps the normal cadence with them.
 //
+// ON HOLD
+//
+// A round every 25s is still a radio wake-up every 25s, and on a cellular modem
+// that is a third of the full cost. It buys one thing: the phone can be reached
+// from outside while it lies there. A phone nobody is using goes further and
+// puts its sessions on hold:
+//
+//	OVLYCTL1 L 'h' <uint16 minutes>   hold: I will be silent for up to this long
+//	OVLYCTL1 L 'H' <uint16 minutes>   held
+//
+// A held session is kept as it is, with its keys, and NOTHING is sent on it
+// except a packet a user sends to the phone. The next ask, from whatever
+// address the phone then has, ends the hold (RoamData finds the session by its
+// key), so coming back costs one packet and no handshake. A phone that stays
+// away longer than it said is dropped like any silent peer. An ask on one
+// session, or a new handshake, also ends the holds on the peer's other sessions:
+// the phone is back, and a route it does not come back on is dead.
+//
+//	OVLYCTL1 L 'n' 0 0                send me your signed records (recordsync.go)
+//
 // The frame travels inside the encrypted session, so only the peer itself can
 // ask, and all it can ask for is to hear from us less.
 
 import (
 	"encoding/binary"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +76,9 @@ const (
 	quietFrame = 'L'
 	quietAsk   = 'r'
 	quietAgree = 'a'
+	quietHold  = 'h'
+	quietHeld  = 'H'
+	quietNeed  = 'n'
 
 	// Bounds on what a peer may ask for. The upper one keeps a session's
 	// liveness window, and so the time a dead one lingers, reasonable.
@@ -63,10 +87,11 @@ const (
 	// quietSlack is how long after a missed round we speak up ourselves. Short,
 	// because NAT mappings commonly expire at 30s and the ask is 25s.
 	quietSlack = 3 * time.Second
-	// quietRefreshEvery is how often a quiet peer still gets the periodic
-	// refresh of our signed records. They are pushed on connect and on change
-	// regardless; the refresh only repairs a push that was lost.
-	quietRefreshEvery = 15 * time.Minute
+	// quietRefreshEvery is how often we look whether a quiet peer still misses a
+	// signed record (recordsync.go). Only when it asks, so its radio is up anyway.
+	quietRefreshEvery = time.Minute
+	// holdMax bounds how long a peer may put a session on hold.
+	holdMax = 24 * time.Hour
 )
 
 // quietState is the per-session half of the agreement (embedded in session).
@@ -81,8 +106,13 @@ type quietState struct {
 	agreedAt atomic.Int64
 	// sentAt is when we last sent this peer a round while asleep.
 	sentAt atomic.Int64
-	// refreshedAt is when this peer last got the periodic record refresh.
+	// refreshedAt is when we last checked this peer for missing records, and
+	// neededAt when it last asked for all of them.
 	refreshedAt atomic.Int64
+	neededAt    atomic.Int64
+	// holdUntil is when the hold on this session ends (UnixNano, 0 = none).
+	// Set at both ends.
+	holdUntil atomic.Int64
 
 	timerMu sync.Mutex
 	timer   *time.Timer // speaks up when the peer misses a round
@@ -103,11 +133,24 @@ func quietCurrent(every, at int64) time.Duration {
 	return time.Duration(every)
 }
 
+// held reports whether this session is on hold: no traffic is expected on it,
+// and none may be sent except a user's own.
+func (s *session) held() bool {
+	if s == nil {
+		return false
+	}
+	u := s.quiet.holdUntil.Load()
+	return u != 0 && time.Now().UnixNano() < u
+}
+
 // quietEvery is the interval the peer asked us to keep to, or 0 if it is awake.
 // Loops that send on a schedule skip a session for which this is non-zero.
 func (s *session) quietEvery() time.Duration {
 	if s == nil {
 		return 0
+	}
+	if s.held() {
+		return holdMax
 	}
 	return quietCurrent(s.quiet.asked.Load(), s.quiet.askedAt.Load())
 }
@@ -133,8 +176,12 @@ func (s *session) beatInterval() time.Duration {
 	return d
 }
 
-// staleAfter is sessionStaleTimeout for this session.
+// staleAfter is sessionStaleTimeout for this session. A hold that has run out
+// leaves the normal limit, so a phone that never came back is dropped at once.
 func (s *session) staleAfter() time.Duration {
+	if s.held() {
+		return 2 * holdMax
+	}
 	if d := s.beatInterval(); d > gKeepaliveInterval {
 		if q := quietStale(d); q > sessionStaleTimeout {
 			return q
@@ -158,8 +205,21 @@ func handleQuietFrame(body []byte, raddr *net.UDPAddr) {
 	if s == nil || !s.Established() {
 		return
 	}
-	every := time.Duration(binary.BigEndian.Uint16(body[1:3])) * time.Second
+	arg := time.Duration(binary.BigEndian.Uint16(body[1:3]))
+	every := arg * time.Second
 	switch body[0] {
+	case quietNeed:
+		handleRecordRequest(raddr, s)
+	case quietHold:
+		if hold := arg * time.Minute; hold > 0 && hold <= holdMax {
+			s.quiet.holdUntil.Store(time.Now().Add(hold).UnixNano())
+			s.stopQuietTimer()
+			if GlobalConn != nil {
+				_ = sendPacket(GlobalConn, raddr, s, buildHoldFrame(quietHeld, hold))
+			}
+		}
+	case quietHeld:
+		quietHoldConfirmed(s, arg*time.Minute)
 	case quietAgree:
 		// Only meaningful while we are asking; a late one must not slow a
 		// session down after we woke up.
@@ -168,9 +228,14 @@ func handleQuietFrame(body []byte, raddr *net.UDPAddr) {
 			s.quiet.agreed.Store(self)
 		}
 	case quietAsk:
+		wasHeld := s.quiet.holdUntil.Swap(0) != 0
+		endOtherHolds(s)
 		if every == 0 {
-			s.quiet.asked.Store(0)
+			wasQuiet := s.quiet.asked.Swap(0) != 0
 			s.stopQuietTimer()
+			if wasHeld || wasQuiet {
+				sendRosterTo(raddr) // it missed the periodic ones
+			}
 			return
 		}
 		if every < quietMin || every > quietMax {
@@ -181,9 +246,44 @@ func handleQuietFrame(body []byte, raddr *net.UDPAddr) {
 		if GlobalConn != nil {
 			_ = sendPacket(GlobalConn, raddr, s, buildQuietFrame(quietAgree, every))
 			sendQuietBeat(raddr, s)
+			if wasHeld {
+				sendRosterTo(raddr)
+			}
+			refreshQuietPeer(raddr, s)
 		}
 		s.armQuietTimer(every + quietSlack)
 	}
+}
+
+func buildHoldFrame(op byte, hold time.Duration) []byte {
+	out := buildQuietFrame(op, 0)
+	binary.BigEndian.PutUint16(out[len(out)-2:], uint16(hold/time.Minute))
+	return out
+}
+
+// endOtherHolds ends the holds on every other session of the peer behind s.
+func endOtherHolds(s *session) {
+	if GlobalSessions == nil || s.peerStatic == ([32]byte{}) {
+		return
+	}
+	GlobalSessions.mu.RLock()
+	defer GlobalSessions.mu.RUnlock()
+	for _, o := range GlobalSessions.byAddr {
+		if o != s && o.peerStatic == s.peerStatic {
+			o.quiet.holdUntil.Store(0)
+		}
+	}
+}
+
+// refreshQuietPeer sends a quiet peer the signed records it is due, right after
+// it asked for something anyway.
+func refreshQuietPeer(raddr *net.UDPAddr, s *session) {
+	now := time.Now().UnixNano()
+	last := s.quiet.refreshedAt.Load()
+	if now-last < int64(quietRefreshEvery) || !s.quiet.refreshedAt.CompareAndSwap(last, now) {
+		return
+	}
+	recordJobs.Go(func() { gossipSignedRecords(peerAddrs{raddr}) })
 }
 
 // sendQuietBeat is what a quiet peer gets instead of the keepalive tick: the
@@ -219,7 +319,7 @@ func (s *session) armQuietTimer(d time.Duration) {
 func (s *session) quietOverdue() {
 	every := s.quietEvery()
 	addr := GlobalSessions.addrOf(s)
-	if every == 0 || addr == nil || GlobalConn == nil {
+	if every == 0 || s.held() || addr == nil || GlobalConn == nil {
 		s.stopQuietTimer()
 		return
 	}
@@ -240,45 +340,73 @@ func (t *SessionTable) addrOf(s *session) *net.UDPAddr {
 	return nil
 }
 
+// heldAt reports whether the session at addr is on hold. Its route is kept: no
+// keepalive refreshes it meanwhile.
+func (t *SessionTable) heldAt(addr *net.UDPAddr) bool {
+	return t != nil && t.GetByAddr(addr).held()
+}
+
 // peerAddrs is a list of session addresses to send to.
 type peerAddrs = []*net.UDPAddr
 
-// refreshTargets lists the peers the periodic re-flood of signed records goes
-// to: everyone, except that a quiet peer is only refreshed every
-// quietRefreshEvery. Call once per flood.
+// refreshTargets lists the peers the periodic refresh of signed records goes to:
+// everyone who is awake, over one route each. A quiet peer gets what it is due
+// when it speaks (refreshQuietPeer).
 func refreshTargets() peerAddrs {
 	if GlobalSessions == nil {
 		return nil
 	}
-	now := time.Now()
 	addrs := GlobalSessions.EstablishedAddrs()
-	out := addrs[:0]
+	out := make(peerAddrs, 0, len(addrs))
 	for _, a := range addrs {
-		s := GlobalSessions.GetByAddr(a)
-		if s == nil {
-			continue
+		if s := GlobalSessions.GetByAddr(a); s != nil && s.quietEvery() == 0 {
+			out = append(out, a)
 		}
-		if s.quietEvery() > 0 && now.Sub(time.Unix(0, s.quiet.refreshedAt.Load())) < quietRefreshEvery {
-			continue
-		}
-		s.quiet.refreshedAt.Store(now.UnixNano())
-		out = append(out, a)
 	}
-	return out
+	return oneRoutePerPeer(out)
 }
 
-// signalTargets lists the peers a relayed connect request is broadcast to.
-// Quiet peers are left out while anyone else can carry it.
+// signalTargets lists the peers a frame for a third party is broadcast to.
+// Quiet peers are left out while anyone else can carry it, held ones always.
 func signalTargets() peerAddrs {
-	addrs := GlobalSessions.EstablishedAddrs()
-	awake := make([]*net.UDPAddr, 0, len(addrs))
-	for _, a := range addrs {
-		if GlobalSessions.GetByAddr(a).quietEvery() == 0 {
+	var awake, quiet peerAddrs
+	for _, a := range GlobalSessions.EstablishedAddrs() {
+		s := GlobalSessions.GetByAddr(a)
+		switch {
+		case s.quietEvery() == 0:
 			awake = append(awake, a)
+		case !s.held():
+			quiet = append(quiet, a)
 		}
 	}
 	if len(awake) > 0 {
 		return awake
 	}
-	return addrs
+	return quiet
+}
+
+// floodTargets is signalTargets for a packet without a known route: also every
+// session of the destination itself, asleep or not. It may be the user reaching
+// for their phone.
+func floodTargets(dstIP string) peerAddrs {
+	out := signalTargets()
+	for _, a := range GlobalSessions.EstablishedAddrs() {
+		s := GlobalSessions.GetByAddr(a)
+		if s != nil && s.quietEvery() > 0 && peerOverlayIPByPub(s.peerStatic) == dstIP && !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// awakeSessions counts the established sessions that are not on hold. A node
+// left with held ones only is as alone as one with none.
+func awakeSessions() int {
+	n := 0
+	for _, a := range GlobalSessions.EstablishedAddrs() {
+		if s := GlobalSessions.GetByAddr(a); s != nil && !s.held() {
+			n++
+		}
+	}
+	return n
 }

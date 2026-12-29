@@ -99,6 +99,8 @@ func isOverlayPacket(b byte) bool {
 
 type backoffState struct {
 	failures int
+	stranger bool      // only a public tracker ever named it
+	last     time.Time // of the last failure
 	until    time.Time
 }
 
@@ -352,9 +354,23 @@ func (t *SessionTable) Evict(addr *net.UDPAddr) {
 }
 
 // RecordFailure / RecordSuccess / ShouldSkip implement a soft back-off.
-// The ceiling is deliberately low (60s, not 10min) because the hole-punch
+// The first steps are deliberately short (up to 60s) because the hole-punch
 // convergence pattern requires regular retries during the first few
 // minutes after a peer is discovered. Long back-offs kill convergence.
+//
+// BATTERY: after those minutes the address is most likely dead, and on a phone
+// every further attempt is a radio wake-up. While other peers are connected the
+// steps go on to backoffLong. They are cut short by any sign that the peer is
+// there (HeardOf), and by losing the last peer.
+var (
+	backoffSteps = []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute}
+	backoffLong  = []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour}
+)
+
+// strangerFailures is where an address known only from a public tracker starts:
+// one try, then the long steps.
+const strangerFailures = 5
+
 func (t *SessionTable) RecordFailure(addr *net.UDPAddr) {
 	key := addr.String()
 	t.mu.Lock()
@@ -365,16 +381,64 @@ func (t *SessionTable) RecordFailure(addr *net.UDPAddr) {
 		t.peerBackoff[key] = b
 	}
 	b.failures++
-	// 5s, 10s, 20s, 40s, 60s (cap). Each step doubles to keep noise low
-	// once a peer is clearly unreachable, but never grows past one minute
-	// — many internet peers come and go on tracker swarms, and we want to
-	// pick them up quickly when they reappear.
-	steps := []time.Duration{5, 10, 20, 40, 60}
-	idx := b.failures - 1
-	if idx >= len(steps) {
-		idx = len(steps) - 1
+	b.last = time.Now()
+	wait := backoffSteps[min(b.failures, len(backoffSteps))-1]
+	if long := b.failures - len(backoffSteps); long > 0 {
+		wait = backoffLong[min(long, len(backoffLong))-1]
 	}
-	b.until = time.Now().Add(steps[idx] * time.Second)
+	b.until = b.last.Add(wait)
+	if len(t.peerBackoff) > 4096 { // trackers keep naming new ones
+		for k, o := range t.peerBackoff {
+			if time.Since(o.last) > time.Hour && time.Now().After(o.until) {
+				delete(t.peerBackoff, k)
+			}
+		}
+	}
+}
+
+// NoteStranger marks an address that only a public tracker has named.
+func (t *SessionTable) NoteStranger(addr string) {
+	t.mu.Lock()
+	if t.peerBackoff[addr] == nil {
+		t.peerBackoff[addr] = &backoffState{failures: strangerFailures, stranger: true}
+	}
+	t.mu.Unlock()
+}
+
+// lift cuts the long steps, so that the next attempt is at most a minute after
+// the last one.
+func (b *backoffState) lift() {
+	b.failures = min(b.failures, len(backoffSteps))
+	if soon := b.last.Add(backoffSteps[len(backoffSteps)-1]); b.until.After(soon) {
+		b.until = soon
+	}
+}
+
+// LiftLongBackoffs gives every address that may be a peer's another chance: the
+// user is looking for their devices, or the phone is on another network.
+func (t *SessionTable) LiftLongBackoffs() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	for _, b := range t.peerBackoff {
+		if !b.stranger {
+			b.lift()
+		}
+	}
+	t.mu.Unlock()
+}
+
+// HeardOf cuts a long back-off short: the peer at addr is alive, because it, or
+// another peer on its behalf, just told us to connect.
+func (t *SessionTable) HeardOf(addr string) {
+	t.mu.Lock()
+	if b := t.peerBackoff[addr]; b != nil && b.stranger {
+		delete(t.peerBackoff, addr) // not a stranger after all: connect now
+	} else if b != nil {
+		b.lift()
+	}
+	t.mu.Unlock()
 }
 
 func (t *SessionTable) RecordSuccess(addr *net.UDPAddr) {
@@ -386,10 +450,20 @@ func (t *SessionTable) RecordSuccess(addr *net.UDPAddr) {
 func (t *SessionTable) ShouldSkip(addr *net.UDPAddr) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if b := t.peerBackoff[addr.String()]; b != nil {
-		return time.Now().Before(b.until)
+	b := t.peerBackoff[addr.String()]
+	if b == nil || !time.Now().Before(b.until) {
+		return false
 	}
-	return false
+	// Without any peer the long steps do not apply.
+	if time.Since(b.last) >= backoffSteps[len(backoffSteps)-1] {
+		for _, s := range t.byAddr {
+			if s.established {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
@@ -398,6 +472,7 @@ func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
 	key := addr.String()
 	t.byAddr[key] = s
 	kick(pqKick)
+	noteDormantSession()
 
 	// MULTI-ROUTE PEERS. Discovery is multi-path (tracker, PEX, LAN beacon),
 	// so the same peer can legitimately hold sessions at SEVERAL addresses —
@@ -432,6 +507,7 @@ func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
 			if k == key || !old.established || old.peerStatic != s.peerStatic {
 				continue
 			}
+			old.quiet.holdUntil.Store(0) // a phone that shakes hands is awake (quietpeer.go)
 			if old.addr != nil {
 				others = append(others, old.addr)
 			}
@@ -941,6 +1017,10 @@ func (t *SessionTable) deliverPacket(raddr *net.UDPAddr, typ byte, body []byte, 
 	}
 	if typ != PktMsg1 && typ != PktMsg2 && typ != PktMsg3 {
 		return true
+	}
+
+	if typ == PktMsg1 && ignoreWhileDormant(raddr) {
+		return true // power.go
 	}
 
 	t.mu.Lock()

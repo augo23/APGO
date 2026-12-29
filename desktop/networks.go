@@ -70,7 +70,7 @@ func listProfiles() []string {
 			continue
 		}
 		var c mConfig
-		if data, err := os.ReadFile(filepath.Join(networksDir(), e.Name())); err == nil {
+		if data, err := readAppFile(filepath.Join(networksDir(), e.Name())); err == nil {
 			_ = yaml.Unmarshal(data, &c)
 		}
 		name := strings.TrimSpace(c.NetworkName)
@@ -93,7 +93,7 @@ func registerCurrentProfile() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return c.NetworkName, os.WriteFile(profileFile(c.NetworkName), data, 0o600)
+	return c.NetworkName, writeAppFile(profileFile(c.NetworkName), data, 0o600)
 }
 
 // registerCurrentProfileUI registers the active config and syncs the submenu.
@@ -117,7 +117,7 @@ func registerCurrentProfileUI() {
 // snapshotted first so its latest edits are never lost, and the client is
 // bounced if it was running (it only reads client.yaml at start).
 func switchToProfile(name string) {
-	data, err := os.ReadFile(profileFile(name))
+	data, err := readAppFile(profileFile(name))
 	if err != nil {
 		notify("Couldn't load network \"" + name + "\": " + err.Error())
 		return
@@ -131,7 +131,7 @@ func switchToProfile(name string) {
 	if cur := loadConfig(); strings.TrimSpace(cur.NetworkName) != "" && cur.NetworkName != name {
 		_, _ = registerCurrentProfile()
 	}
-	if err := os.WriteFile(configPath(), data, 0o600); err != nil {
+	if err := writeAppFile(configPath(), data, 0o600); err != nil {
 		notify("Couldn't switch network: " + err.Error())
 		return
 	}

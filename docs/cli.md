@@ -117,6 +117,7 @@ Traffic relayed through another mesh node is **sealed end-to-end** for the desti
 | `RELAY_QUOTA` / `RELAY_QUOTA_DAYS` | — | Volume cap over a rolling window. |
 | `RELAY_MAX_CIRCUITS` / `RELAY_MAX_PER_IP` / `RELAY_PER_CIRCUIT_LIMIT` | — | Relay fairness limits. |
 | `RELAY_STATE_FILE` | beside the node state | Relay accounting. Derived from `NODE_SETTINGS_FILE` when unset. |
+| `APGO_STATE_KEY_FILE` | — | File with the key that encrypts this node's state (`openssl rand -base64 32`). Containers and servers only; macOS and Windows manage their own. See [encryption-at-rest.md](encryption-at-rest.md). |
 | `EXIT_NODE` | off | Make this node an **internal** exit node for its own network (needs NAT/firewall setup — see the README). |
 | `USE_EXIT` | off | Send *this* node's internet traffic out through an exit (full VPN). |
 | `EXIT_PEER` | — | Pin a specific internal exit instead of the fastest; `public` = public exits only. |

@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"net/url"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 )
@@ -175,7 +174,7 @@ func defaultDesktopTrackers() []string {
 
 // readTrackersFile loads the stored trackers.txt (one per line), or nil.
 func readTrackersFile() []string {
-	b, err := os.ReadFile(trackersPath())
+	b, err := readAppFile(trackersPath())
 	if err != nil {
 		return nil
 	}
@@ -198,7 +197,7 @@ func readTrackersFile() []string {
 // config/trackers.txt, shared by every platform's tracker editor. (Readers skip
 // blank lines, so files in either format parse fine.)
 func writeTrackersFile(list []string) error {
-	return os.WriteFile(trackersPath(), []byte(strings.Join(list, "\n\n")+"\n"), 0o600)
+	return writeAppFile(trackersPath(), []byte(strings.Join(list, "\n\n")+"\n"), 0o600)
 }
 
 // parseTrackerLines reads a tracker box: one per line, blank lines ignored,

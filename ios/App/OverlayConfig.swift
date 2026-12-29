@@ -22,6 +22,9 @@ struct OverlayConfig: Codable, Equatable {
     // Reach peers through a public relay when no direct path can be punched
     // (symmetric NAT / CGNAT). Optional: nil = the core's default, which is on.
     var usePublicRelays: Bool? = nil
+    // Keep the sleeping phone reachable from other networks, at the cost of
+    // battery (ios/core/power.go). Optional: nil = off.
+    var stayReachable: Bool? = nil
     var postQuantum: Bool = true          // hybrid post-quantum layer (ML-KEM-768), on by default
     var pqAuth: Bool = true               // quantum-resistant handshake auth (XXpsk0), on by default
     // Pin for the network admin key ("sha256:..."), taken from the join QR.
@@ -385,6 +388,7 @@ struct OverlayConfig: Codable, Equatable {
             "use_exit": useExit,
             "use_public_exits": usePublicExits ?? false,
             "use_public_relays": usePublicRelays ?? true,
+            "stay_reachable": stayReachable ?? false,
             "exit_peer": exitPeer.trimmingCharacters(in: .whitespacesAndNewlines),
             "post_quantum": postQuantum,
             "pq_auth": pqAuth,

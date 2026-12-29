@@ -6,10 +6,17 @@ import (
 	"log"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
 )
+
+// quietAnnounceEvery is how often a resting phone with peers announces itself.
+const quietAnnounceEvery = time.Hour
+
+// announcedAt is the wall-clock time of the last announce (UnixNano).
+var announcedAt atomic.Int64
 
 // applyRuntimeConfig mirrors the tail of the client's loadConfig: it sets the
 // transport cipher, compression, and fills in defaults. Mobile builds its
@@ -44,6 +51,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// network's admin trust before anything here verifies a record (adminreset.go).
 	resetAdminTrustState()
 	resetPower()
+	keepReachable.Store(cfg.StayReachable)
 	if envTruthy(os.Getenv("ZERO_TRUST")) {
 		// Set by the bridge from the profile (a zero-trust join QR).
 		ztLocalRequired.Store(true)
@@ -252,6 +260,11 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			if dst != "" && isOverlayIPRevoked(dst) {
 				continue
 			}
+			// Before the packet goes out: ends the dormant mode, if any, so that
+			// its session is ready (power.go).
+			if isUserPacket(dst) {
+				noteUse()
+			}
 			// Zero trust: remember the flow so its replies come back (ztacl.go).
 			ztNoteEgress(ip)
 
@@ -302,7 +315,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				}
 			}
 
-			for _, addr := range GlobalSessions.EstablishedAddrs() {
+			for _, addr := range floodTargets(dst) {
 				// Broadcast of real payload to every direct peer — the easiest
 				// place to leak data to a pending device. Admitted peers only.
 				if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() && admissionOK(s.peerStatic, "egress-flood") {
@@ -423,12 +436,14 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			case <-ticker.C:
 			case <-beatKick:
 			}
-			if deviceAsleep() {
-				ticker.Reset(quietRound()) // power.go
+			if next := powerStep(); next > 0 {
+				ticker.Reset(next) // resting or dormant (power.go)
 				continue
 			}
 			ticker.Reset(gKeepaliveInterval)
-			noteLocalNetwork()
+			if noteLocalNetwork() {
+				kick(wakeKick)
+			}
 			release := releases.Load() > 0
 			if release {
 				releases.Add(-1)
@@ -475,11 +490,11 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 					continue // another phone, asleep: it keeps the beat (quietpeer.go)
 				}
 				_ = sendPacket(GlobalConn, addr, s, keepalive)
-				if seed != nil {
+				if seed != nil && adminSeedDue(s.peerStatic, seed) {
 					_ = sendPacket(GlobalConn, addr, s, seed)
 				}
-				if sealed != nil && mayReceiveAdminSecrets(s.peerStatic) {
-					_ = sendPacket(GlobalConn, addr, s, sealed)
+				if mayReceiveAdminSecrets(s.peerStatic) {
+					sendRecord(addr, s, sealed)
 				}
 				if exitAd != nil {
 					_ = sendPacket(GlobalConn, addr, s, exitAd)
@@ -513,14 +528,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			// re-flood only repairs a lost push, and always-on nodes do it every
 			// minute, so the phone doing it every ten is plenty.
 			if tickN%(slowGossipEvery*10) == 1 {
-				refresh := refreshTargets() // sleeping phones only now and then (quietpeer.go)
-				gossipNameAndProvisions(refresh)
-				gossipRevocations(refresh)
-				gossipApprovals(refresh)
-				gossipNetConfig(refresh)
-				gossipPolicy(refresh)
-				gossipNodeConfigs(refresh)
-				gossipZT(refresh)
+				gossipSignedRecords(refreshTargets())
 			}
 		}
 	}()
@@ -566,6 +574,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 		}
 	}()
 
+	announcedAt.Store(time.Now().UnixNano())
 	announceAndConnect(loadTrackerList(cfg), infoHash, peerID, port, pub, kp, psk, passive)
 	announceRendezvous(activeRendezvousServers(), infoHash, peerID, pub, kp, psk)
 	mu.Lock()
@@ -593,13 +602,13 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	// often, was missing it — the "it just stops working for a while after
 	// sitting idle" symptom.
 	//
-	// The system also reports sleep and wake directly (power.go). While it says
-	// "asleep", clock jumps are the normal case and mean nothing.
+	// While the phone is resting or dormant (power.go), clock jumps are the
+	// normal case and mean nothing.
 	go func() {
 		const probe = 15 * time.Second
 		for {
 			wait := probe
-			if deviceAsleep() {
+			if deviceQuiet() {
 				wait = time.Minute
 			}
 			before := time.Now().Round(0) // .Round(0) strips monotonic → wall clock
@@ -608,7 +617,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				return
 			case <-time.After(wait):
 			}
-			if gap := time.Now().Round(0).Sub(before); wait == probe && !deviceAsleep() && gap > sessionDoubtAfter {
+			if gap := time.Now().Round(0).Sub(before); wait == probe && !deviceQuiet() && gap > sessionDoubtAfter {
 				log.Printf("[wake] resumed after ~%v suspended — checking sessions", gap.Round(time.Second))
 				kick(wakeKick)
 			}
@@ -618,13 +627,15 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	lonely := 0 // consecutive announces with no peer at all
 	for {
 		wait := baseTick
-		if len(GlobalSessions.EstablishedAddrs()) == 0 {
+		if awakeSessions() == 0 {
 			// BATTERY: 30s for the first five minutes, then every 2 minutes, and
-			// every 5 while the phone sleeps. Waking up or changing network
-			// starts over at once (wakeKick).
+			// every 10 once that went on for an hour. Using the overlay, opening
+			// the app or changing network starts over at once (wakeKick).
 			switch {
-			case deviceAsleep():
-				wait = 5 * time.Minute
+			case dormant.Load():
+				wait = baseTick
+			case lonely >= 40 && deviceQuiet():
+				wait = 10 * time.Minute
 			case lonely >= 10:
 				wait = 2 * time.Minute
 			default:
@@ -643,6 +654,9 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			udpConn.Close()
 			return nil
 		case <-wakeKick:
+			if dormant.Load() {
+				continue // asleep again since: they are tested on resume (power.go)
+			}
 			// Resume from suspend. The sessions MAY be stale (the NAT mapping
 			// expired, the peer gave up on us), so test them instead of
 			// dropping them all: with a peer that kept its side open
@@ -657,6 +671,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				}
 				continue
 			}
+			announcedAt.Store(time.Now().UnixNano())
 			// None answered: announce + reconnect NOW (known LAN peers are
 			// re-dialed by the retry loop within seconds; trackers re-learn our
 			// fresh NAT mapping).
@@ -676,13 +691,20 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			mu.Unlock()
 			continue
 		case <-time.After(wait):
+			// BATTERY: an announce is a lookup and an exchange with several
+			// servers. With peers connected and nobody using the overlay, once
+			// an hour keeps us listed. Dormant, not at all.
+			if dormant.Load() || (deviceQuiet() && awakeSessions() > 0 && since(time.Now(), announcedAt.Load()) < quietAnnounceEvery) {
+				continue
+			}
+			announcedAt.Store(time.Now().UnixNano())
 			pubNow, err := fetchPublicEndpoint(udpConn, cfg.STUNServers, 8*time.Second)
 			if err != nil {
 				mu.Lock()
 				pubNow = lastPublicIP
 				mu.Unlock()
 			}
-			isolated := len(GlobalSessions.EstablishedAddrs()) == 0
+			isolated := awakeSessions() == 0
 			if isolated {
 				lonely++
 			}
@@ -729,6 +751,18 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			mu.Unlock()
 		}
 	}
+}
+
+// gossipSignedRecords is the periodic refresh of everything admin-signed, plus
+// our name. Peers are only sent what they may have missed (recordsync.go).
+func gossipSignedRecords(targets peerAddrs) {
+	gossipNameAndProvisions(targets)
+	gossipRevocations(targets)
+	gossipApprovals(targets)
+	gossipNetConfig(targets)
+	gossipPolicy(targets)
+	gossipNodeConfigs(targets)
+	gossipZT(targets)
 }
 
 // buildKeepalive returns the keepalive payload: [0x00][our 4-byte overlay IPv4].

@@ -300,6 +300,9 @@ data class UiConfig(
     // Reach peers through a public relay when no direct path can be punched
     // (symmetric NAT / CGNAT). On by default, like the core.
     val usePublicRelays: Boolean = true,
+    // Keep the sleeping phone reachable from other networks, at the cost of
+    // battery (ios/core/power.go). Off by default.
+    val stayReachable: Boolean = false,
     val adminKeyFp: String = "",       // admin key pin from the join QR; "" = unpinned
     val zeroTrust: Boolean = false,    // zero-trust network (from the join QR)
     // Discover peers through the public BitTorrent DHT too. Off by default,
@@ -334,6 +337,7 @@ data class UiConfig(
             put("use_exit", useExit)
             put("use_public_exits", usePublicExits)
             put("use_public_relays", usePublicRelays)
+            put("stay_reachable", stayReachable)
             put("exit_peer", exitPeer.trim())
             put("post_quantum", postQuantum)
             put("pq_auth", pqAuth)
@@ -366,11 +370,11 @@ private enum class Screen { Main, Settings, Support }
 // ProfileStore persists the multi-network profile list + selection in
 // SharedPreferences, so saved networks survive relaunches and the user can
 // switch between them (mirrors the iOS app's OverlayConfig.loadAll/saveAll).
-class ProfileStore(ctx: Context) {
+class ProfileStore(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("apgo", Context.MODE_PRIVATE)
 
     fun loadAll(): MutableList<JSONObject> {
-        val raw = prefs.getString("profiles", null) ?: return mutableListOf(JSONObject())
+        val raw = SecretBox.get(ctx, "apgo", "profiles") ?: return mutableListOf(JSONObject())
         return try {
             val arr = JSONArray(raw)
             if (arr.length() == 0) mutableListOf(JSONObject())
@@ -379,7 +383,8 @@ class ProfileStore(ctx: Context) {
     }
 
     fun saveAll(list: List<JSONObject>) {
-        prefs.edit().putString("profiles", JSONArray(list).toString()).apply()
+        // Encrypted: every profile holds its network's key (SecretBox).
+        SecretBox.put(ctx, "apgo", "profiles", JSONArray(list).toString())
     }
 
     var selected: Int
@@ -414,6 +419,7 @@ class AppState {
     var trackersEdited by mutableStateOf(false)
     var usePublicExits by mutableStateOf(false)
     var usePublicRelays by mutableStateOf(true)
+    var stayReachable by mutableStateOf(false)
     var adminKeyFp by mutableStateOf("")
     var zeroTrust by mutableStateOf(false)
     var dht by mutableStateOf(false)
@@ -422,7 +428,7 @@ class AppState {
 
     fun toUiConfig() = UiConfig(network, psk, friendly, cidr, octet, useExit, exitPeer,
         rendezvous, rendezvousAuth, postQuantum, pqAuth, ipv6, cipher, trackers, trackersEdited,
-        usePublicExits, usePublicRelays, adminKeyFp, zeroTrust = zeroTrust, dht = dht,
+        usePublicExits, usePublicRelays, stayReachable, adminKeyFp, zeroTrust = zeroTrust, dht = dht,
         trackersEnabled = trackersEnabled, rendezvousEnabled = rendezvousEnabled)
 
     /// The rendezvous only counts as a way to find peers when it is on AND has
@@ -465,6 +471,7 @@ class AppState {
         put("useExit", useExit); put("exitPeer", exitPeer)
         put("usePublicExits", usePublicExits)
         put("usePublicRelays", usePublicRelays)
+        put("stayReachable", stayReachable)
         put("postQuantum", postQuantum); put("pqAuth", pqAuth); put("ipv6", ipv6)
         put("cipher", cipher)
         put("rendezvous", JSONArray(rendezvous)); put("rendezvousAuth", rendezvousAuth)
@@ -488,6 +495,7 @@ class AppState {
         exitPeer = o.optString("exitPeer")
         usePublicExits = o.optBoolean("usePublicExits", false)
         usePublicRelays = o.optBoolean("usePublicRelays", true)
+        stayReachable = o.optBoolean("stayReachable", false)
         postQuantum = o.optBoolean("postQuantum", true)
         pqAuth = o.optBoolean("pqAuth", true)
         ipv6 = o.optBoolean("ipv6", true)
@@ -817,6 +825,25 @@ fun MainScreen(
                 })
             }
             Text("The relay carries ciphertext only — it holds no key. Off means peers with no direct path are unreachable.",
+                style = MaterialTheme.typography.bodySmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Stay reachable while asleep")
+                    Text("Uses more battery",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = state.stayReachable, onCheckedChange = {
+                    state.stayReachable = it
+                    if (connected) {
+                        scope.launch {
+                            onDisconnect()
+                            delay(1500)
+                            onConnect(state.toUiConfig())
+                        }
+                    }
+                })
+            }
+            Text("Off: when the screen is off and nothing uses the network, APGO goes silent and reconnects the moment you or an app needs it. Turn this on only if other devices must reach this phone while it is locked.",
                 style = MaterialTheme.typography.bodySmall)
             // Full VPN captures ALL traffic, so until an exit is selected the
             // internet is deliberately paused (fail-closed, no leaks). Show the

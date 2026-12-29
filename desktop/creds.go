@@ -43,7 +43,7 @@ func newCreds(username, pw string) (webCreds, error) {
 }
 
 func loadCreds() (webCreds, bool) {
-	data, err := os.ReadFile(credsPath())
+	data, err := readAppFile(credsPath())
 	if err != nil {
 		return webCreds{}, false
 	}
@@ -56,11 +56,7 @@ func loadCreds() (webCreds, bool) {
 
 func saveCreds(c webCreds) error {
 	data, _ := json.MarshalIndent(c, "", "  ")
-	tmp := credsPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, credsPath())
+	return writeAppFile(credsPath(), data, 0o600)
 }
 
 // credsConfigured reports whether a login was ever saved. A file that exists

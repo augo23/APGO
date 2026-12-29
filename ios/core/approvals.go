@@ -335,7 +335,7 @@ func (s *approvalStore) save() {
 	}
 	if data, err := json.MarshalIndent(list, "", "  "); err == nil {
 		tmp := path + ".tmp"
-		if os.WriteFile(tmp, data, 0o644) == nil {
+		if writeFileNoFollow(tmp, data, 0o644) == nil {
 			_ = os.Rename(tmp, path)
 		}
 	}
@@ -345,7 +345,7 @@ func (s *approvalStore) load(path string) {
 	s.mu.Lock()
 	s.path = path
 	s.mu.Unlock()
-	data, err := os.ReadFile(path)
+	data, err := readStateFile(path)
 	if err != nil {
 		return
 	}
@@ -419,7 +419,7 @@ func gossipApprovals(targets peerAddrs) {
 			continue
 		}
 		for _, f := range frames {
-			_ = sendPacket(GlobalConn, addr, s, f)
+			sendRecord(addr, s, f)
 		}
 	}
 }

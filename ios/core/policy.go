@@ -55,7 +55,7 @@ func selfPubB64() string {
 // applyPolicyFile loads persisted policies at startup and applies whatever
 // targets this node (network-wide entries apply even before the key is loaded).
 func applyPolicyFile() {
-	data, err := os.ReadFile(policyFilePath())
+	data, err := readStateFile(policyFilePath())
 	if err != nil {
 		return
 	}
@@ -141,7 +141,7 @@ func savePolicies() {
 	policyMu.Unlock()
 	if data, err := json.MarshalIndent(list, "", "  "); err == nil {
 		tmp := policyFilePath() + ".tmp"
-		if os.WriteFile(tmp, data, 0o600) == nil {
+		if writeFileNoFollow(tmp, data, 0o600) == nil {
 			_ = os.Rename(tmp, policyFilePath())
 		}
 	}
@@ -200,7 +200,7 @@ func gossipPolicy(targets peerAddrs) {
 			continue
 		}
 		for _, f := range frames {
-			_ = sendPacket(GlobalConn, addr, s, f)
+			sendRecord(addr, s, f)
 		}
 	}
 }

@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"os"
 	"sync"
 	"time"
 )
@@ -61,7 +60,7 @@ type persistedAttempt struct {
 // loadLoginThrottle restores backoff state at startup. Best-effort: a missing
 // or unreadable file just means starting with a clean (in-memory) slate.
 func loadLoginThrottle() {
-	data, err := os.ReadFile(loginThrottlePath())
+	data, err := readAppFile(loginThrottlePath())
 	if err != nil {
 		return
 	}
@@ -96,10 +95,7 @@ func saveLoginThrottleLocked() {
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
-	if os.WriteFile(tmp, data, 0o600) == nil {
-		_ = os.Rename(tmp, p)
-	}
+	_ = writeAppFile(p, data, 0o600)
 }
 
 // clientIP extracts the source IP (host part) from RemoteAddr. The admin

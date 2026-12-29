@@ -69,8 +69,19 @@ type exitInfo struct {
 }
 
 func initExit(cfg *ClientConfig) {
-	amExit = cfg.ExitNode
-	exitWanted.Store(cfg.ExitNode)
+	// An admin-signed setting for this node outranks the local one, from the
+	// first moment. Without this the node came up as an exit, told every peer,
+	// and withdrew seconds later when a peer handed it the admin's "off".
+	want := cfg.ExitNode
+	if rec := effectiveNodeConfig(selfPubB64()); rec.ExitNode != nil && *rec.ExitNode != want {
+		want = *rec.ExitNode
+		log.Printf("[exit] this node's own setting says exit_node=%v, but the network admin set it to %v — "+
+			"the admin's setting applies (change it in an admin panel, or in the desktop app's Settings with the admin password)",
+			cfg.ExitNode, want)
+	}
+	exitLocalWant.Store(cfg.ExitNode)
+	amExit = want
+	exitWanted.Store(want)
 	exitAllowLAN = cfg.ExitAllowLAN
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("EXIT_ALLOW_LAN"))); v != "" {
 		exitAllowLAN = v == "1" || v == "true" || v == "yes" || v == "on"
@@ -81,7 +92,7 @@ func initExit(cfg *ClientConfig) {
 		overlayNet = n
 	}
 	if amExit {
-		if err := setupExitNAT(); err != nil {
+		if err := exitNATSetup(); err != nil {
 			// Do NOT keep advertising: a node that announces 'E' but cannot
 			// actually forward makes every full-VPN client that selects it
 			// lose ALL internet ("connected to no internet"). Better to be
@@ -100,6 +111,7 @@ func initExit(cfg *ClientConfig) {
 			}
 		}
 	}
+	startExitNATWatch()
 	if usingExit() {
 		if exitPin != "" {
 			log.Printf("[exit] full-VPN mode ON — routing internet traffic via pinned exit %q", exitPin)
@@ -482,7 +494,77 @@ var (
 	exitRetryMu    sync.Mutex
 	exitRetrying   bool
 	exitRetryEvery = 15 * time.Second
+
+	// exitLocalWant is what this node's own config asks for, kept so the
+	// dashboards can say when the admin's setting overrides it.
+	exitLocalWant atomic.Bool
+
+	// Replaced in tests: the real ones change the machine's firewall.
+	exitNATSetup   = setupExitNAT
+	exitNATProblem = checkExitNAT
+
+	exitWatchOnce  sync.Once
+	exitWatchEvery = 30 * time.Second
 )
+
+// startExitNATWatch keeps checking that an active exit can still forward. The
+// NAT is set up once, for the network interface in use at that moment. A laptop
+// that then moves from Ethernet to Wi-Fi, or another program that resets the
+// firewall, left a node every device could still pick and none could use.
+func startExitNATWatch() {
+	exitWatchOnce.Do(func() {
+		go func() {
+			for {
+				time.Sleep(exitWatchEvery)
+				repairExitNAT()
+			}
+		}()
+	})
+}
+
+// repairExitNAT does one check. If the NAT cannot be put back, the node stops
+// offering itself, so devices pick another exit, and keeps retrying.
+func repairExitNAT() {
+	if !amExit {
+		return
+	}
+	why := exitNATProblem()
+	if why == "" {
+		return
+	}
+	if err := exitNATSetup(); err != nil {
+		amExit = false
+		exitNATErr = err.Error()
+		withdrawExitAnnounce()
+		log.Printf("[exit] internet forwarding stopped working (%s) and could not be restored: %v — not offering this exit until it works again", why, err)
+		startExitNATRetry()
+		return
+	}
+	log.Printf("[exit] internet forwarding restored (%s)", why)
+}
+
+// exitOverrideNote explains, for the dashboards, an exit that stays off because
+// the admin's setting says so. Empty when there is nothing to explain.
+func exitOverrideNote() string {
+	if amExit || exitWanted.Load() || !exitLocalWant.Load() {
+		return ""
+	}
+	// Per-node wins over network-wide, as in effectiveNodeConfig; read here
+	// directly because the merged record does not say when it was signed.
+	rec, ok := storedNodeConfig(selfPubB64())
+	if !ok || rec.ExitNode == nil {
+		rec, _ = storedNodeConfig("")
+	}
+	if rec.ExitNode == nil || *rec.ExitNode {
+		return ""
+	}
+	when := ""
+	if rec.Ts > 0 {
+		when = " (set " + time.Unix(rec.Ts, 0).Format("January 2, 2006") + ")"
+	}
+	return "This device is set to be an internal exit node, but the network admin's setting for it says off" + when +
+		", and that one counts. To turn it on, change it with the network admin password."
+}
 
 // startExitNATRetry keeps retrying the NAT setup while exit mode is wanted but
 // not active. The usual cause is starting before the network is up (at boot or
@@ -507,7 +589,7 @@ func startExitNATRetry() {
 			if !exitWanted.Load() || amExit {
 				return
 			}
-			if err := setupExitNAT(); err != nil {
+			if err := exitNATSetup(); err != nil {
 				exitNATErr = err.Error()
 				continue
 			}

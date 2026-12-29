@@ -156,5 +156,10 @@ func gossipNetConfig(targets peerAddrs) {
 	if !ok {
 		return
 	}
-	sendToAdmitted(targets, buildNetConfigFrame(nc))
+	f := buildNetConfigFrame(nc)
+	for _, addr := range targets {
+		if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() && mayReceiveAdminSecrets(s.peerStatic) {
+			sendRecord(addr, s, f)
+		}
+	}
 }

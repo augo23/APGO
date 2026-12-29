@@ -287,7 +287,7 @@ func gossipNameAndProvisions(targets peerAddrs) {
 			_ = sendPacket(GlobalConn, addr, s, nameFrame)
 		}
 		for _, f := range frames {
-			_ = sendPacket(GlobalConn, addr, s, f)
+			sendRecord(addr, s, f)
 		}
 	}
 }

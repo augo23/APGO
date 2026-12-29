@@ -753,6 +753,7 @@ func (t *SessionTable) set(addr *net.UDPAddr, s *session) {
 			if k == key || !old.established || old.peerStatic != s.peerStatic {
 				continue
 			}
+			old.quiet.holdUntil.Store(0) // a phone that shakes hands is awake (quietpeer.go)
 			if old.addr != nil {
 				others = append(others, old.addr)
 			}

@@ -30,10 +30,9 @@ func setupExitNAT() error {
 		return fmt.Errorf("enable net.inet.ip.forwarding: %v (%s)", err, out)
 	}
 
-	// 2. Egress interface = the one carrying the system default route. Must be
-	// resolved BEFORE any full-tunnel routes could confuse the lookup (an exit
-	// normally doesn't run use_exit, but be defensive and fail clearly).
-	ifi, err := physicalDefaultInterface()
+	// 2. Egress interface = the one carrying the system default route
+	// (exitwatch_darwin.go, which also notices when it changes).
+	ifName, err := exitEgressInterface()
 	if err != nil {
 		return fmt.Errorf("find default-route interface: %v", err)
 	}
@@ -43,7 +42,7 @@ func setupExitNAT() error {
 	// macOS's pfctl (an old OpenBSD fork) does not reliably read rules from
 	// stdin, and a failed load here silently killed exit-node mode.
 	rules := fmt.Sprintf("nat on %s inet from %s to any -> (%s)\n",
-		ifi.Name, cidr, ifi.Name)
+		ifName, cidr, ifName)
 	tmp, err := os.CreateTemp("", "apgo-exit-*.conf")
 	if err != nil {
 		return fmt.Errorf("write pf rules: %v", err)
@@ -54,7 +53,7 @@ func setupExitNAT() error {
 		return fmt.Errorf("write pf rules: %v", err)
 	}
 	tmp.Close()
-	const anchor = "com.apple/250.ApgoExit"
+	const anchor = exitPFAnchor
 	// Our anchor only runs if the MAIN ruleset evaluates "com.apple/*" (the
 	// stock /etc/pf.conf does). pf can be enabled with an empty main ruleset —
 	// `pfctl -E` does not load pf.conf — and then the rule below loads, reads
@@ -89,9 +88,12 @@ func setupExitNAT() error {
 		return fmt.Errorf("pf is running without the com.apple NAT anchor in its main ruleset, so the exit NAT rule would never apply — check /etc/pf.conf contains: nat-anchor \"com.apple/*\"")
 	}
 
-	log.Printf("[exit] macOS NAT ready — masquerading %s out %s via pf", cidr, ifi.Name)
+	exitNATIf.Store(ifName)
+	log.Printf("[exit] macOS NAT ready — masquerading %s out %s via pf", cidr, ifName)
 	return nil
 }
+
+const exitPFAnchor = "com.apple/250.ApgoExit"
 
 func pfMainHasAppleNATAnchor() bool {
 	out, _ := runCmd("pfctl", "-s", "nat")

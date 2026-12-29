@@ -647,6 +647,10 @@ function rel(unix){
   if(s < 86400) return Math.floor(s/3600) + "h ago";
   return Math.floor(s/86400) + "d ago";
 }
+// A phone nobody is using goes silent to save battery. It is not lost.
+function seen(s){
+  return s.asleep ? `<span title="This phone is asleep and saves battery. It is back the moment it is used.">asleep, ${rel(s.last_seen_unix)}</span>` : rel(s.last_seen_unix);
+}
 function dur(sec){
   sec = Math.floor(sec||0);
   const d=Math.floor(sec/86400), h=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60);
@@ -963,6 +967,11 @@ async function loadInfo(){
       exSt.style.display = "";
       exSt.style.color = "#ff6b6b"; exSt.style.borderColor = "#ff6b6b";
       exSt.textContent = "⚠ Internal exit node is enabled on this device but FAILED to start (so it is not advertising a green E): " + j.exit_node_error;
+    } else if (j.exit_node_note) {
+      // Wanted here, but the admin's setting for this node says off.
+      exSt.style.display = "";
+      exSt.style.color = "#d29922"; exSt.style.borderColor = "#d29922";
+      exSt.textContent = j.exit_node_note;
     } else if (j.use_exit && j.current_exit) {
       const c = j.current_exit;
       exSt.style.display = "";
@@ -1065,7 +1074,7 @@ async function loadSessions(){
       <td class="num">${fmtRate(tr_.tx_bytes_per_sec, tr_.sampled)}</td>
       <td class="num">${tr_.sampled?fmtBytes(tr_.total_bytes):'<span class="tdim">—</span>'}</td>
       <td>${relayed?'—':rel(s.since_unix)}</td>
-      <td>${rel(s.last_seen_unix)}</td>
+      <td>${seen(s)}</td>
       <td style="text-align:right">
         <!-- No per-row buttons. Every action for a node lives in its Settings
              sheet, reached by clicking the row: one place to look, and no
@@ -1434,7 +1443,7 @@ function renderNodeModal(){
         ? '<span class="pending">pending approval</span>'
         : (s.established ? "established" : (relayed ? "relayed" : "connecting")));
   set("nodeSince", relayed ? "&mdash;" : rel(s.since_unix));
-  set("nodeSeen", rel(s.last_seen_unix));
+  set("nodeSeen", seen(s));
 
   set("nodeRxRate", fmtRate(t.rx_bytes_per_sec, t.sampled));
   set("nodeTxRate", fmtRate(t.tx_bytes_per_sec, t.sampled));
@@ -1646,7 +1655,7 @@ async function loadNetSessions(id){
       <td class="mono">${relayed?`via ${esc(s.via||"mesh")} <button type="button" class="relay-badge relay-retry" data-ip="${esc(s.overlay_ip||"")}" title="Click to retry a direct connection now">relayed &#8635;</button>`:(isOverlayAddr(s.remote)?`<span title="Reached THROUGH the mesh: this is the overlay address of the node that forwards to this peer (e.g. a Kubernetes pod published on that node&#39;s hostPort). The session is real and direct - the endpoint simply belongs to the forwarding node, not to the peer itself.">${esc(s.remote)} <span class="via-mesh">via mesh</span></span>`:esc(s.remote))}</td>
       <td><span class="pill">${esc(s.key_fp||"—")}</span></td>
       <td>${relayed?'—':rel(s.since_unix)}</td>
-      <td>${rel(s.last_seen_unix)}</td>
+      <td>${seen(s)}</td>
     </tr>`;}).join("");
 }
 

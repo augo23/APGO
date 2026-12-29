@@ -48,7 +48,7 @@ func netConfigFilePath() string {
 // applySetupFile works. The file lives in the node's protected state dir, so it
 // is trusted here the same way the base config file is.
 func applyNetConfigFile(cfg *ClientConfig) {
-	data, err := os.ReadFile(netConfigFilePath())
+	data, err := readStateFile(netConfigFilePath())
 	if err != nil {
 		return
 	}
@@ -92,7 +92,7 @@ func buildNetConfigFrame(nc SignedNetworkConfig) []byte {
 // persistedNetConfig returns the currently-applied signed config (for gossip), or
 // false if none.
 func persistedNetConfig() (SignedNetworkConfig, bool) {
-	data, err := os.ReadFile(netConfigFilePath())
+	data, err := readStateFile(netConfigFilePath())
 	if err != nil {
 		return SignedNetworkConfig{}, false
 	}
@@ -117,7 +117,7 @@ func adoptNetConfig(nc SignedNetworkConfig) {
 		return
 	}
 	tmp := netConfigFilePath() + ".tmp"
-	if os.WriteFile(tmp, data, 0o600) != nil || os.Rename(tmp, netConfigFilePath()) != nil {
+	if writeFileNoFollow(tmp, data, 0o600) != nil || os.Rename(tmp, netConfigFilePath()) != nil {
 		log.Printf("[netconfig] failed to persist rotated config")
 		return
 	}
@@ -153,5 +153,10 @@ func gossipNetConfig(targets peerAddrs) {
 	if !ok {
 		return
 	}
-	sendToAdmitted(targets, buildNetConfigFrame(nc))
+	f := buildNetConfigFrame(nc)
+	for _, addr := range targets {
+		if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() && mayReceiveAdminSecrets(s.peerStatic) {
+			sendRecord(addr, s, f)
+		}
+	}
 }

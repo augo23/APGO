@@ -200,7 +200,7 @@ func gossipPolicy(targets peerAddrs) {
 			continue
 		}
 		for _, f := range frames {
-			_ = sendPacket(GlobalConn, addr, s, f)
+			sendRecord(addr, s, f)
 		}
 	}
 }

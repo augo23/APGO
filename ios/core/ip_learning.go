@@ -32,7 +32,7 @@ func (t *IPLearning) evictLoop() {
 		t.mu.Lock()
 		now := time.Now()
 		for ip, e := range t.m {
-			if now.Sub(e.seen) > ipLearnStaleTimeout {
+			if now.Sub(e.seen) > ipLearnStaleTimeout && !GlobalSessions.heldAt(e.addr) {
 				delete(t.m, ip)
 			}
 		}

@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	rosterTTL        = 2 * time.Minute
+	rosterTTL        = 5 * time.Minute // as on the desktop
 	rosterMaxEntries = 64
 	rosterMaxName    = 64
 	// rosterMaxFrameBytes bounds the marshalled JSON so the control frame fits
@@ -252,7 +252,7 @@ func rosterLookup(ip string) (rosterView, bool) {
 	rosterMu.Lock()
 	defer rosterMu.Unlock()
 	n, ok := rosterNodes[ip]
-	if !ok || time.Since(n.Seen) > rosterTTL {
+	if !ok || time.Since(n.Seen) > rosterKeep() {
 		return rosterView{}, false
 	}
 	return n, true
@@ -265,7 +265,7 @@ func rosterSnapshot() []rosterView {
 	defer rosterMu.Unlock()
 	out := make([]rosterView, 0, len(rosterNodes))
 	for ip, n := range rosterNodes {
-		if now.Sub(n.Seen) > rosterTTL {
+		if now.Sub(n.Seen) > rosterKeep() {
 			delete(rosterNodes, ip)
 			continue
 		}

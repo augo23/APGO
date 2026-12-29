@@ -91,7 +91,7 @@ func loadAdminPublicKey() {
 	// if it matches the pinned fingerprint. A node that adopted a rogue key
 	// before a pin was configured drops it here and relearns the right one.
 	if adminPubFile != "" {
-		if data, err := readStateFile(adminPubFile); err == nil {
+		if data, err := readPlainStateFile(adminPubFile); err == nil {
 			if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data))); err == nil && adminPubValid(raw) {
 				if pin := adminKeyPinned(); pin == adminKeyPinInvalid {
 					// Refuse it but keep the file: the pin is a typo, and fixing
@@ -118,14 +118,18 @@ func loadAdminPublicKey() {
 
 // setAdminPub sets the trusted admin key, optionally persisting it to disk.
 func setAdminPub(raw []byte, persist bool) {
+	first := !adminSameKey(raw)
 	if !setAdminPubBytes(raw) {
 		return
 	}
+	if first {
+		defer requestRecords() // whatever this key signed was refused until now
+	}
 	if persist && adminPubFile != "" {
-		_ = writeFileNoFollow(adminPubFile, []byte(base64.StdEncoding.EncodeToString(raw)), 0o644) // public; the desktop app (running as the user) reads it
+		_ = writePlainNoFollow(adminPubFile, []byte(base64.StdEncoding.EncodeToString(raw)), 0o644) // public; the desktop app (running as the user) reads it
 	}
 	if persist && adminPubMirror != "" {
-		_ = writeFileNoFollow(adminPubMirror, []byte(base64.StdEncoding.EncodeToString(raw)), 0o644)
+		_ = writePlainNoFollow(adminPubMirror, []byte(base64.StdEncoding.EncodeToString(raw)), 0o644)
 	}
 }
 
@@ -441,7 +445,7 @@ func gossipRevocations(targets peerAddrs) {
 			continue
 		}
 		for _, f := range frames {
-			_ = sendPacket(GlobalConn, addr, s, f)
+			sendRecord(addr, s, f)
 		}
 	}
 }

@@ -137,6 +137,9 @@ type ClientConfig struct {
 	// This is the CLIENT half only: a phone never acts as a relay, so there
 	// is no corresponding public_relay setting here.
 	UseRelays *bool `yaml:"use_public_relays"`
+	// StayReachable keeps a sleeping phone reachable from other networks, at the
+	// cost of battery (power.go).
+	StayReachable bool `yaml:"stay_reachable"`
 	// StaticRelays are relay endpoints to use directly, skipping directory
 	// discovery. Useful when an operator runs their own relay, and as a
 	// fallback on networks where tracker traffic is filtered.
@@ -293,7 +296,8 @@ func shouldHandleConnect(kind byte, srcIP, cands string) bool {
 // — some other relay that does will carry it.
 func forwardControlToward(overlayIP string, frame []byte) {
 	if a := ipLearning.Lookup(overlayIP); a != nil {
-		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() {
+		// Not to a phone whose session is on hold (see client/main.go).
+		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() && !s.held() {
 			_ = sendPacket(GlobalConn, a, s, frame)
 		}
 	}
@@ -908,7 +912,7 @@ func startNATProbing(conn *net.UDPConn, stunServers []string, stop <-chan struct
 			case <-natKick: // the phone changed network (power.go)
 				n = 0
 			case <-ticker.C:
-				if deviceAsleep() {
+				if deviceQuiet() {
 					continue
 				}
 				// BATTERY: a probe is a DNS lookup and a STUN exchange per
@@ -1091,6 +1095,7 @@ func punchCandidates(peerOverlayIP, candidateList string, kp keypair, psk []byte
 			continue
 		}
 		addKnownPeer(c)
+		GlobalSessions.HeardOf(c)
 		go connectToPeer(c, kp, psk)
 	}
 }
@@ -1425,7 +1430,7 @@ type keypair struct{ priv, pub [32]byte }
 func loadOrCreateKey(path string) (keypair, error) {
 	var kp keypair
 	if _, err := os.Stat(path); err == nil {
-		b, err := os.ReadFile(path)
+		b, err := readStateFile(path)
 		if err != nil {
 			return kp, err
 		}
@@ -1452,7 +1457,7 @@ func loadOrCreateKey(path string) (keypair, error) {
 		if _, err := io.ReadFull(crand.Reader, kp.priv[:]); err != nil {
 			return kp, err
 		}
-		if err := os.WriteFile(path, kp.priv[:], 0600); err != nil {
+		if err := writeFileNoFollow(path, kp.priv[:], 0600); err != nil {
 			return kp, err
 		}
 		log.Printf("Generated new X25519 key at %s", path)
@@ -2090,7 +2095,7 @@ func isIPv4Packet(pkt []byte) bool {
 func loadTrackerList(cfg *ClientConfig) []string {
 	// If an admin managed the tracker list, the managed file is authoritative.
 	if mf := managedTrackerFile(); mf != "" {
-		if b, err := os.ReadFile(mf); err == nil {
+		if b, err := readStateFile(mf); err == nil {
 			out := []string{}
 			seen := map[string]bool{}
 			for _, line := range strings.Split(string(b), "\n") {
@@ -2218,9 +2223,9 @@ func holePunchRetryLoop(kp keypair, psk []byte, stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 		}
-		// Asleep: with a session up, the rest can wait until the phone wakes.
-		// With none, try every 2 minutes so it stays reachable.
-		if deviceAsleep() && (n%12 != 0 || len(GlobalSessions.EstablishedAddrs()) > 0) {
+		// Resting: with a session up, the rest can wait until the overlay is used
+		// again. With none, try every 2 minutes. Dormant: not at all.
+		if dormant.Load() || (deviceQuiet() && (n%12 != 0 || awakeSessions() > 0)) {
 			continue
 		}
 		for _, p := range knownPeerList() {
@@ -2488,10 +2493,23 @@ func announceAndConnect(trackers []string, infoHash []byte, peerID string,
 			}
 			respMu.Unlock()
 
+			// BATTERY: a public tracker returns mostly dead addresses and
+			// strangers. Each attempt is up to 27 packets over 8 seconds, and
+			// they added up to more than a hundred an hour, all day. Once we
+			// have peers, a tracker address gets a single try (NoteStranger),
+			// and none while the phone is quiet. A real new peer also reaches us
+			// through the ones we have (PEX, roster).
+			connected := awakeSessions() > 0
 			for _, p := range fresh {
 				// Remember the peer for the hole-punch retry loop AND
 				// try immediately.
 				addKnownPeer(p)
+				if connected {
+					GlobalSessions.NoteStranger(p)
+					if deviceQuiet() {
+						continue
+					}
+				}
 				go connectToPeer(p, kp, psk)
 			}
 		}()
@@ -2577,7 +2595,11 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 					continue
 				}
 			}
+			if ignoreWhileDormant(&net.UDPAddr{IP: raddr.IP, Port: peerPort}) {
+				continue // power.go
+			}
 			addKnownPeer(peerAddr)
+			GlobalSessions.HeardOf(peerAddr)
 			// The beacon repeats every 5s. Skip (and don't log) if we already
 			// have a live session to this peer — otherwise it spams the log and
 			// re-kicks a connect that just no-ops.
@@ -2614,12 +2636,21 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 		}
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		started, last := time.Now(), time.Time{}
 		for {
 			select {
 			case <-stop:
 				return
 			case <-ticker.C:
 			}
+			// BATTERY: every 5s only while someone may be waiting for a device to
+			// show up: at the start and with the app open. Otherwise once a
+			// minute, and not at all while the phone is quiet.
+			if time.Since(started) > startGrace && !appOpen(time.Now()) &&
+				(deviceQuiet() || time.Since(last) < time.Minute) {
+				continue
+			}
+			last = time.Now()
 			// Use a fresh socket per broadcast to avoid send/recv
 			// collision on the same fd.
 			bc, err := net.DialUDP("udp4", nil, broadcastAddr)
@@ -2676,26 +2707,18 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 		}
 		// Cadence: fast for the first minute (the tunnel usually starts
 		// while Wi-Fi is still settling, and the first probes race that),
-		// then every 30s — ALWAYS, even when we already have LAN peers. The
-		// old 2-minute "maintenance" relaxation made a NEW device on the same
-		// Wi-Fi (a Mac especially — this phone can't send or receive
-		// broadcast, so the unicast sweep is the ONLY way they find each
-		// other) wait up to 2 minutes to be discovered whenever the
-		// aggressive always-on nodes had already claimed the "LAN peer"
-		// slot. A /24 sweep is ≤508 tiny datagrams — negligible every 30s.
+		// then every 30s while the app is open, even when we already have LAN
+		// peers: someone may be waiting for a NEW device on the same Wi-Fi to
+		// show up, and this phone can't send or receive broadcast, so the
+		// unicast sweep is the ONLY way they find each other.
+		//
+		// BATTERY: a sweep keeps the Wi-Fi radio busy for 3 seconds, so nobody
+		// watching means every 5 minutes, and only while the overlay is in use.
+		// Opening the app and joining another network sweep at once
+		// (power.go), and the sweeps of the other nodes still find us.
 		time.Sleep(2 * time.Second)
 		sweepNo := 0
 		for {
-			// Not while the phone sleeps: a sweep keeps the Wi-Fi radio busy for
-			// about 3s. Waking up sweeps at once (power.go), and other nodes'
-			// sweeps still find us.
-			for deviceAsleep() {
-				select {
-				case <-stop:
-					return
-				case <-sweepKick:
-				}
-			}
 			sweepNo++
 			targets := sweepTargets()
 			sweep()
@@ -2712,19 +2735,31 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 					log.Printf("[local-discovery] no sweep targets — no usable IPv4 subnet found; LAN peers can only be reached via relay")
 				}
 			}
-			wait := 30 * time.Second
-			if sweepNo < 12 {
-				wait = 5 * time.Second
-			}
-			select {
-			case <-stop:
-				return
-			case <-time.After(wait):
-			case <-sweepKick: // woke up, or on another network: sweep now
+			// A quick start until the first LAN peer answers, then on demand.
+			fast := sweepNo < 4 || (sweepNo < 12 && !hasEstablishedLANPeer())
+			for done := time.Now(); ; {
+				wait := 30 * time.Second
+				if fast {
+					wait = 5 * time.Second
+				}
+				select {
+				case <-stop:
+					return
+				case <-time.After(wait):
+				case <-sweepKick: // the app was opened, or another network
+					fast = true
+				}
+				if fast || appOpen(time.Now()) || (!deviceQuiet() && time.Since(done) >= lanSweepUnwatched) {
+					break
+				}
 			}
 		}
 	}()
 }
+
+// lanSweepUnwatched is how often a phone looks for new LAN peers while the
+// overlay is in use but the app is not open.
+const lanSweepUnwatched = 5 * time.Minute
 
 // localIPv4Nets returns the IPv4 subnet of every up, non-virtual interface.
 //

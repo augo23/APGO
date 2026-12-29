@@ -268,7 +268,7 @@ func loadNodeConfigs() {
 	if p == "" {
 		return
 	}
-	data, err := os.ReadFile(p)
+	data, err := readStateFile(p)
 	if err != nil {
 		return
 	}
@@ -391,7 +391,7 @@ func gossipNodeConfigs(targets peerAddrs) {
 			continue
 		}
 		for _, f := range frames {
-			_ = sendPacket(GlobalConn, addr, s, f)
+			sendRecord(addr, s, f)
 		}
 	}
 }

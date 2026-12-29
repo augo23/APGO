@@ -48,7 +48,13 @@ func doConnect() {
 	// config we just saved above was never read by anyone. A parked client
 	// polls its config file and restarts itself once valid details appear, so
 	// wait for that handoff instead.
-	if info, ok := fetchInfo(); ok {
+	info, ok := fetchInfo()
+	if clientLocked.Load() {
+		notify(lockedHelp)
+		doSettings()
+		return
+	}
+	if ok {
 		if ns, _ := info["needs_setup"].(bool); !ns {
 			refreshStatus()
 			notify("Already connected.")
@@ -88,8 +94,8 @@ func doConnect() {
 		}
 	}
 
-	env := fmt.Sprintf("CLIENT_CONFIG=%s CONTROL_SOCKET=%s ADMIN_PUBKEY_FILE=%s PROVISIONS_FILE=%s REVOCATIONS_FILE=%s SEALED_ADMIN_KEY_FILE=%s APPROVALS_FILE=%s NETCONFIG_FILE=%s TRACKERS_FILE=%s POLICY_FILE=%s NETSHARES_FILE=%s APGO_NETWORKS_DIR=%s",
-		q(configPath()), q(controlSocket()), q(adminPubKeyPath()), q(provisionsPath()), q(revocationsPath()), q(sealedKeyPath()), q(approvalsPath()), q(netConfigPath()), q(trackersPath()), q(policyPath()), q(netSharesPath()), q(networksStateDir()))
+	env := fmt.Sprintf("CLIENT_CONFIG=%s CONTROL_SOCKET=%s ADMIN_PUBKEY_FILE=%s PROVISIONS_FILE=%s REVOCATIONS_FILE=%s SEALED_ADMIN_KEY_FILE=%s APPROVALS_FILE=%s NETCONFIG_FILE=%s TRACKERS_FILE=%s POLICY_FILE=%s NETSHARES_FILE=%s APGO_NETWORKS_DIR=%s NODE_CONFIG_FILE=%s NODE_SETTINGS_IN_CONFIG=1",
+		q(configPath()), q(controlSocket()), q(adminPubKeyPath()), q(provisionsPath()), q(revocationsPath()), q(sealedKeyPath()), q(approvalsPath()), q(netConfigPath()), q(trackersPath()), q(policyPath()), q(netSharesPath()), q(networksStateDir()), q(nodeConfigPath()))
 	if c.AdminPublicKey != "" {
 		env += " ADMIN_PUBLIC_KEY=" + q(c.AdminPublicKey)
 	}

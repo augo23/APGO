@@ -140,6 +140,9 @@ type SessionInfo struct {
 	Routes       int   `json:"routes,omitempty"`
 	SinceUnix    int64 `json:"since_unix"`     // when the session was created
 	LastSeenUnix int64 `json:"last_seen_unix"` // last inbound activity
+	// Asleep: a phone that nobody is using. It said it would be silent and is
+	// back with its next packet, so an old LastSeenUnix is normal (quietpeer.go).
+	Asleep bool `json:"asleep,omitempty"`
 
 	// Traffic is the per-peer byte accounting (peerstats.go): lifetime totals
 	// and the current smoothed rate in each direction. Present on every row
@@ -289,6 +292,7 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	}
 	send := func(f []byte) {
 		if f != nil {
+			recordPushed(s.peerStatic, f) // no need to repeat it soon (recordsync.go)
 			_ = sendPacket(GlobalConn, raddr, s, f)
 		}
 	}
@@ -423,6 +427,7 @@ func (t *SessionTable) Snapshot() []SessionInfo {
 			Established:  s.established,
 			SinceUnix:    s.createdAt.Unix(),
 			LastSeenUnix: s.lastSeen.Unix(),
+			Asleep:       s.held(),
 			Role:         "responder",
 		}
 		if s.initiator {
@@ -1200,6 +1205,10 @@ func startControlServer(socketPath string) {
 
 	mux := http.NewServeMux()
 
+	// The key this computer's files are encrypted with, for its desktop app
+	// (statekey.go). The panels do not pass this on to a browser.
+	mux.HandleFunc("/api/state-key", handleStateKeyGet)
+
 	// Retry a DIRECT connection to a relayed peer now, instead of waiting for
 	// the next periodic attempt (the admin panel's "relayed" badge calls this).
 	mux.HandleFunc("/api/retry-direct", func(w http.ResponseWriter, r *http.Request) {
@@ -1308,6 +1317,9 @@ func startControlServer(socketPath string) {
 			// failed (the node then refuses to advertise rather than
 			// black-hole clients). Dashboards surface this string.
 			"exit_node_error": exitNATErr,
+			// Non-empty when this node wants to be an exit and the admin's
+			// setting for it says no.
+			"exit_node_note": exitOverrideNote(),
 			// Public exit node: this node sharing its connection with any
 			// APGO user (public_exit), and this node allowed to USE public
 			// exits for its own full VPN (use_public_exits).

@@ -36,7 +36,7 @@ func loadDelegateKey(create bool) (sign.PrivateKey, []byte, error) {
 	if p == "" {
 		return nil, nil, errors.New("no state directory for the delegate key")
 	}
-	seed, err := os.ReadFile(p)
+	seed, err := readStateFile(p)
 	if err != nil || len(seed) != adminSig.SeedSize() {
 		if !create {
 			return nil, nil, errors.New("this device has no admin delegate key")

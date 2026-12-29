@@ -416,7 +416,7 @@ func exitSelectionLoop(stop <-chan struct{}) {
 			}
 		} else {
 			wait := 4 * time.Second
-			if deviceAsleep() {
+			if deviceQuiet() {
 				wait = time.Minute
 			}
 			select {

@@ -91,7 +91,7 @@ func networkTrustedAdminFP() string {
 }
 
 func readAdminKeyBinding() string {
-	b, err := os.ReadFile(adminKeyBindPath())
+	b, err := readAppFile(adminKeyBindPath())
 	if err != nil {
 		return ""
 	}
@@ -99,7 +99,7 @@ func readAdminKeyBinding() string {
 }
 
 func writeAdminKeyBinding(id string) error {
-	return os.WriteFile(adminKeyBindPath(), []byte(id+"\n"), 0o600)
+	return writeAppFile(adminKeyBindPath(), []byte(id+"\n"), 0o600)
 }
 
 var otherNetLog struct {

@@ -573,7 +573,7 @@ func e2eSendControl(dstIP string, frame []byte) {
 			return
 		}
 	}
-	for _, a := range GlobalSessions.EstablishedAddrs() {
+	for _, a := range floodTargets(dstIP) {
 		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() && admissionOK(s.peerStatic, "e2e-ctl") {
 			_ = sendPacket(GlobalConn, a, s, frame)
 		}

@@ -356,6 +356,7 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 		"PROVISIONS_FILE": true, "APPROVALS_FILE": true, "NODE_SETTINGS_FILE": true,
 		"SEALED_ADMIN_KEY_FILE": true, "ADMIN_PUBKEY_FILE": true, "NETSHARES_FILE": true,
 		"SETUP_FILE": true, "APGO_NETWORKS_DIR": true, "APGO_JOIN": true,
+		"NODE_CONFIG_FILE": true,
 	}
 	var env []string
 	for _, kv := range os.Environ() {
@@ -373,6 +374,9 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 		"PROVISIONS_FILE="+filepath.Join(dir, "provisions.json"),
 		"APPROVALS_FILE="+filepath.Join(dir, "approvals.json"),
 		"NODE_SETTINGS_FILE="+filepath.Join(dir, "nodesettings.json"),
+		// Its own file: the device key is the same on every network, so the
+		// main network's record for this device would apply here too.
+		"NODE_CONFIG_FILE="+filepath.Join(dir, "nodeconfig.json"),
 		"SEALED_ADMIN_KEY_FILE="+filepath.Join(dir, "sealed-admin.json"),
 		"ADMIN_PUBKEY_FILE="+filepath.Join(dir, "admin.pub"),
 		"SETUP_FILE="+filepath.Join(dir, "setup.json"),
@@ -395,7 +399,7 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 	if pub := adminPubBytes(); len(pub) > 0 {
 		p := filepath.Join(dir, "admin.pub")
 		if _, err := os.Stat(p); err != nil {
-			_ = writeFileNoFollow(p, []byte(base64.StdEncoding.EncodeToString(pub)), 0o600)
+			_ = writePlainNoFollow(p, []byte(base64.StdEncoding.EncodeToString(pub)), 0o600) // public
 		}
 	}
 	sealedMu.Lock()

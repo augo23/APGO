@@ -53,12 +53,19 @@ func fileStat(f *os.File) (syscall.Stat_t, error) {
 	return *p, nil
 }
 
-// readStateFile is os.ReadFile for a file in the state or config directory.
+// readPlainStateFile is os.ReadFile for a file in the state or config directory.
 // When root reads from a directory that belongs to somebody else, the file
 // must be one that person could have read anyway, or a file that really lives
 // there (root's own state). Symlinks stay allowed under that rule, and
 // everywhere root owns the directory: Kubernetes mounts are made of them.
-func readStateFile(name string) ([]byte, error) { return readStateFileAs(name, os.Geteuid()) }
+func readPlainStateFile(name string) ([]byte, error) { return readStateFileAs(name, os.Geteuid()) }
+
+// keepOwner gives a file root rewrote back to whoever owned it.
+func keepOwner(name string, was os.FileInfo) {
+	if st, ok := was.Sys().(*syscall.Stat_t); ok && os.Geteuid() == 0 {
+		_ = os.Lchown(name, int(st.Uid), int(st.Gid))
+	}
+}
 
 func readStateFileAs(name string, euid int) ([]byte, error) {
 	if euid != 0 {

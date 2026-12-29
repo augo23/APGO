@@ -257,7 +257,7 @@ var delegateMu sync.Mutex
 
 func loadDelegateRecord() (delegateKeyRecord, bool) {
 	var d delegateKeyRecord
-	b, err := os.ReadFile(delegateKeyFile())
+	b, err := readAppFile(delegateKeyFile())
 	if err != nil || json.Unmarshal(b, &d) != nil || d.PublicKey == "" {
 		return d, false
 	}
@@ -269,11 +269,7 @@ func saveDelegateRecord(d delegateKeyRecord) error {
 	if err != nil {
 		return err
 	}
-	tmp := delegateKeyFile() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, delegateKeyFile())
+	return writeAppFile(delegateKeyFile(), b, 0o600)
 }
 
 // createDelegateKey generates this device's delegate key. passphrase is

@@ -33,7 +33,7 @@ func loadSealedAdminKey() {
 	if sealedKeyFile == "" {
 		return
 	}
-	if data, err := os.ReadFile(sealedKeyFile); err == nil {
+	if data, err := readStateFile(sealedKeyFile); err == nil {
 		// A blob on this node's own disk was accepted before, so it needs no
 		// confirming even if the public key beside it was lost. The pin and
 		// zero trust still apply.
@@ -156,7 +156,7 @@ func storeSealedAdminKeyForce(blob []byte, persist, force bool) bool {
 	}
 	if persist && path != "" {
 		tmp := path + ".tmp"
-		if os.WriteFile(tmp, blob, 0o600) == nil {
+		if writeFileNoFollow(tmp, blob, 0o600) == nil {
 			_ = os.Rename(tmp, path)
 		}
 	}
