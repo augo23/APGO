@@ -113,6 +113,8 @@ type backoffState struct {
 	// torn down (MarkRouteLost). Until then, retries run every
 	// lostRouteRetryEvery instead of climbing to the 60s cap.
 	fastUntil time.Time
+	// phone: a phone was connected here (markPhoneGone).
+	phone bool
 	// lostKey is the static key of the peer whose session was lost here, so
 	// the retry loop can stop dialling this endpoint once that peer is
 	// reachable over another route (LostRouteCovered).
@@ -158,6 +160,23 @@ func (t *SessionTable) MarkRouteLost(addr *net.UDPAddr, peer [32]byte) {
 	b.everOK = true
 	b.fastUntil = now.Add(lostRouteFastWindow)
 	b.lostKey = peer
+	t.mu.Unlock()
+}
+
+// phoneRetryEvery is how often we call a phone that has gone silent.
+const phoneRetryEvery = 15 * time.Minute
+
+// markPhoneGone is MarkRouteLost for a phone. It has fallen asleep without a
+// word, or its tunnel was closed. Calling it every 10 seconds, as every node used
+// to, keeps the radio of a sleeping phone up for as long as we go on, and there
+// is no need to: a phone calls all of its peers when it is back.
+func (t *SessionTable) markPhoneGone(addr *net.UDPAddr, peer [32]byte) {
+	if t == nil || addr == nil {
+		return
+	}
+	now := time.Now()
+	t.mu.Lock()
+	t.peerBackoff[addr.String()] = &backoffState{phone: true, everOK: true, lostKey: peer, until: now.Add(phoneRetryEvery)}
 	t.mu.Unlock()
 }
 
@@ -426,6 +445,7 @@ func (t *SessionTable) evictStale() {
 	}
 	var lost []*net.UDPAddr
 	var lostKeys [][32]byte
+	var phones []bool
 	// One session can sit under several addresses (a multi-homed peer's
 	// uplinks, see DecryptViaPeerRoute): drop every key, but report and
 	// re-punch it once.
@@ -447,6 +467,13 @@ func (t *SessionTable) evictStale() {
 			if s.established && s.addr != nil {
 				lost = append(lost, s.addr)
 				lostKeys = append(lostKeys, s.peerStatic)
+				phone := s.quiet.phone.Load()
+				phones = append(phones, phone)
+				if phone {
+					log.Printf("[liveness] phone at %s silent for %v: asleep or disconnected, it will call when it is back",
+						addr, now.Sub(s.lastSeen).Round(time.Second))
+					continue
+				}
 				log.Printf("[liveness] session %s silent for %v — tearing down to force re-punch/relay",
 					addr, now.Sub(s.lastSeen).Round(time.Second))
 			}
@@ -461,7 +488,11 @@ func (t *SessionTable) evictStale() {
 		// the dead endpoint.
 		ipLearning.ForgetAddr(addr)
 		t.dropPeerCryptoIfNoRoute(lostKeys[i])
-		t.MarkRouteLost(addr, lostKeys[i])
+		if phones[i] {
+			t.markPhoneGone(addr, lostKeys[i])
+		} else {
+			t.MarkRouteLost(addr, lostKeys[i])
+		}
 		if cb != nil {
 			go cb(addr)
 		}
@@ -599,6 +630,9 @@ func (t *SessionTable) RecordFailure(addr *net.UDPAddr) {
 	// flat interval (see MarkRouteLost).
 	if time.Now().Before(b.fastUntil) && wait > lostRouteRetryEvery {
 		wait = lostRouteRetryEvery
+	}
+	if b.phone {
+		wait = phoneRetryEvery
 	}
 	b.until = time.Now().Add(wait)
 }

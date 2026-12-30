@@ -78,12 +78,20 @@ They apply when you connect next.`, cliConfig},
 	}
 }
 
+// cliNoNetwork is the answer when the settings name no network.
+func cliNoNetwork(c *cliRun) error {
+	if settingsLocked() { // loadConfig has said what to do
+		return errors.New("the settings cannot be read, so nothing was done")
+	}
+	return errors.New(c.noNetwork())
+}
+
 func cliConnect(c *cliRun, args []string) error {
 	if err := cliWant(args, 0, 0, "connect"); err != nil {
 		return err
 	}
-	if cfg := loadConfig(); cfg.NetworkName == "" || cfg.PSK == "" {
-		return errors.New(c.noNetwork())
+	if !canConnect() {
+		return cliNoNetwork(c)
 	}
 	doConnect() // says what happened
 	if i, ok := fetchInfo(); !ok || i["needs_setup"] == true {
@@ -268,7 +276,11 @@ func cliDesktopVPN(c *cliRun, on *bool, exit *string, public *bool) error {
 }
 
 func cliDesktopExitNode(c *cliRun, on bool) error {
-	f := settingsForm(loadConfig())
+	cfg := loadConfig()
+	if cfg.NetworkName == "" {
+		return cliNoNetwork(c)
+	}
+	f := settingsForm(cfg)
 	f.Set("exit_node", cliOnOff(on))
 	if _, running := runningExitNode(); running && canSignAdmin() && passwordNeeded(false) {
 		pw, err := c.secret("Network admin password")
@@ -305,7 +317,7 @@ var cliConfigNames = map[string]struct {
 func cliConfig(c *cliRun, args []string) error {
 	cfg := loadConfig()
 	if cfg.NetworkName == "" {
-		return errors.New(c.noNetwork())
+		return cliNoNetwork(c)
 	}
 	f := settingsForm(cfg)
 	if len(args) == 0 {
@@ -386,8 +398,8 @@ func cliAutostart(c *cliRun, args []string) error {
 			c.sayf("Connect when you log in: %s", cliOnOff(on))
 		}
 	case "boot":
-		if cfg := loadConfig(); on && (cfg.NetworkName == "" || cfg.PSK == "") {
-			return errors.New(c.noNetwork())
+		if on && !canConnect() {
+			return cliNoNetwork(c)
 		}
 		if err = setBootStart(on); err == nil {
 			c.sayf("Connect when the computer starts, before anyone logs in: %s", cliOnOff(on))
@@ -402,7 +414,7 @@ func cliProfiles(c *cliRun, args []string) error {
 	cur, all := loadConfig().NetworkName, listProfiles()
 	if len(args) == 0 {
 		if len(all) == 0 && cur == "" {
-			return errors.New(c.noNetwork())
+			return cliNoNetwork(c)
 		}
 		for _, n := range all {
 			note := ""

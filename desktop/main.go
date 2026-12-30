@@ -1,9 +1,9 @@
-// overlay-desktop is the cross-platform (macOS + Windows) APGO tray app. It
+// overlay-desktop is the APGO tray app for macOS, Windows and Linux. It
 // shows connection status and peer count, lets you enter the network config via
 // a local web form, exposes the admin panel, and connects/disconnects the
 // native client. Everything here is OS-independent; the small platform layer
 // (elevation, native dialogs, browser open, exe name) lives in
-// platform_darwin.go / platform_windows.go.
+// platform_darwin.go, platform_windows.go and platform_linux.go.
 package main
 
 import (
@@ -23,28 +23,31 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/getlantern/systray"
 	"gopkg.in/yaml.v3"
 )
 
 var (
-	mStatus     *systray.MenuItem
-	mPeers      *systray.MenuItem
-	mConnect    *systray.MenuItem
-	mDisconnect *systray.MenuItem
-	mSettings   *systray.MenuItem
-	mAdmin      *systray.MenuItem
-	mLogin      *systray.MenuItem
-	mBoot       *systray.MenuItem
-	mQuit       *systray.MenuItem
+	mStatus     *trayItem
+	mPeers      *trayItem
+	mConnect    *trayItem
+	mDisconnect *trayItem
+	mSettings   *trayItem
+	mAdmin      *trayItem
+	mLogin      *trayItem
+	mBoot       *trayItem
+	mQuit       *trayItem
 )
 
 func main() {
-	setupLogging()
-	if isCLI(os.Args) { // `apgo ...`: the command line, cli.go
-		os.Exit(runCLI(desktopCLI(), os.Args[1:]))
+	args, done := startedOtherwise(os.Args)
+	if done {
+		return
 	}
-	systray.Run(onReady, func() {})
+	setupLogging()
+	if isCLI(args) { // `apgo ...`: the command line, cli.go
+		os.Exit(runCLI(desktopCLI(), args[1:]))
+	}
+	runTray(onReady)
 }
 
 // opMu serializes the privileged connect/disconnect operations. Without it a
@@ -88,40 +91,35 @@ func safeRun(name string, fn func()) {
 func safeGo(name string, fn func()) { go safeRun(name, fn) }
 
 func onReady() {
-	systray.SetTemplateIcon(iconPNG(), iconPNG())
-	systray.SetTooltip("APGO overlay")
-
-	mStatus = systray.AddMenuItem("○ Disconnected", "")
+	mStatus = addTrayItem("○ Disconnected", "")
 	mStatus.Disable()
-	mPeers = systray.AddMenuItem("Peers: —", "")
+	mPeers = addTrayItem("Peers: —", "")
 	mPeers.Disable()
-	systray.AddSeparator()
-	mConnect = systray.AddMenuItem("Connect", "Join the overlay")
-	mDisconnect = systray.AddMenuItem("Disconnect", "Leave the overlay")
-	mSettings = systray.AddMenuItem("Settings…", "Network name, PSK, subnet, admin key")
-	mAdmin = systray.AddMenuItem("Admin panel…", "Sessions, revoke, logs")
+	addTraySeparator()
+	mConnect = addTrayItem("Connect", "Join the overlay")
+	mDisconnect = addTrayItem("Disconnect", "Leave the overlay")
+	mSettings = addTrayItem("Settings…", "Network name, PSK, subnet, admin key")
+	mAdmin = addTrayItem("Admin panel…", "Sessions, revoke, logs")
 	setupNetworksMenu() // "Networks" submenu: add / switch / save / delete profiles
-	mLogin = systray.AddMenuItemCheckbox("Start at login", "Launch APGO and connect when you log in", loginStartEnabled())
+	mLogin = addTrayCheckbox("Start at login", "Launch APGO and connect when you log in", loginStartEnabled())
 	if bootStartSupported() {
-		mBoot = systray.AddMenuItemCheckbox("Connect at system startup (no login)",
+		mBoot = addTrayCheckbox("Connect at system startup (no login)",
 			"Bring the overlay up at boot, before anyone logs in (installs a system service)", bootStartEnabled())
 	}
-	systray.AddSeparator()
-	mQuit = systray.AddMenuItem("Quit", "")
+	addTraySeparator()
+	mQuit = addTrayItem("Quit", "")
 
 	startAdminServer()
 
 	// If start-at-login is on and we have a usable config, connect automatically
 	// once the tray is up (this run was almost certainly triggered by login).
-	if loginStartEnabled() {
-		if c := loadConfig(); c.NetworkName != "" && c.PSK != "" {
-			safeGo("auto-connect", func() {
-				time.Sleep(1500 * time.Millisecond)
-				if _, ok := fetchInfo(); !ok { // not already running
-					doConnect()
-				}
-			})
-		}
+	if loginStartEnabled() && canConnect() {
+		safeGo("auto-connect", func() {
+			time.Sleep(1500 * time.Millisecond)
+			if _, ok := fetchInfo(); !ok { // not already running
+				doConnect()
+			}
+		})
 	}
 
 	safeGo("menu loop", loop)
@@ -152,7 +150,7 @@ func loop() {
 		case <-bootCh:
 			safeRun("boot-start", toggleBootStart)
 		case <-mQuit.ClickedCh:
-			systray.Quit()
+			quitTray()
 			return
 		case <-poll.C:
 			safeRun("refreshStatus", refreshStatus)
@@ -178,7 +176,7 @@ func toggleLoginStart() {
 
 // toggleBootStart installs or removes the boot-time system service that brings
 // the overlay up BEFORE any user logs in (macOS LaunchDaemon / Windows
-// scheduled task running as SYSTEM). Unlike "Start at login", this connects the
+// scheduled task running as SYSTEM / systemd service). Unlike "Start at login", this connects the
 // network at boot without a GUI session; the tray UI still only appears once
 // someone logs in, and reflects the already-live connection. Installing needs a
 // one-time admin/UAC approval.
@@ -187,11 +185,9 @@ func toggleBootStart() {
 		return
 	}
 	enable := !bootStartEnabled()
-	if enable {
-		if c := loadConfig(); c.NetworkName == "" || c.PSK == "" {
-			notify("Set a network name and PSK in Settings before enabling startup connection.")
-			return
-		}
+	if enable && !canConnect() {
+		notify("Set a network name and PSK in Settings before enabling startup connection.")
+		return
 	}
 	if err := setBootStart(enable); err != nil {
 		notify("Couldn't change startup connection: " + err.Error())
@@ -222,6 +218,38 @@ func doAddNetwork() {
 
 // --- status --------------------------------------------------------------
 
+// trayState is what the top of the menu shows.
+type trayState struct {
+	status, tip, peers string
+	connect, stop      bool // the items that can be used
+}
+
+var (
+	trayMu    sync.Mutex
+	trayShown trayState
+)
+
+// show updates the menu if anything changed: on Linux every update is a message
+// to the desktop, and this runs every two seconds.
+func (s trayState) show() {
+	trayMu.Lock()
+	defer trayMu.Unlock()
+	if s == trayShown {
+		return
+	}
+	trayShown = s
+	mStatus.SetTitle(s.status)
+	mStatus.SetTooltip(s.tip)
+	mPeers.SetTitle(s.peers)
+	for item, on := range map[*trayItem]bool{mConnect: s.connect, mDisconnect: s.stop} {
+		if on {
+			item.Enable()
+		} else {
+			item.Disable()
+		}
+	}
+}
+
 func refreshStatus() {
 	info, ok := fetchInfo()
 	if cliMode { // no menu to update
@@ -239,10 +267,7 @@ func refreshStatus() {
 		// "● Connected" for it hid the real state and disabled the Connect
 		// item, the one action that can un-park it.
 		if ns, _ := info["needs_setup"].(bool); ns {
-			mStatus.SetTitle("○ Waiting for setup")
-			mPeers.SetTitle("Peers: —")
-			mConnect.Enable()
-			mDisconnect.Enable()
+			trayState{status: "○ Waiting for setup", peers: "Peers: —", connect: true, stop: true}.show()
 			return
 		}
 		ip, _ := info["overlay_ip"].(string)
@@ -254,30 +279,23 @@ func refreshStatus() {
 		if ip != "" {
 			label += "  " + ip
 		}
-		mStatus.SetTitle(label)
-		mPeers.SetTitle(fmt.Sprintf("Peers: %d", sess))
-		mConnect.Disable()
-		mDisconnect.Enable()
-	} else {
-		// "Disconnected" is a guess: it only means WE could not reach the
-		// client. Say which, so the case where the client is fine and the app
-		// is locked out (root-owned ~/.apgo) is not mistaken for an outage.
-		d := controlSocketDiagnosis()
-		if clientLocked.Load() {
-			d = lockedHelp
-			mStatus.SetTitle("⚠ Locked: open Settings")
-		} else if strings.Contains(d, "permission denied") || strings.Contains(d, "owned by root") {
-			mStatus.SetTitle("⚠ Cannot reach client (permissions)")
-		} else if strings.Contains(d, "did not answer") {
-			mStatus.SetTitle("⚠ Client not responding")
-		} else {
-			mStatus.SetTitle("○ Disconnected")
-		}
-		mStatus.SetTooltip(d)
-		mPeers.SetTitle("Peers: —")
-		mConnect.Enable()
-		mDisconnect.Enable() // allow a forced stop even when we cannot query
+		trayState{status: label, peers: fmt.Sprintf("Peers: %d", sess), stop: true}.show()
+		return
 	}
+	// "Disconnected" is a guess: it only means WE could not reach the
+	// client. Say which, so the case where the client is fine and the app
+	// is locked out (root-owned ~/.apgo) is not mistaken for an outage.
+	s := trayState{status: "○ Disconnected", tip: controlSocketDiagnosis(), peers: "Peers: —",
+		connect: true, stop: true} // allow a forced stop even when we cannot query
+	switch {
+	case clientLocked.Load():
+		s.tip, s.status = lockedHelp(), "⚠ Locked: open Settings"
+	case strings.Contains(s.tip, "permission denied"), strings.Contains(s.tip, "owned by root"):
+		s.status = "⚠ Cannot reach client (permissions)"
+	case strings.Contains(s.tip, "did not answer"):
+		s.status = "⚠ Client not responding"
+	}
+	s.show()
 }
 
 // controlSocketDiagnosis explains, in one sentence, why the app cannot talk to
@@ -388,9 +406,9 @@ func fetchInfoOnce() (map[string]any, bool) {
 	return m, true
 }
 
-// doConnect / doDisconnect, notify, promptPassword, openBrowser and the
-// clientExeName constant are platform-specific — see platform_darwin.go /
-// platform_windows.go.
+// doConnect / doDisconnect, notify, openBrowser and the
+// clientExeName constant are platform-specific — see platform_darwin.go,
+// platform_windows.go and platform_linux.go.
 
 // --- settings ------------------------------------------------------------
 
@@ -610,7 +628,7 @@ func loadConfig() mConfig {
 		_ = yaml.Unmarshal(data, &c)
 	} else if errors.Is(err, errSealed) {
 		log.Printf("[seal] %v", err)
-		sealedNotice.Do(func() { notify(lockedHelp) })
+		sealedNotice.Do(func() { notify(lockedHelp()) })
 	}
 	return c
 }
@@ -719,6 +737,9 @@ func lastClientError() string {
 		case strings.Contains(l, "address already in use"):
 			return "UDP port already in use — another APGO client is still running. " +
 				"Use Disconnect first, or reboot if it persists."
+		case runtime.GOOS == "linux" && strings.Contains(l, "create TUN"):
+			return "could not create the network interface. If the system was just updated, restart the computer. " +
+				"The reason: " + l
 		case strings.Contains(l, "create TUN"), strings.Contains(l, "operation not permitted"):
 			return "could not create the network interface (needs administrator rights). " +
 				"Approve the password prompt, or reinstall to restore the helper."

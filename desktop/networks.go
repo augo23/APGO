@@ -1,6 +1,6 @@
 package main
 
-// networks.go — multi-network profiles for the tray app (macOS + Windows).
+// networks.go — multi-network profiles for the tray app.
 //
 // Each saved network is a full snapshot of client.yaml stored in
 // ~/.apgo/networks/<name>.yaml. client.yaml stays the ACTIVE config (what the
@@ -26,17 +26,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/getlantern/systray"
 	"gopkg.in/yaml.v3"
 )
 
 var (
 	netMu      sync.Mutex
-	netItems   map[string]*systray.MenuItem // network name -> submenu item
-	mNetworks  *systray.MenuItem
-	mNetAdd    *systray.MenuItem
-	mNetSave   *systray.MenuItem
-	mNetDelete *systray.MenuItem
+	netItems   map[string]*trayItem // network name -> submenu item
+	mNetworks  *trayItem
+	mNetAdd    *trayItem
+	mNetSave   *trayItem
+	mNetDelete *trayItem
 )
 
 func networksDir() string {
@@ -170,12 +169,12 @@ func deleteCurrentProfile() {
 // setupNetworksMenu builds the "Networks" tray submenu. Call from onReady, in
 // menu order (after Settings/Admin, before Start-at-login).
 func setupNetworksMenu() {
-	mNetworks = systray.AddMenuItem("Networks", "Switch between saved networks")
+	mNetworks = addTrayItem("Networks", "Switch between saved networks")
 	mNetAdd = mNetworks.AddSubMenuItem("Add a new network…",
 		"Enter a brand-new network's name and PSK, then switch to it")
 	mNetworks.AddSubMenuItem("— Switch to —", "").Disable()
 	netMu.Lock()
-	netItems = map[string]*systray.MenuItem{}
+	netItems = map[string]*trayItem{}
 	netMu.Unlock()
 	for _, name := range listProfiles() {
 		addNetworkItem(name)

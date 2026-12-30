@@ -220,6 +220,7 @@ func (c *relayClientState) send(relay *net.UDPAddr, sub byte, body []byte) {
 	buf := make([]byte, 0, 2+len(body))
 	buf = append(buf, PktRelay, sub)
 	buf = append(buf, body...)
+	noteRadio(true, len(buf))
 	_, _ = c.conn.WriteToUDP(buf, relay)
 }
 
@@ -443,6 +444,7 @@ func (c *relayClientState) WriteVia(addr *net.UDPAddr, frame []byte) bool {
 	binary.BigEndian.PutUint32(idb[:], cc.id)
 	out = append(out, idb[:]...)
 	out = append(out, frame...)
+	noteRadio(true, len(out))
 	if _, err := c.conn.WriteToUDP(out, cc.relay); err != nil {
 		return true // ours, but the write failed; do not fall back to a raw send
 	}
@@ -550,6 +552,7 @@ func (c *relayClientState) loop() {
 	for {
 		select {
 		case <-resT.C:
+			pauseWhileDormant(nil)
 			if gRelayClient != c {
 				return // replaced by a restart
 			}
@@ -646,6 +649,7 @@ func overlayWriteTo(conn *net.UDPConn, frame []byte, addr *net.UDPAddr) (int, er
 		// Reporting success would hide a torn-down circuit as silent loss.
 		return 0, net.ErrClosed
 	}
+	noteRadio(true, len(frame))
 	return conn.WriteToUDP(frame, addr)
 }
 

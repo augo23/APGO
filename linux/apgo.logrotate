@@ -1,0 +1,9 @@
+/var/log/apgo/client.log {
+	weekly
+	maxsize 10M
+	rotate 3
+	compress
+	copytruncate
+	missingok
+	notifempty
+}

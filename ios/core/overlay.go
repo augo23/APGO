@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/flynn/noise"
-	"github.com/pierrec/lz4/v4"
 	"golang.org/x/crypto/curve25519"
 	"gopkg.in/yaml.v3"
 )
@@ -137,7 +136,7 @@ type ClientConfig struct {
 	// This is the CLIENT half only: a phone never acts as a relay, so there
 	// is no corresponding public_relay setting here.
 	UseRelays *bool `yaml:"use_public_relays"`
-	// StayReachable keeps a sleeping phone reachable from other networks, at the
+	// StayReachable keeps an unused phone reachable from other networks, at the
 	// cost of battery (power.go).
 	StayReachable bool `yaml:"stay_reachable"`
 	// StaticRelays are relay endpoints to use directly, skipping directory
@@ -907,6 +906,7 @@ func startNATProbing(conn *net.UDPConn, stunServers []string, stop <-chan struct
 		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
 		for n := 1; ; n++ {
+			pauseWhileDormant(stop)
 			select {
 			case <-stop:
 				return
@@ -1524,12 +1524,6 @@ var (
 	// allocates nothing per packet. A buffer returns to the pool as soon as
 	// WriteToUDP has copied it into the kernel (which it does synchronously).
 	framePool = sync.Pool{New: func() any { b := make([]byte, maxFrameSize); return &b }}
-
-	// lz4WriterPool / lz4ReaderPool recycle the LZ4 codecs (each carries
-	// sizable internal block buffers) so enabling compression doesn't allocate
-	// a fresh encoder/decoder per packet.
-	lz4WriterPool = sync.Pool{New: func() any { return lz4.NewWriter(nil) }}
-	lz4ReaderPool = sync.Pool{New: func() any { return lz4.NewReader(nil) }}
 )
 
 // compressPool backs the compressor's output, which used to be a fresh
@@ -1537,14 +1531,6 @@ var (
 // (sendPacket returns it once the datagram is written): it never aliases the
 // receive buffer, unlike the receive-side changes reverted on 2026-08-10.
 var compressPool = sync.Pool{New: func() any { b := make([]byte, maxFrameSize); return &b }}
-
-// sliceWriter is an io.Writer that appends into a caller-owned buffer, so the
-// compressor can write into a POOLED slice.
-type sliceWriter struct{ b []byte }
-
-func (w *sliceWriter) Write(p []byte) (int, error) { w.b = append(w.b, p...); return len(p), nil }
-
-var sliceWriterPool = sync.Pool{New: func() any { return new(sliceWriter) }}
 
 // compressSkip counts consecutive packets whose compression was not worth
 // keeping. BATTERY: LZ4 cannot shrink already-compressed bytes, and a phone's
@@ -1597,35 +1583,18 @@ func compressAndFrameTo(dst, data []byte) ([]byte, error) {
 		return nil, errCompressBackedOff
 	}
 
-	w := sliceWriterPool.Get().(*sliceWriter)
-	defer sliceWriterPool.Put(w)
-	w.b = append(dst[:0], compressedTag[:]...)
-
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
-	w.b = append(w.b, lenBuf[:]...)
-
-	// Recycle the encoder; Reset re-points it at w without allocating.
-	lw := lz4WriterPool.Get().(*lz4.Writer)
-	lw.Reset(w)
-	_, err := lw.Write(data)
-	if err == nil {
-		err = lw.Close()
+	if need := 8 + len(data); cap(dst) < need {
+		dst = make([]byte, 0, need)
 	}
-	lz4WriterPool.Put(lw)
-	if err != nil {
-		compressSkip.Add(1)
-		return nil, fmt.Errorf("lz4 compress: %w", err)
-	}
-
-	result := w.b
-	w.b = nil
-	if len(result) >= len(data) {
+	dst = append(dst[:0], compressedTag[:]...)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(data)))
+	out, err := lz4AppendFrame(dst, data)
+	if err != nil || len(out) >= len(data) {
 		compressSkip.Add(1)
 		return nil, errCompressNoGain
 	}
 	compressSkip.Store(0)
-	return result, nil
+	return out, nil
 }
 
 func decompressAndUnframe(data []byte) ([]byte, error) {
@@ -1637,27 +1606,14 @@ func decompressAndUnframe(data []byte) ([]byte, error) {
 	}
 
 	originalLen := binary.BigEndian.Uint32(data[4:8])
-	if originalLen == 0 {
-		return nil, errors.New("compressed frame: zero original length")
+	if originalLen == 0 || originalLen > maxFrameSize {
+		return nil, fmt.Errorf("compressed frame: impossible original length %d", originalLen)
 	}
-
-	var buf bytes.Buffer
-	buf.Grow(int(originalLen))
-	// Recycle the decoder; Reset re-points it at the new source without
-	// allocating a fresh decoder (and its internal block buffers) per packet.
-	reader := lz4ReaderPool.Get().(*lz4.Reader)
-	reader.Reset(bytes.NewReader(data[8:]))
-	actualLen, err := io.Copy(&buf, reader)
-	reader.Reset(nil)
-	lz4ReaderPool.Put(reader)
+	out, err := lz4ReadFrame(data[8:], int(originalLen))
 	if err != nil {
 		return nil, fmt.Errorf("lz4 decode: %w", err)
 	}
-	if uint32(actualLen) != originalLen {
-		return nil, fmt.Errorf("lz4 decode: length mismatch (got %d, want %d)", actualLen, originalLen)
-	}
-
-	return buf.Bytes(), nil
+	return out, nil
 }
 
 // sendPacket frames a plaintext payload as
@@ -1676,17 +1632,19 @@ func sendPacket(conn *net.UDPConn, addr *net.UDPAddr, s *session, payload []byte
 	// Post-quantum: once the ML-KEM layer is up for this peer, wrap EVERY frame
 	// (data, relayed/exit packets, and admin-key control frames) — except the PQ
 	// negotiation frames themselves. pqWrap is a no-op until the layer is ready.
+	sealed := false
 	if pqEnabled && s != nil && !isPQNegotiation(payload) {
 		// Pooled output buffer (pq.go pqWrapTo); returned when this
 		// function has written the datagram.
 		pqb := pqWrapPool.Get().(*[]byte)
 		defer pqWrapPool.Put(pqb)
 		if w, ok := pqWrapTo((*pqb)[:0], s.peerStatic, payload); ok {
-			payload = w
+			payload, sealed = w, true
 		}
 	}
 	toEncrypt := payload
-	if compressionCfg.Enabled {
+	// What the post-quantum layer has sealed looks random: nothing to gain.
+	if compressionCfg.Enabled && !sealed {
 		cb := compressPool.Get().(*[]byte)
 		defer compressPool.Put(cb)
 		if compressed, err := compressAndFrameTo((*cb)[:0], payload); err == nil {
@@ -2233,6 +2191,7 @@ func holePunchRetryLoop(kp keypair, psk []byte, stop <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for n := 0; ; n++ {
+		pauseWhileDormant(stop)
 		select {
 		case <-stop:
 			return
@@ -2549,7 +2508,7 @@ func localDiscoveryPort(infoHash []byte) int {
 	return 40000 + (int(infoHash[0])<<8|int(infoHash[1]))%10000
 }
 
-// startLocalDiscovery broadcasts this node's presence on the LAN every 5s and
+// startLocalDiscovery broadcasts this node's presence on the LAN and
 // connects to any overlay peer it hears from. This solves the NAT hairpin
 // problem when two nodes share the same public IP — they find each other via
 // their private LAN addresses instead of going through the router.
@@ -2564,23 +2523,23 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 	beacon := fmt.Sprintf("OVLY1:%s:%d\n", infoHashHex, udpPort)
 
 	// Listen for beacons from peers on the same LAN.
-	listenAddr := &net.UDPAddr{IP: net.IPv4zero, Port: discPort}
-	ln, err := net.ListenUDP("udp4", listenAddr)
-	if err != nil {
-		log.Printf("[local-discovery] listen on :%d failed: %v (LAN discovery disabled)", discPort, err)
-		return
-	}
-	log.Printf("[local-discovery] listening on :%d (infohash %s)", discPort, infoHashHex[:8])
-	// Release the port with the tunnel. The process can outlive it (Android,
+	//
+	// The port is released with the tunnel. The process can outlive it (Android,
 	// a network switch on iOS), and a listener left behind made LAN discovery
 	// fail on the next connect, with the old one still sweeping.
-	go func() {
-		<-stop
-		ln.Close()
-	}()
-
-	// Receiver goroutine.
-	go func() {
+	//
+	// BATTERY: it is also released while the phone is dormant. Other nodes on the
+	// Wi-Fi keep looking for new devices, and every beacon that finds a listener
+	// wakes the phone up.
+	listenAddr := &net.UDPAddr{IP: net.IPv4zero, Port: discPort}
+	var sock atomic.Pointer[net.UDPConn] // nil while dormant
+	send := func(ip net.IP) {
+		if ln := sock.Load(); ln != nil {
+			noteRadio(true, len(beacon))
+			_, _ = ln.WriteToUDP([]byte(beacon), &net.UDPAddr{IP: ip, Port: discPort})
+		}
+	}
+	receive := func(ln *net.UDPConn) {
 		buf := make([]byte, 256)
 		// Per-sender reply damping (receiver is single-threaded — plain map).
 		lastReply := map[string]time.Time{}
@@ -2589,6 +2548,7 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 			if err != nil {
 				return
 			}
+			noteRadio(false, n)
 			line := strings.TrimSpace(string(buf[:n]))
 			// Format: OVLY1:<infohash>:<port>
 			parts := strings.Split(line, ":")
@@ -2624,7 +2584,7 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 			}
 			addKnownPeer(peerAddr)
 			GlobalSessions.HeardOf(peerAddr)
-			// The beacon repeats every 5s. Skip (and don't log) if we already
+			// The beacon repeats. Skip (and don't log) if we already
 			// have a live session to this peer — otherwise it spams the log and
 			// re-kicks a connect that just no-ops.
 			if ua, err := net.ResolveUDPAddr("udp", peerAddr); err == nil {
@@ -2638,14 +2598,63 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 			// whose own probes were lost by the AP.
 			if t, ok := lastReply[raddr.IP.String()]; !ok || time.Since(t) > 5*time.Second {
 				lastReply[raddr.IP.String()] = time.Now()
-				_, _ = ln.WriteToUDP([]byte(beacon), &net.UDPAddr{IP: raddr.IP, Port: discPort})
+				send(raddr.IP)
 			}
 			log.Printf("[local-discovery] found LAN peer %s", peerAddr)
 			go connectToPeer(peerAddr, kp, psk)
 		}
+	}
+	ready := make(chan struct{}) // the first attempt to listen is over
+	go func() {
+		first := sync.OnceFunc(func() { close(ready) })
+		defer first()
+		said := false
+		for {
+			pauseWhileDormant(stop)
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ln, err := net.ListenUDP("udp4", listenAddr)
+			if err != nil {
+				if !said {
+					log.Printf("[local-discovery] listen on :%d failed: %v (trying again every minute)", discPort, err)
+				}
+				said = true
+				first()
+				select {
+				case <-stop:
+					return
+				case <-time.After(time.Minute):
+				}
+				continue
+			}
+			if !said {
+				log.Printf("[local-discovery] listening on :%d (infohash %s)", discPort, infoHashHex[:8])
+			}
+			said = true
+			sock.Store(ln)
+			first()
+			done := make(chan struct{})
+			go func() { receive(ln); close(done) }()
+			select {
+			case <-stop:
+			case <-dormantC():
+			case <-done: // the system took the socket away
+			}
+			sock.Store(nil)
+			ln.Close()
+			<-done
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Millisecond): // never spin on a broken socket
+			}
+		}
 	}()
 
-	// Broadcaster goroutine — send to 255.255.255.255 every 5s.
+	// Broadcaster goroutine — send to 255.255.255.255.
 	go func() {
 		// iOS refuses UDP broadcast without Apple's restricted multicast
 		// entitlement, which this app does not have (see the unicast sweep
@@ -2662,6 +2671,7 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 		defer ticker.Stop()
 		started, last := time.Now(), time.Time{}
 		for {
+			pauseWhileDormant(stop)
 			select {
 			case <-stop:
 				return
@@ -2722,24 +2732,30 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 				return
 			}
 			for pass := 0; pass < 2; pass++ {
-				for _, dst := range targets {
-					_, _ = ln.WriteToUDP([]byte(beacon), &net.UDPAddr{IP: dst, Port: discPort})
-					time.Sleep(2 * time.Millisecond) // pace: don't burst the AP
+				for i, dst := range targets {
+					send(dst)
+					if i%8 == 7 {
+						// Don't burst the AP. A pause per packet would wake the
+						// CPU for each of them.
+						time.Sleep(16 * time.Millisecond)
+					}
 				}
 				time.Sleep(time.Second)
 			}
 		}
-		// Cadence: fast for the first minute (the tunnel usually starts
-		// while Wi-Fi is still settling, and the first probes race that),
-		// then every 30s while the app is open, even when we already have LAN
-		// peers: someone may be waiting for a NEW device on the same Wi-Fi to
-		// show up, and this phone can't send or receive broadcast, so the
-		// unicast sweep is the ONLY way they find each other.
+		// Cadence: twice at the start, and on until a peer answers, for at most a
+		// minute and a half (the tunnel usually starts while Wi-Fi is still
+		// settling, and the first probes race that). Then every 2 minutes while
+		// the app is open, even when we already have LAN peers: someone may be
+		// waiting for a NEW device on the same Wi-Fi to show up, and this phone
+		// can't send or receive broadcast, so the unicast sweep is the ONLY way
+		// they find each other.
 		//
-		// BATTERY: a sweep keeps the Wi-Fi radio busy for 3 seconds, so nobody
-		// watching means every 5 minutes, and only while the overlay is in use.
-		// Opening the app and joining another network sweep at once
-		// (power.go), and the sweeps of the other nodes still find us.
+		// BATTERY: a sweep is some 500 packets and keeps the Wi-Fi radio busy for
+		// 3 seconds, so nobody watching means every 5 minutes, and only while the
+		// overlay is in use. Opening the app and joining another network sweep at
+		// once (power.go).
+		<-ready
 		time.Sleep(2 * time.Second)
 		sweepNo := 0
 		for {
@@ -2759,12 +2775,15 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 					log.Printf("[local-discovery] no sweep targets — no usable IPv4 subnet found; LAN peers can only be reached via relay")
 				}
 			}
-			// A quick start until the first LAN peer answers, then on demand.
-			fast := sweepNo < 4 || (sweepNo < 12 && !hasEstablishedLANPeer())
+			// A quick start until the first peer answers, then on demand.
+			fast := sweepNo < 2 || (sweepNo < 12 && awakeSessions() == 0)
 			for done := time.Now(); ; {
 				wait := 30 * time.Second
 				if fast {
 					wait = 5 * time.Second
+				}
+				if pauseWhileDormant(stop) {
+					fast = false // sweepKick says if somebody is looking
 				}
 				select {
 				case <-stop:
@@ -2773,7 +2792,8 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 				case <-sweepKick: // the app was opened, or another network
 					fast = true
 				}
-				if fast || appOpen(time.Now()) || (!deviceQuiet() && time.Since(done) >= lanSweepUnwatched) {
+				if ran := time.Since(done); fast || (appOpen(time.Now()) && ran >= lanSweepWatched) ||
+					(!deviceQuiet() && ran >= lanSweepUnwatched) {
 					break
 				}
 			}
@@ -2781,9 +2801,12 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte, s
 	}()
 }
 
-// lanSweepUnwatched is how often a phone looks for new LAN peers while the
+// How often a phone looks for new LAN peers while the app is open, and while the
 // overlay is in use but the app is not open.
-const lanSweepUnwatched = 5 * time.Minute
+const (
+	lanSweepWatched   = 2 * time.Minute
+	lanSweepUnwatched = 5 * time.Minute
+)
 
 // localIPv4Nets returns the IPv4 subnet of every up, non-virtual interface.
 //

@@ -196,6 +196,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			if n < 1 {
 				continue
 			}
+			noteRadio(false, n)
 			if dispatchSTUN(buf[:n]) {
 				continue
 			}
@@ -260,10 +261,10 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			if dst != "" && isOverlayIPRevoked(dst) {
 				continue
 			}
-			// Before the packet goes out: ends the dormant mode, if any, so that
-			// its session is ready (power.go).
+			// Before the packet goes out: gets its session ready if the phone is
+			// dormant (power.go).
 			if isUserPacket(dst) {
-				noteUse()
+				noteSend(dst)
 			}
 			// Zero trust: remember the flow so its replies come back (ztacl.go).
 			ztNoteEgress(ip)
@@ -616,6 +617,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	go func() {
 		const probe = 15 * time.Second
 		for {
+			pauseWhileDormant(stop)
 			wait := probe
 			if deviceQuiet() {
 				wait = time.Minute
@@ -642,7 +644,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			// the app or changing network starts over at once (wakeKick).
 			switch {
 			case dormant.Load():
-				wait = baseTick
+				wait = max(baseTick, dormantTick)
 			case lonely >= 40 && deviceQuiet():
 				wait = 10 * time.Minute
 			case lonely >= 10:
@@ -650,7 +652,7 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			default:
 				wait = isolationTick
 			}
-			if wait > baseTick {
+			if wait > baseTick && !dormant.Load() {
 				wait = baseTick
 			}
 		} else {

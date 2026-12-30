@@ -6,9 +6,9 @@ package main
 //
 // The key is shared with the client, which runs as root / SYSTEM and encrypts
 // its own files with it. Each side keeps its copy where only it can read it:
-// this app in the login Keychain (DPAPI on Windows), the client in its
-// protected folder (client/statekey.go). They meet over the control socket,
-// which only this user and root can open:
+// this app in the login Keychain (DPAPI on Windows, the desktop's keyring on
+// Linux), the client in its protected folder (client/statekey.go). They meet
+// over the control socket, which only this user and root can open:
 //
 //   - normally the client made the key, and this app fetches it once;
 //   - on a fresh install this app may save a network before the client ever ran.
@@ -24,13 +24,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// userKeyStore is the login Keychain or DPAPI. load returns os.ErrNotExist
+// userKeyStore is the login Keychain, DPAPI or the desktop's keyring. load returns os.ErrNotExist
 // when it holds no key.
 type userKeyStore interface {
 	load() (*sealKey, error)
@@ -137,6 +138,21 @@ func writeKey() *sealKey {
 		return nil
 	}
 	return k
+}
+
+// onlyClientHasKey: the settings are encrypted with the client's key, and this
+// account does not have it. That happens after a change of desktop, because each
+// has its own keyring. Once the client runs, the app gets the key from it.
+func onlyClientHasKey() bool {
+	b, err := os.ReadFile(configPath())
+	if err != nil || !isSealed(b) {
+		return false
+	}
+	if k := currentAppKey(); k != nil && k.ID() == sealedWith(b) {
+		return false
+	}
+	id, err := os.ReadFile(clientKeyIDPath())
+	return err == nil && strings.TrimSpace(string(id)) == sealedWith(b)
 }
 
 // readAppFile reads one of this app's files, encrypted or not.
@@ -291,5 +307,33 @@ func startOverWithoutKey() {
 	_, _, _ = ctlDo("POST", "/api/state-key", b)
 }
 
-const lockedHelp = "This computer's APGO files are encrypted and their key is missing from this account. " +
-	"Open Settings and join the network again; the old files are kept next to the new ones."
+// lockedHelp says what to do when the settings are here but not their key.
+func lockedHelp() string {
+	const again = "open Settings and join the network again; the old files are kept next to the new ones."
+	switch {
+	case runtime.GOOS != "linux":
+		return "This computer's APGO files are encrypted and their key is missing from this account. " +
+			strings.ToUpper(again[:1]) + again[1:]
+	case !clientLocked.Load() && onlyClientHasKey():
+		return "APGO's settings are encrypted, and their key in the desktop's keyring is out of reach here. " +
+			"Connect works all the same, and the settings can be read again while connected."
+	}
+	return "APGO's settings are encrypted, and their key is in the desktop's keyring, which is locked or out of reach here. " +
+		"Unlock it, or use APGO from the desktop. Only if the key is gone for good, " + again
+}
+
+// settingsLocked: this device is on a network, but its settings cannot be read.
+func settingsLocked() bool {
+	_, err := readAppFile(configPath())
+	return errors.Is(err, errSealed)
+}
+
+// canConnect: there is a network to connect to. On Linux the client can do that
+// with settings that only it can read (platform_linux.go).
+func canConnect() bool {
+	if runtime.GOOS == "linux" && onlyClientHasKey() {
+		return true
+	}
+	c := loadConfig()
+	return c.NetworkName != "" && c.PSK != ""
+}

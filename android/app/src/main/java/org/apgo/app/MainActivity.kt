@@ -828,7 +828,7 @@ fun MainScreen(
                 style = MaterialTheme.typography.bodySmall)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Stay reachable while asleep")
+                    Text("Always reachable")
                     Text("Uses more battery",
                         style = MaterialTheme.typography.bodySmall)
                 }
@@ -843,7 +843,7 @@ fun MainScreen(
                     }
                 })
             }
-            Text("Off: when the screen is off and nothing uses the network, APGO goes silent and reconnects the moment you or an app needs it. Turn this on only if other devices must reach this phone while it is locked.",
+            Text("Off: whenever nothing uses the network, APGO goes silent and is back the moment you or an app needs it. Turn this on only if other devices must be able to reach this phone at any time.",
                 style = MaterialTheme.typography.bodySmall)
             // Full VPN captures ALL traffic, so until an exit is selected the
             // internet is deliberately paused (fail-closed, no leaks). Show the
@@ -1488,6 +1488,9 @@ fun SettingsScreen(
             Text("These help nodes discover each other — same list as the desktop app's tracker manager. Reconnect to apply.",
                 style = MaterialTheme.typography.bodySmall)
 
+            HorizontalDivider()
+            BatteryUse()
+
             if (onDeleteNetwork != null) {
                 var confirmDelete by remember { mutableStateOf(false) }
                 HorizontalDivider()
@@ -1533,6 +1536,31 @@ fun rendezvousCredential(usesToken: Boolean, user: String, pass: String, token: 
         u.contains(":") -> "" to "A username can't contain \":\"."
         else -> "$u:$pass" to null
     }
+}
+
+/** What the overlay cost this phone, day by day (powerstat.go in the core). */
+@Composable
+fun BatteryUse() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var report by remember { mutableStateOf<String?>(null) }
+    Text("Battery use", style = MaterialTheme.typography.titleSmall)
+    Row {
+        TextButton(onClick = {
+            report = try { Overlaymobile.powerReport() } catch (e: Throwable) { "" }
+        }) { Text("Show") }
+        val r = report
+        if (!r.isNullOrEmpty()) {
+            TextButton(onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("APGO battery use", r))
+            }) { Text("Copy") }
+        }
+    }
+    report?.let {
+        Text(it.ifEmpty { "Connect first." }, style = MaterialTheme.typography.bodySmall)
+    }
+    Text("How long APGO was silent, how often it woke the radio and why, for the last seven days. Kept on this phone only.",
+        style = MaterialTheme.typography.bodySmall)
 }
 
 // Zero trust (ztcore.go / ztmobile.go in the core): whether this profile is on

@@ -75,7 +75,7 @@ func agree(s *session, every time.Duration) {
 	handleQuietFrame(buildQuietFrame(quietAgree, every)[len(ctlMagic)+1:], s.addr)
 }
 
-// quietNow puts the node into the resting mode, as an idle phone is.
+// quietNow leaves the node unused: resting with keepReachable, else dormant.
 func quietNow() {
 	powerMu.Lock()
 	startedAt = time.Now().Add(-time.Hour)
@@ -88,6 +88,13 @@ func quietNow() {
 func unused(d time.Duration) {
 	lastUse.Store(time.Now().Add(-d).UnixNano())
 	useStart.Store(lastUse.Load())
+	useCount.Store(0)
+}
+
+// reachable turns "Always reachable" on for a test.
+func reachable(t *testing.T) {
+	keepReachable.Store(true)
+	t.Cleanup(func() { keepReachable.Store(false) })
 }
 
 func kicked(c chan struct{}) bool {
@@ -122,10 +129,18 @@ func goDormant(t *testing.T, ss []*session) {
 		}
 	}()
 	quietNow()
-	deviceSleep()
 	if !dormant.Load() {
-		t.Fatalf("mode %d after an unused phone went to sleep, want dormant", currentMode())
+		t.Fatalf("mode %d although nobody uses the overlay, want dormant", currentMode())
 	}
+}
+
+// use sends n user packets to dst, the last one now and the first one d ago.
+func use(dst string, n int, d time.Duration) {
+	now := time.Now()
+	useStart.Store(now.Add(-d).UnixNano())
+	lastUse.Store(now.UnixNano())
+	useCount.Store(int64(n - 1))
+	noteSend(dst)
 }
 
 // The mode follows how the overlay is used, not only what the system says.
@@ -137,24 +152,29 @@ func TestWantMode(t *testing.T) {
 		name          string
 		running, idle time.Duration
 		used          time.Duration // length of the last run of use
+		packets       int64
 		asleep, open  bool
 		reachable     bool
 		want          powerMode
 		every         time.Duration
 	}{
-		{"just started", time.Minute, time.Hour, 0, false, false, false, modeActive, 0},
-		{"in use", time.Hour, 5 * time.Second, time.Minute, false, false, false, modeActive, 0},
-		{"one short request", time.Hour, 5 * time.Second, 0, false, false, false, modeResting, quietRoundEvery},
-		{"used a while ago", time.Hour, 2 * time.Minute, time.Minute, false, false, false, modeResting, quietRoundEvery},
-		{"unused", time.Hour, time.Hour, time.Minute, false, false, false, modeResting, quietRoundSlow},
-		{"app open", time.Hour, time.Hour, 0, false, true, false, modeActive, 0},
-		{"asleep, in use", time.Hour, time.Second, time.Minute, true, false, false, modeResting, quietRoundEvery},
-		{"asleep, unused", time.Hour, dormantAfter, 0, true, false, false, modeDormant, 0},
-		{"asleep, unused, stay reachable", time.Hour, time.Hour, 0, true, false, true, modeResting, quietRoundEvery},
+		{"just started", time.Minute, time.Hour, 0, 0, false, false, false, modeActive, 0},
+		{"asleep right after the start", 5 * time.Second, time.Hour, 0, 0, true, false, false, modeDormant, 0},
+		{"in use", time.Hour, 5 * time.Second, time.Minute, 500, false, false, false, modeActive, 0},
+		{"one short request", time.Hour, 5 * time.Second, 0, 30, false, false, false, modeDormant, 0},
+		{"a sign of life now and then", time.Hour, 5 * time.Second, time.Minute, 8, false, false, false, modeDormant, 0},
+		{"used a while ago", time.Hour, 2 * time.Minute, time.Minute, 500, false, false, false, modeDormant, 0},
+		{"used a while ago, reachable", time.Hour, 2 * time.Minute, time.Minute, 500, false, false, true, modeResting, quietRoundEvery},
+		{"unused, reachable", time.Hour, time.Hour, time.Minute, 500, false, false, true, modeResting, quietRoundSlow},
+		{"app open", time.Hour, time.Hour, 0, 0, false, true, false, modeActive, 0},
+		{"asleep, in use", time.Hour, time.Second, time.Minute, 500, true, false, false, modeResting, quietRoundEvery},
+		{"asleep, unused", time.Hour, 5 * time.Second, 0, 0, true, false, false, modeDormant, 0},
+		{"asleep, unused, reachable", time.Hour, time.Hour, 0, 0, true, false, true, modeResting, quietRoundSlow},
 	} {
 		startedAt, asleep = now.Add(-c.running), c.asleep
 		lastUse.Store(now.Add(-c.idle).UnixNano())
 		useStart.Store(lastUse.Load() - int64(c.used))
+		useCount.Store(c.packets)
 		lastOpen.Store(0)
 		if c.open {
 			lastOpen.Store(now.UnixNano())
@@ -171,6 +191,7 @@ func TestWantMode(t *testing.T) {
 // older build) keeps the normal cadence, or it would drop us.
 func TestQuietRoundCadence(t *testing.T) {
 	got, ss := powerNode(t, 2)
+	reachable(t)
 	quietNow()
 	got()
 	for _, s := range ss {
@@ -209,6 +230,7 @@ func TestQuietRoundCadence(t *testing.T) {
 // A slower round is announced at once: the peers would speak up on the old beat.
 func TestNewIntervalIsAnnounced(t *testing.T) {
 	got, ss := powerNode(t, 1)
+	reachable(t)
 	quietNow()
 	agree(ss[0], quietRoundSlow)
 	got()
@@ -231,7 +253,9 @@ func TestInboundPacketRunsOverdueRound(t *testing.T) {
 	if kicked(beatKick) {
 		t.Fatal("a packet while active started a round")
 	}
+	keepReachable.Store(true)
 	quietNow()
+	keepReachable.Store(false)
 	kicked(beatKick)
 	quietLast.Store(time.Now().UnixNano())
 	quietInbound()
@@ -252,8 +276,8 @@ func TestInboundPacketRunsOverdueRound(t *testing.T) {
 	}
 }
 
-// Dormant: the sessions survive, nothing is sent, and the first packet a user
-// sends brings every session back without a new handshake.
+// Dormant: the sessions survive, nothing is sent, and once the overlay is in use
+// every session is back without a new handshake.
 func TestDormantAndBack(t *testing.T) {
 	got, ss := powerNode(t, 2)
 	goDormant(t, ss)
@@ -273,9 +297,9 @@ func TestDormantAndBack(t *testing.T) {
 	if n := got(); n != 0 {
 		t.Fatalf("%d packets sent while dormant", n)
 	}
-	noteUse()
+	use("10.22.55.9", useMuch, useSustained)
 	if dormant.Load() || currentMode() != modeResting {
-		t.Fatal("still dormant after a user's packet")
+		t.Fatal("still dormant although the overlay is in use")
 	}
 	for _, s := range ss {
 		if s.held() || GlobalSessions.GetByAddr(s.addr) != s {
@@ -291,7 +315,7 @@ func TestDormantAndBack(t *testing.T) {
 // A peer that does not know "hold" must not keep waking the phone, with its
 // keepalives or attempts to reconnect, and is redialled when the phone is back.
 func TestDormantWithAnOldPeer(t *testing.T) {
-	_, ss := powerNode(t, 2)
+	got, ss := powerNode(t, 2)
 	goDormant(t, ss[:1])
 	if ignoreWhileDormant(ss[0].addr) || !ignoreWhileDormant(ss[1].addr) {
 		t.Fatal("only the peer that did not confirm is to be ignored")
@@ -308,6 +332,36 @@ func TestDormantWithAnOldPeer(t *testing.T) {
 	GlobalSessions.mu.Lock()
 	ss[1].lastSeen = time.Now().Add(-time.Hour)
 	GlobalSessions.mu.Unlock()
+	// It knows the slow beat, and gets a round when one is due.
+	if next := oldPeersRound(); next != dormantTick {
+		t.Fatalf("next round in %v for a peer that agreed to nothing", next)
+	}
+	powerMu.Lock()
+	dormantAt = time.Now().Round(0)
+	powerMu.Unlock()
+	agree(ss[1], quietRoundSlow)
+	if muteWhileDormant(ss[1].addr, []byte("e12345678")) || !onSlowBeat(ss[1].addr, ss[1]) {
+		t.Fatal("not on the slow beat")
+	}
+	if r := oldPeersRound(); r > quietRoundSlow || r < quietRoundSlow-5*time.Second {
+		t.Fatalf("next round in %v, want about %v", r, quietRoundSlow)
+	}
+	got()
+	ss[1].quiet.sentAt.Store(time.Now().Add(-quietRoundSlow).UnixNano())
+	quietLast.Store(0)
+	kicked(beatKick)
+	if quietInbound(); !kicked(beatKick) {
+		t.Fatal("an overdue round was not started")
+	}
+	if oldPeersRound(); got() != 2 {
+		t.Fatal("want a keepalive and an ask to the old peer, and nothing to the other")
+	}
+	powerMu.Lock()
+	dormantAt = time.Now().Add(-oldPeersFor - time.Minute).Round(0)
+	powerMu.Unlock()
+	if next := oldPeersRound(); next != dormantTick || oldBeat.Load() {
+		t.Fatal("the rounds for an old peer go on forever")
+	}
 	noteAppOpen()
 	if dormant.Load() || ignoreWhileDormant(ss[1].addr) {
 		t.Fatal("still dormant with the app open")
@@ -338,7 +392,7 @@ func TestShortRestKeepsOldPeersSession(t *testing.T) {
 		t.Fatal("a late answer to the hold does not count")
 	}
 	ss[0].quiet.holdUntil.Store(0)
-	noteUse()
+	noteSend("10.22.55.9")
 	GlobalSessions.TouchLastSeen(ss[0].addr)
 	resuming.Wait()
 	if GlobalSessions.GetByAddr(ss[0].addr) != ss[0] || len(redialled) != 0 {
@@ -350,6 +404,7 @@ func TestShortRestKeepsOldPeersSession(t *testing.T) {
 func TestDeviceWake(t *testing.T) {
 	_, ss := powerNode(t, 1)
 	goDormant(t, ss)
+	deviceSleep()
 	deviceWake()
 	if !dormant.Load() {
 		t.Fatal("resumed at once")
@@ -361,7 +416,8 @@ func TestDeviceWake(t *testing.T) {
 	if pending || !dormant.Load() {
 		t.Fatal("a short wake-up ended the dormant mode")
 	}
-	noteUse()
+	reachable(t)
+	noteSend("10.22.55.9")
 
 	// Not dormant: the sessions are tested only after a sleep long enough to
 	// have broken one.
@@ -370,8 +426,6 @@ func TestDeviceWake(t *testing.T) {
 	if kicked(wakeKick) {
 		t.Fatal("sessions tested after a moment's sleep")
 	}
-	keepReachable.Store(true)
-	t.Cleanup(func() { keepReachable.Store(false) })
 	deviceSleep()
 	lastRx.Store(time.Now().Add(-time.Hour).UnixNano())
 	deviceWake()
@@ -384,6 +438,7 @@ func TestDeviceWake(t *testing.T) {
 // session down again.
 func TestActiveReleasesThePeers(t *testing.T) {
 	_, ss := powerNode(t, 1)
+	reachable(t)
 	quietNow()
 	agree(ss[0], quietRoundSlow)
 	if ss[0].beatInterval() != quietRoundSlow {
@@ -524,4 +579,197 @@ func TestPQFastOffersAreBounded(t *testing.T) {
 		t.Fatal("a reconnected peer gets no fast offers")
 	}
 	pqOfferStartOver(peer)
+}
+
+// route makes ip the overlay address of the peer behind s.
+func route(ip string, s *session) { ipLearning.Learn(ip, s.addr) }
+
+// A short request goes out over the held session and wakes up nothing else.
+func TestLightUseStaysDormant(t *testing.T) {
+	got, ss := powerNode(t, 3)
+	const dst = "10.22.55.41"
+	route(dst, ss[0])
+	t.Cleanup(func() { ipLearning.ForgetAddr(ss[0].addr) })
+	goDormant(t, ss)
+	got()
+	time.Sleep(time.Millisecond)
+	for range 10 {
+		noteSend(dst)
+	}
+	GlobalSessions.TouchLastSeen(ss[0].addr) // it confirms
+	if n := got(); n != 1 {
+		t.Fatalf("%d packets for a short request, want one word to its peer about where we are", n)
+	}
+	if !dormant.Load() || !ss[0].held() {
+		t.Fatal("a short request ended the dormant mode")
+	}
+	time.Sleep(lightAnswer + 100*time.Millisecond)
+	if !dormant.Load() {
+		t.Fatal("resumed although the peer had answered")
+	}
+
+	// The next one after a pause finds a peer that is gone.
+	ss[0].quiet.sentAt.Store(time.Now().Add(-lightAsk).UnixNano())
+	noteSend(dst)
+	if !dormant.Load() {
+		t.Fatal("did not wait for the peer")
+	}
+	time.Sleep(lightAnswer + 100*time.Millisecond)
+	if dormant.Load() {
+		t.Fatal("the peer did not answer, and nobody else was asked")
+	}
+}
+
+// An app that keeps asking for a device that is not there does not keep the phone
+// awake.
+func TestLostDestinationResumesOnce(t *testing.T) {
+	_, ss := powerNode(t, 1)
+	goDormant(t, ss)
+	noteSend("10.22.55.77")
+	if dormant.Load() {
+		t.Fatal("not resumed for an address without a route")
+	}
+	GlobalSessions.TouchLastSeen(ss[0].addr)
+	resuming.Wait()
+	powerMu.Lock()
+	resumedAt = 0
+	powerMu.Unlock()
+	goDormant(t, ss)
+	noteSend("10.22.55.77")
+	if !dormant.Load() {
+		t.Fatal("resumed again for the same address")
+	}
+	noteAppOpen()
+	if !worthResuming("10.22.55.77") {
+		t.Fatal("opening the app does not give it another chance")
+	}
+	GlobalSessions.TouchLastSeen(ss[0].addr)
+	resuming.Wait()
+
+	// It answered. The route may be gone by the time it is needed again, which is
+	// no reason to wait.
+	route("10.22.55.77", ss[0])
+	lastOpen.Store(0)
+	powerMu.Lock()
+	resumedAt = 0
+	powerMu.Unlock()
+	goDormant(t, ss)
+	ipLearning.ForgetAddr(ss[0].addr)
+	if !worthResuming("10.22.55.77") {
+		t.Fatal("an address that answered counts as lost")
+	}
+	// Without any peer it is tried more often.
+	GlobalSessions.Evict(ss[0].addr)
+	lostMu.Lock()
+	lostDst["10.22.55.77"] = time.Now().Add(-lostRetryAlone).UnixNano()
+	lostMu.Unlock()
+	if !worthResuming("10.22.55.77") {
+		t.Fatal("not tried again although we are connected to no one")
+	}
+}
+
+// Right after a resume the peers get the time to answer, and longer if there are
+// none yet.
+func TestResumeLasts(t *testing.T) {
+	_, ss := powerNode(t, 1)
+	quietAt := func(d time.Duration) powerMode {
+		powerMu.Lock()
+		defer powerMu.Unlock()
+		now := time.Now()
+		startedAt, resumedAt = now.Add(-time.Hour), now.Add(-d).UnixNano()
+		m, _ := wantMode(now)
+		return m
+	}
+	unused(time.Hour)
+	if quietAt(resumeStay-time.Second) != modeResting || quietAt(resumeStay) != modeDormant {
+		t.Fatal("want the resume to last resumeStay with a peer")
+	}
+	first := func(ran, met time.Duration) powerMode {
+		powerMu.Lock()
+		defer powerMu.Unlock()
+		now := time.Now()
+		startedAt, resumedAt, aloneAt = now.Add(-ran), 0, now.Add(-met).UnixNano()
+		m, _ := wantMode(now)
+		return m
+	}
+	if first(time.Minute, time.Second) != modeActive || first(time.Minute, resumeStay) != modeDormant {
+		t.Fatal("want full speed for resumeStay after the first peer connected")
+	}
+	GlobalSessions.Evict(ss[0].addr)
+	if quietAt(resumeStay) != modeResting || quietAt(resumeStayAlone) != modeDormant {
+		t.Fatal("want the resume to last resumeStayAlone without one")
+	}
+}
+
+// The system suspends us moments after it says that the phone sleeps, so the
+// sessions go on hold even if the phone was busy or had just started.
+func TestSleepWhileBusy(t *testing.T) {
+	_, ss := powerNode(t, 1)
+	go func() {
+		for !dormant.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		confirmHold(ss[0])
+	}()
+	use("10.22.55.9", 10*useMuch, time.Minute)
+	deviceSleep()
+	if !dormant.Load() || !ss[0].held() {
+		t.Fatal("the peers were not told")
+	}
+}
+
+// Background loops stop with the dormant mode, and go on after it.
+func TestLoopsPause(t *testing.T) {
+	_, ss := powerNode(t, 1)
+	if pauseWhileDormant(nil) {
+		t.Fatal("paused while active")
+	}
+	goDormant(t, ss)
+	select {
+	case <-dormantC():
+	default:
+		t.Fatal("dormantC is not closed")
+	}
+	done := make(chan bool)
+	go func() { done <- pauseWhileDormant(nil) }()
+	select {
+	case <-done:
+		t.Fatal("not paused")
+	case <-time.After(50 * time.Millisecond):
+	}
+	noteAppOpen()
+	if !<-done {
+		t.Fatal("does not say that it had to wait")
+	}
+	select {
+	case <-dormantC():
+		t.Fatal("dormantC is still closed")
+	default:
+	}
+	GlobalSessions.TouchLastSeen(ss[0].addr)
+}
+
+// A peer that keeps a session on hold for a phone sends to where the phone last
+// used it from, not to a route from before.
+func TestRepeatedHoldTakesTheRoute(t *testing.T) {
+	_, ss := powerNode(t, 2)
+	ss[1].peerStatic = ss[0].peerStatic
+	const ip = "10.22.55.42"
+	route(ip, ss[0])
+	t.Cleanup(func() { ipLearning.ForgetAddr(ss[1].addr) })
+	hold := buildHoldFrame(quietHold, holdFor)[len(ctlMagic)+1:]
+	handleQuietFrame(hold, ss[0].addr)
+	handleQuietFrame(hold, ss[1].addr)
+	handleQuietFrame(hold, ss[1].addr) // our answer was lost
+	if a := ipLearning.Lookup(ip); a == nil || a.String() != ss[0].addr.String() {
+		t.Fatalf("route %v changed by a hold that was only sent twice", a)
+	}
+	ss[1].quiet.heldAt.Store(time.Now().Add(-time.Minute).UnixNano())
+	handleQuietFrame(hold, ss[1].addr)
+	if a := ipLearning.Lookup(ip); a == nil || a.String() != ss[1].addr.String() {
+		t.Fatalf("route %v, want the session the phone uses", a)
+	}
+	if ss[0].held() || !ss[1].held() {
+		t.Fatal("want the other session's hold ended, and only that")
+	}
 }

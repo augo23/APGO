@@ -84,7 +84,8 @@ A standalone shareable diagram is in [`docs/apgo-architecture.svg`](docs/apgo-ar
 |---|---|
 | `client/` | The client: network interface, discovery, NAT traversal, encryption, and the command `apgo` |
 | `admin/` | The web dashboard for servers |
-| `desktop/` | The app for macOS and Windows, with the client and the dashboard built in |
+| `desktop/` | The app for macOS, Windows and Linux desktops, with the client and the dashboard built in |
+| `linux/` | [Its packages for Linux desktops](linux/README.md) (.deb, .rpm, .tar.gz) |
 | `ios/`, `android/` | The phone apps. Both use the Go code in `ios/core/` |
 | `openwrt/`, `pfsense/` | Packages for routers |
 | `rendezvous/` | A small HTTPS discovery server, for networks that block BitTorrent |
@@ -102,6 +103,7 @@ They do the same, so use what you like.
 | On | How |
 |---|---|
 | macOS, Windows, Android, iPhone | Get the app from [apgoverlay.com](https://www.apgoverlay.com). On a Mac or a PC it brings the command `apgo` too. |
+| Linux desktop | The same app as a `.deb`, `.rpm` or `.tar.gz`: [linux/README.md](linux/README.md). |
 | Linux server | See below. |
 | OpenWrt, pfSense, OPNsense | [openwrt/README.md](openwrt/README.md), [pfsense/README.md](pfsense/README.md) |
 

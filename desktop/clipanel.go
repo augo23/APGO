@@ -322,7 +322,10 @@ func cliApprove(c *cliRun, args []string) error {
 			return err
 		}
 		if d.Self {
-			return errors.New("this device cannot approve itself unless it holds the admin key; then it is approved already")
+			if canSignAdmin() { // it has the key, but lost its own certificate
+				return errors.New("this device is the one you are using. If apgo status says it is not approved: apgo zt upgrade")
+			}
+			return errors.New("this device cannot approve itself. Do it on one that manages the network")
 		}
 		if d.LockedOut {
 			return fmt.Errorf("%s is locked out. Let it back in with: apgo restore", d.label())

@@ -35,6 +35,7 @@ struct SettingsView: View {
     @State private var logBytes: Int64 = 0
     @State private var logExportURL: URL?
     @State private var confirmClearLog = false
+    @State private var batteryReport: String?
 
     // Tracker editor state. Displayed/edited in the trackers.txt format: one
     // tracker per line, separated by one blank line. Parsed tolerantly (any
@@ -230,6 +231,21 @@ struct SettingsView: View {
                         trackersText = OverlayConfig.defaultTrackers.joined(separator: "\n\n")
                     }
                     Text("These help nodes discover each other. One tracker per line, separated by one blank line — edit the box to add or remove them (same list as the desktop app's tracker manager). Reconnect to apply.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+
+                Section("Battery use") {
+                    Button("Show battery use") {
+                        Task {
+                            let r = await tunnel?.fetchText("battery") ?? ""
+                            batteryReport = r.isEmpty ? "Connect first." : r
+                        }
+                    }
+                    if let r = batteryReport {
+                        Text(r).font(.footnote).textSelection(.enabled)
+                        ShareLink(item: r) { Label("Send\u{2026}", systemImage: "square.and.arrow.up") }
+                    }
+                    Text("How long APGO was silent, how often it woke the radio and why, for the last seven days. Kept on this device only.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 

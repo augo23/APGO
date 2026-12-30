@@ -1,0 +1,38 @@
+# The APGO client on a desktop. The app starts it (Connect), stops it, and enables
+# it (Connect at system startup). /var/lib/apgo/client.env says for which user.
+[Unit]
+Description=APGO overlay network
+Documentation=https://apgoverlay.com
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/home
+ConditionPathExists=/var/lib/apgo/client.env
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/var/lib/apgo/client.env
+ExecStart=/usr/libexec/apgo/overlay-client
+Restart=always
+RestartSec=3
+RuntimeDirectory=apgo
+StandardOutput=append:/var/log/apgo/client.log
+StandardError=inherit
+
+# It reads files its user can change, so it gets no more of root than it needs:
+# the network, the user's ~/.apgo, and its own folders.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_KILL CAP_SYS_NICE CAP_SYS_MODULE
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+PrivateTmp=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

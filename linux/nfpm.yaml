@@ -1,0 +1,37 @@
+# The .deb and .rpm packages. build.sh fills in the variables.
+name: apgo
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: The APGO Team <noreply@apgoverlay.com>
+vendor: The APGO Team
+homepage: https://apgoverlay.com
+license: GPL-3.0-or-later
+description: |
+  Join your devices into one private, encrypted network.
+  APGO is a quantum-resistant zero-trust network overlay. This package has the
+  desktop app with its tray icon and settings, the client, and the apgo command.
+contents:
+  - src: ${TREE}/usr/
+    dst: /usr
+    type: tree
+    expand: true
+  - src: apgo.logrotate
+    dst: /etc/logrotate.d/apgo
+    type: config|noreplace
+scripts:
+  postinstall: postinstall.sh
+  preremove: preremove.sh
+  postremove: postremove.sh
+overrides:
+  deb:
+    depends: ["pkexec | policykit-1", xdg-utils, iproute2, iptables]
+    recommends: [gnome-keyring | kwalletd6 | kwalletd5, logrotate]
+  rpm:
+    depends: [/usr/bin/pkexec, /usr/bin/xdg-open, (iproute or iproute2), (iptables-nft or iptables)]
+    recommends: [logrotate]
+rpm:
+  group: Applications/Internet
+  summary: Join your devices into one private, encrypted network

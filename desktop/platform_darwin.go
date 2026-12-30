@@ -50,7 +50,7 @@ func doConnect() {
 	// wait for that handoff instead.
 	info, ok := fetchInfo()
 	if clientLocked.Load() {
-		notify(lockedHelp)
+		notify(lockedHelp())
 		doSettings()
 		return
 	}
@@ -232,25 +232,6 @@ func runAdmin(cmd string) error {
 // notify lives in notify_darwin.go: it posts through the app's OWN bundled
 // process (NSUserNotification) so the alert carries the APGO icon, instead of
 // osascript's generic Script-Editor identity.
-
-// promptPassword shows a native hidden-answer dialog; "" if cancelled.
-func promptPassword(title string) string {
-	as := fmt.Sprintf(`try
-	set r to text returned of (display dialog %q default answer "" with hidden answer buttons {"Cancel","OK"} default button "OK")
-	return r
-on error number -128
-	return "__CANCEL__"
-end try`, title)
-	out, err := exec.Command("/usr/bin/osascript", "-e", as).Output()
-	if err != nil {
-		return ""
-	}
-	s := strings.TrimRight(string(out), "\n")
-	if s == "__CANCEL__" {
-		return ""
-	}
-	return s
-}
 
 func openBrowser(url string) { _ = exec.Command("/usr/bin/open", url).Start() }
 

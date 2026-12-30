@@ -34,16 +34,28 @@ func setupRedirectPath() string { return filepath.Join(appDir(), "open-panel.htm
 // openPanel opens a page of the admin panel, going through first-run setup if
 // there is no login yet.
 func openPanel(path string) {
-	if credsConfigured() {
-		openBrowser("http://" + adminAddr + path)
-		return
+	if u := panelURL(path); u != "" {
+		openBrowser(u)
+	}
+}
+
+// panelURL is what to open for that page, or "" after saying what is wrong.
+func panelURL(path string) string {
+	switch {
+	case adminAddr == "":
+		notify("Admin panel isn't ready yet.")
+		return ""
+	case credsConfigured():
+		return "http://" + adminAddr + path
+	case knowsPeers: // the panel sees who asks (peer_linux.go)
+		return "http://" + adminAddr + "/setup"
 	}
 	page, err := writeSetupRedirect()
 	if err != nil {
 		notify("Could not open the admin panel: " + err.Error())
-		return
+		return ""
 	}
-	openBrowser(page)
+	return page
 }
 
 // writeSetupRedirect writes the redirect page and returns its file:// URL.
@@ -68,9 +80,9 @@ func writeSetupRedirect() (string, error) {
 	return (&url.URL{Scheme: "file", Path: u}).String(), nil
 }
 
-// setupBlocked answers a /setup request that lacks the token.
+// setupBlocked answers a /setup request that did not come from this user.
 func setupBlocked(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusForbidden)
 	_, _ = w.Write([]byte(authCard("Create dashboard login",
-		`<p style="font-size:14px;text-align:center">No login exists yet. To create one, open the admin panel from the APGO icon in the menu bar or system tray.</p>`)))
+		`<p style="font-size:14px;text-align:center">No login exists yet. To create one, open the admin panel from the APGO icon in the menu bar or system tray, or open APGO from the applications menu.</p>`)))
 }

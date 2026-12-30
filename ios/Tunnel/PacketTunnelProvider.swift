@@ -199,6 +199,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         case "zt":
             // Zero-trust status (ios/core ztcore.go ztStatus) as JSON.
             completionHandler?(OverlaymobileZeroTrustStatus().data(using: .utf8))
+        case "battery":
+            // What the overlay cost this phone, day by day, as text.
+            completionHandler?(OverlaymobilePowerReport().data(using: .utf8))
         case "adminoffers":
             // Admin keys other devices name while this one trusts none.
             completionHandler?(OverlaymobileAdminKeyOffersJSON().data(using: .utf8))

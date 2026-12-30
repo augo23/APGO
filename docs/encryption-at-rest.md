@@ -12,11 +12,12 @@ file is refused.
 |---|---|
 | macOS | The app's copy is in your login Keychain. The background client, which has to start before anyone logs in, has one in `/Library/Application Support/APGO/state.key`, readable by root only and left out of Time Machine. |
 | Windows | The app's copy is protected by DPAPI for your account. The client's copy, in `%ProgramData%\APGO\state.key`, is protected by DPAPI for the computer and readable by SYSTEM and Administrators only. |
+| Linux desktop app | The app's copy is in your desktop's keyring (GNOME Keyring, KWallet, KeePassXC). While there is none, or it is out of reach as over SSH, it is in `~/.local/share/apgo/state.key`, readable by you only, and moves to the keyring when that opens. The client's copy is in `/var/lib/apgo/state.key`, readable by root only. |
 | iPhone, iPad | The Keychain, on this device only, never in a backup. |
 | Android | Wrapped by a key that never leaves the Android Keystore. |
-| Containers, Linux servers, routers | You provide it. See below. |
+| Containers, servers, routers | You provide it. See below. |
 
-macOS, Windows and phones need no setup. Files from earlier versions are
+The apps need no setup. Files from earlier versions are
 encrypted the first time the new version reads them.
 
 ## Containers and servers
@@ -84,9 +85,9 @@ quietly coming up as a new device without its revocations.
 It protects copies: a backup, a synced or copied folder, a storage volume read by
 someone else, another user of the computer.
 
-It does not protect a whole Mac or Windows disk that is stolen or thrown away,
-because the client's copy of the key is on that same disk. Turn on FileVault or
-BitLocker for that.
+It does not protect a computer's whole disk that is stolen or thrown away, because
+the client's copy of the key is on that same disk. Turn on FileVault (macOS),
+BitLocker (Windows) or LUKS (Linux) for that.
 
 It does not protect against a program running as you, or as root, while you are
 logged in. Such a program can ask the running client for the same secrets, as
@@ -111,6 +112,9 @@ do it has to join again.
   the new version first and join again in the old one.
 - **A new Mac** set up with Migration Assistant, or restored from Time Machine,
   brings the login Keychain along and keeps working.
+- **A Linux desktop**: copy the keyring together with `~/.apgo`. After a change
+  from one desktop to another, whose keyring does not have the key, press Connect:
+  the app gets it back from the client.
 - **A new phone** makes its own key and joins its networks again.
 - **A lost key**: the app shows *Locked*. Join the network again in Settings, or with
   `apgo join`. The old files stay next to the new ones, with `.unreadable` in their

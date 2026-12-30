@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.apgo.desktop</id>
+  <name>APGO</name>
+  <summary>Join your devices into one private, encrypted network</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="org.apgo"><name>The APGO Team</name></developer>
+  <description>
+    <p>APGO is a quantum-resistant zero-trust network overlay. It connects your computers, servers and phones directly, end-to-end encrypted, with no account and no server in the middle.</p>
+    <p>A new device gets in only after you approve it. Any device of yours can also carry your internet traffic, like a VPN.</p>
+  </description>
+  <launchable type="desktop-id">org.apgo.desktop.desktop</launchable>
+  <url type="homepage">https://apgoverlay.com</url>
+  <url type="vcs-browser">https://github.com/augo23/APGO</url>
+  <content_rating type="oars-1.1"/>
+</component>

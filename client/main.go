@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +28,6 @@ import (
 	"time"
 
 	"github.com/flynn/noise"
-	"github.com/pierrec/lz4/v4"
 	"golang.org/x/crypto/curve25519"
 	"gopkg.in/yaml.v3"
 )
@@ -2561,22 +2561,7 @@ var (
 	// relayFramePool backs the discovery-flood frame built for every packet
 	// that has no learned route.
 	relayFramePool = sync.Pool{New: func() any { b := make([]byte, maxFrameSize); return &b }}
-
-	// lz4WriterPool / lz4ReaderPool recycle the LZ4 codecs (each carries
-	// sizable internal block buffers) so enabling compression doesn't allocate
-	// a fresh encoder/decoder per packet.
-	lz4WriterPool = sync.Pool{New: func() any { return lz4.NewWriter(nil) }}
-	lz4ReaderPool = sync.Pool{New: func() any { return lz4.NewReader(nil) }}
 )
-
-// sliceWriter is an io.Writer that appends into a caller-owned buffer, so the
-// compressor can write into a POOLED slice. The bytes.Buffer it replaces
-// heap-allocated a fresh ~packet-sized buffer for every single datagram.
-type sliceWriter struct{ b []byte }
-
-func (w *sliceWriter) Write(p []byte) (int, error) { w.b = append(w.b, p...); return len(p), nil }
-
-var sliceWriterPool = sync.Pool{New: func() any { return new(sliceWriter) }}
 
 // compressSkip counts consecutive packets whose compression was not worth
 // keeping. LZ4 cannot shrink already-compressed bytes, and a VPN mostly
@@ -2631,34 +2616,18 @@ func compressAndFrameTo(dst, data []byte) ([]byte, error) {
 		return nil, errCompressBackedOff
 	}
 
-	w := sliceWriterPool.Get().(*sliceWriter)
-	defer sliceWriterPool.Put(w)
-	w.b = append(dst[:0], compressedTag[:]...)
-
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
-	w.b = append(w.b, lenBuf[:]...)
-
-	// Recycle the encoder; Reset re-points it at w without allocating.
-	lw := lz4WriterPool.Get().(*lz4.Writer)
-	lw.Reset(w)
-	_, err := lw.Write(data)
-	if err == nil {
-		err = lw.Close()
+	if need := 8 + len(data); cap(dst) < need {
+		dst = make([]byte, 0, need)
 	}
-	lz4WriterPool.Put(lw)
-	if err != nil {
-		compressSkip.Add(1)
-		return nil, fmt.Errorf("lz4 compress: %w", err)
-	}
-
-	result := w.b
-	if len(result) >= len(data) {
+	dst = append(dst[:0], compressedTag[:]...)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(data)))
+	out, err := lz4AppendFrame(dst, data)
+	if err != nil || len(out) >= len(data) {
 		compressSkip.Add(1)
 		return nil, errCompressNoGain
 	}
 	compressSkip.Store(0)
-	return result, nil
+	return out, nil
 }
 
 func decompressAndUnframe(data []byte) ([]byte, error) {
@@ -2670,27 +2639,14 @@ func decompressAndUnframe(data []byte) ([]byte, error) {
 	}
 
 	originalLen := binary.BigEndian.Uint32(data[4:8])
-	if originalLen == 0 {
-		return nil, errors.New("compressed frame: zero original length")
+	if originalLen == 0 || originalLen > maxFrameSize {
+		return nil, fmt.Errorf("compressed frame: impossible original length %d", originalLen)
 	}
-
-	var buf bytes.Buffer
-	buf.Grow(int(originalLen))
-	// Recycle the decoder; Reset re-points it at the new source without
-	// allocating a fresh decoder (and its internal block buffers) per packet.
-	reader := lz4ReaderPool.Get().(*lz4.Reader)
-	reader.Reset(bytes.NewReader(data[8:]))
-	actualLen, err := io.Copy(&buf, reader)
-	reader.Reset(nil)
-	lz4ReaderPool.Put(reader)
+	out, err := lz4ReadFrame(data[8:], int(originalLen))
 	if err != nil {
 		return nil, fmt.Errorf("lz4 decode: %w", err)
 	}
-	if uint32(actualLen) != originalLen {
-		return nil, fmt.Errorf("lz4 decode: length mismatch (got %d, want %d)", actualLen, originalLen)
-	}
-
-	return buf.Bytes(), nil
+	return out, nil
 }
 
 // sendPacket frames a plaintext payload as
@@ -2712,15 +2668,17 @@ func sendPacket(conn *net.UDPConn, addr *net.UDPAddr, s *session, payload []byte
 	// classical-only. The PQ negotiation frames themselves ('M'/'m'/'j') are excluded,
 	// since they bootstrap the layer and must travel classically. pqWrap is a
 	// no-op (returns !ok) until the layer is ready, so pre-PQ traffic is unchanged.
+	sealed := false
 	if pqEnabled && s != nil && !isPQNegotiation(payload) {
 		pqb := pqWrapPool.Get().(*[]byte)
 		defer pqWrapPool.Put(pqb)
 		if w, ok := pqWrapTo((*pqb)[:0], s.peerStatic, payload); ok {
-			payload = w
+			payload, sealed = w, true
 		}
 	}
 	toEncrypt := payload
-	if compressionCfg.Enabled {
+	// What the post-quantum layer has sealed looks random: nothing to gain.
+	if compressionCfg.Enabled && !sealed {
 		cb := compressPool.Get().(*[]byte)
 		defer compressPool.Put(cb)
 		if compressed, err := compressAndFrameTo((*cb)[:0], payload); err == nil {
@@ -3839,8 +3797,8 @@ func localDiscoveryPort(infoHash []byte) int {
 	return 40000 + (int(infoHash[0])<<8|int(infoHash[1]))%10000
 }
 
-// startLocalDiscovery broadcasts this node's presence on the LAN every 5s and
-// connects to any overlay peer it hears from. This solves the NAT hairpin
+// startLocalDiscovery broadcasts this node's presence on the LAN (how often: see
+// lanPace) and connects to any overlay peer it hears from. This solves the NAT hairpin
 // problem when two nodes share the same public IP — they find each other via
 // their private LAN addresses instead of going through the router.
 //
@@ -3903,7 +3861,7 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 				}
 			}
 			addKnownPeer(peerAddr)
-			// The beacon repeats every 5s. Skip (and don't log) if we already
+			// The beacon repeats. Skip (and don't log) if we already
 			// have a live session to this peer — otherwise it spams the log and
 			// re-kicks a connect that just no-ops.
 			if ua, err := net.ResolveUDPAddr("udp", peerAddr); err == nil {
@@ -3925,7 +3883,7 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 		}
 	}()
 
-	// Broadcaster goroutine — send to 255.255.255.255 every 5s.
+	// Broadcaster goroutine — send to 255.255.255.255.
 	go func() {
 		broadcastAddr := &net.UDPAddr{
 			IP:   net.IPv4bcast,
@@ -3933,7 +3891,14 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 		}
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		var pace lanPace
+		var last time.Time
 		for range ticker.C {
+			if now := time.Now(); now.Sub(last) < pace.beacon(now) {
+				continue
+			} else {
+				last = now
+			}
 			// Use a fresh socket per broadcast to avoid send/recv
 			// collision on the same fd.
 			bc, err := net.DialUDP("udp4", nil, broadcastAddr)
@@ -3965,12 +3930,10 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 	// Unicast sweep goroutine — reaches peers that can't hear broadcast at
 	// all. iOS 14+ blocks sending AND receiving UDP broadcast unless the app
 	// holds Apple's restricted multicast entitlement, and some APs filter
-	// broadcast frames ("AP/client isolation" light). While we have no
-	// established LAN peer, probe every host on our directly-attached
-	// /24-or-smaller subnets with the same beacon as plain unicast, which is
-	// never filtered by iOS. A phone that hears it connects back exactly as
-	// it would for a broadcast beacon. Paced, and only while no LAN peer is
-	// up — negligible traffic.
+	// broadcast frames ("AP/client isolation" light). So probe every host
+	// on our directly-attached /24-or-smaller subnets with the same beacon as
+	// plain unicast, which is never filtered by iOS. A phone that hears it
+	// connects back exactly as it would for a broadcast beacon.
 	go func() {
 		// Two paced passes per sweep: Wi-Fi (especially phone radios in
 		// power-save) drops bursts of small UDP, so a single probe per host
@@ -3996,16 +3959,10 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 			}
 			sc.Close()
 		}
-		// Cadence: fast for the first minute (discovery races the network
-		// coming up), then every 30s — ALWAYS, even when we already have LAN
-		// peers. The old 2-minute "maintenance" relaxation made a NEW device
-		// on the same Wi-Fi (an iPhone especially — iOS can't send or receive
-		// broadcast, so the unicast sweep is the ONLY way it and a Mac find
-		// each other) wait up to 2 minutes to be discovered whenever the
-		// aggressive always-on nodes had already claimed the "LAN peer" slot.
-		// A /24 sweep is ≤508 tiny datagrams — negligible every 30s.
+		// Cadence: see lanPace.
 		time.Sleep(2 * time.Second)
 		sweepNo := 0
+		var pace lanPace
 		for {
 			sweepNo++
 			targets := sweepTargets()
@@ -4023,13 +3980,76 @@ func startLocalDiscovery(infoHash []byte, udpPort int, kp keypair, psk []byte) {
 					log.Printf("[local-discovery] no sweep targets — no usable IPv4 subnet found; LAN peers can only be reached via relay")
 				}
 			}
-			wait := 30 * time.Second
-			if sweepNo < 12 {
-				wait = 5 * time.Second
+			for done := time.Now(); time.Since(done) < pace.sweep(time.Now()); {
+				time.Sleep(5 * time.Second)
 			}
-			time.Sleep(wait)
 		}
 	}()
+}
+
+// lanPace is how often this node calls out on its own network.
+//
+// Every call reaches every device there. A broadcast wakes all phones on the
+// Wi-Fi, and a sweep makes the router ask for each unused address by broadcast
+// too. Doing that every 5 and 30 seconds, all day, from every node, cost the
+// phones in the house more battery than their own overlay traffic.
+//
+// It is the NEW device that has to be found, and that one calls out fast by
+// itself: a node that has just started, woken up or changed network, and a phone
+// when it connects, changes network or its app is opened. The others hear it and
+// answer.
+type lanPace struct {
+	nets  string    // our networks when we last looked
+	since time.Time // and since when we have been on them
+	seen  time.Time // when we last looked: a long gap means that we were asleep
+}
+
+const (
+	lanFastFor      = 2 * time.Minute
+	lanBeaconFast   = 5 * time.Second
+	lanBeaconSlow   = time.Minute
+	lanSweepFast    = 5 * time.Second
+	lanSweepAlone   = time.Minute // without any peer: somebody may be there
+	lanSweepSettled = 15 * time.Minute
+)
+
+func (p *lanPace) fast(now time.Time) bool {
+	var nets []string
+	for _, n := range localIPv4Nets() {
+		nets = append(nets, n.String())
+	}
+	sort.Strings(nets)
+	now = now.Round(0) // wall clock: the monotonic one stops while asleep
+	if key := strings.Join(nets, ","); key != p.nets || now.Sub(p.seen) > time.Minute {
+		p.nets, p.since = key, now
+	}
+	p.seen = now
+	return now.Sub(p.since) < lanFastFor
+}
+
+func (p *lanPace) beacon(now time.Time) time.Duration {
+	if p.fast(now) || connectedPeers() == 0 {
+		return lanBeaconFast
+	}
+	return lanBeaconSlow
+}
+
+func (p *lanPace) sweep(now time.Time) time.Duration {
+	switch {
+	case p.fast(now):
+		return lanSweepFast
+	case connectedPeers() == 0:
+		return lanSweepAlone
+	}
+	return lanSweepSettled
+}
+
+// connectedPeers counts the established sessions.
+func connectedPeers() int {
+	if GlobalSessions == nil {
+		return 0
+	}
+	return len(GlobalSessions.EstablishedAddrs())
 }
 
 // localIPv4Nets returns the IPv4 subnet of every up, non-virtual interface.

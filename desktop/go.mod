@@ -3,8 +3,10 @@ module overlay-desktop
 go 1.26.11
 
 require (
+	fyne.io/systray v1.12.2
 	github.com/cloudflare/circl v1.6.3
 	github.com/getlantern/systray v1.2.2
+	github.com/godbus/dbus/v5 v5.2.4
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/sys v0.28.0
 	golang.org/x/term v0.27.0

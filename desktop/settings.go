@@ -948,7 +948,7 @@ const settingsTmpl = `<!DOCTYPE html>
 const savedPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Saved</title>
 <style>body{background:#000;color:#fff;font:16px/1.6 -apple-system,system-ui,sans-serif;display:flex;height:100vh;margin:0;align-items:center;justify-content:center}
 @media (prefers-color-scheme: light){body{background:#fff;color:#000}}</style></head>
-<body><div style="text-align:center"><h2>Settings saved ✓</h2><p>You can close this tab and click <b>Connect</b> in the menu bar.</p></div></body></html>`
+<body><div style="text-align:center"><h2>Settings saved ✓</h2><p>You can close this tab and click <b>Connect</b> in the APGO menu.</p></div></body></html>`
 
 // checkDiscoverySwitches refuses a Settings save that would leave this device
 // no way to find the others: trackers, the DHT, or a rendezvous server that is

@@ -68,7 +68,7 @@ type mobileConfig struct {
 	// punched (symmetric NAT / CGNAT). Pointer so an ABSENT field keeps the
 	// default ON — an older app build must not silently turn relaying off.
 	UseRelays *bool `json:"use_public_relays"`
-	// StayReachable: keep the sleeping phone reachable from other networks. Off
+	// StayReachable: keep the unused phone reachable from other networks. Off
 	// by default, because it costs battery (power.go).
 	StayReachable bool   `json:"stay_reachable"`
 	// StateKey encrypts the files this core keeps (statekey.go). The app holds
@@ -252,23 +252,25 @@ func Start(tunFD int, configJSON string) error {
 	stopCh = stop
 	tunFile = f
 	running = true
+	statStart(filepath.Dir(cfg.NodePrivateKey))
 
 	// MEMORY GUARD. iOS network extensions are hard-capped at ~50 MB — the OS
 	// kills the process with EXC_RESOURCE (high watermark memory limit
 	// exceeded) the instant RSS crosses it. Go's default GC (GOGC=100) lets
 	// the heap DOUBLE between collections, so even a ~20 MB live heap spikes
 	// past the cap under handshake/PQ bursts. Cap the runtime's footprint
-	// well under the limit and collect eagerly; the extra GC CPU is
-	// negligible next to the crypto. Also return freed pages to the OS
+	// well under the limit and collect at half as much again (at 20% it ran for
+	// every megabyte while something was downloaded). Also return freed pages to the OS
 	// periodically — iOS judges the extension by RSS, and Go's background
 	// scavenger is too lazy for a 50 MB budget. (Android has no such cap,
 	// but the same tuning is a safe footprint reduction there.)
 	debug.SetMemoryLimit(30 << 20) // 30 MB ceiling for the whole Go runtime
-	debug.SetGCPercent(20)
+	debug.SetGCPercent(50)
 	go func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
+			pauseWhileDormant(stop)
 			select {
 			case <-stop:
 				return
@@ -319,6 +321,7 @@ func Stop() {
 		tunFile = nil
 	}
 	running = false
+	statStop()
 	// Flush and release the file so the app never shares a half-written tail.
 	stopMobileLog()
 }

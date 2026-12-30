@@ -8,10 +8,11 @@ package main
 //   - APGO_STATE_KEY_FILE: a mounted Kubernetes or Docker secret;
 //   - $CREDENTIALS_DIRECTORY/apgo-state-key: a systemd credential, which
 //     systemd can bind to the machine's TPM;
-//   - on macOS and Windows, this computer's own store (statekey_<os>.go),
-//     readable by root / SYSTEM only. The client creates the key on its first
-//     start. The desktop app keeps a copy in the login Keychain (DPAPI on
-//     Windows), because it edits client.yaml while the client may be stopped.
+//   - on macOS and Windows, and with the app for Linux desktops, this computer's
+//     own store (statekey_<os>.go), readable by root / SYSTEM only. The client
+//     creates the key on its first start. The app keeps a copy in the login
+//     Keychain (DPAPI on Windows, the keyring on Linux), because it edits
+//     client.yaml while the client may be stopped.
 //
 // With none of these the files stay as they were, protected by their
 // permissions alone, and the log says so: a key stored next to the files it

@@ -251,8 +251,16 @@ func (t *SessionTable) evictLoop() {
 	ticker := time.NewTicker(sessionEvictInterval)
 	defer ticker.Stop()
 	for {
+		if pauseWhileDormant(t.stopCh) {
+			// Nothing was heard for hours, as agreed. The peers get the time to
+			// answer first.
+			ticker.Reset(sessionEvictInterval)
+		}
 		select {
 		case <-ticker.C:
+			if dormant.Load() {
+				continue
+			}
 			t.evictStale()
 		case <-t.stopCh:
 			return

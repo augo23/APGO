@@ -21,12 +21,13 @@ every setting for servers.
 | On | How |
 |---|---|
 | macOS, Windows | Install the app from [apgoverlay.com](https://www.apgoverlay.com). The command comes with it. On Windows, open a new terminal after installing. |
-| Linux | `./easy-deploy.sh` in this repository starts APGO in containers and sets the command up ([more](#run-a-node-on-a-server)). |
+| Linux desktop | Install the app's `.deb`, `.rpm` or `.tar.gz` ([which one](../linux/README.md)). The command comes with it. |
+| Linux server | `./easy-deploy.sh` in this repository starts APGO in containers and sets the command up ([more](#run-a-node-on-a-server)). |
 | OpenWrt, pfSense, OPNsense | It is part of the package: [OpenWrt](../openwrt/README.md), [pfSense](../pfsense/README.md). |
 
-On a Mac or a Windows PC, `apgo connect` starts APGO and `apgo disconnect` stops
-it. It asks for the computer's password, like the app does. On a server it always
-runs.
+With the app, on a Mac, a Windows PC or a Linux desktop, `apgo connect` starts
+APGO and `apgo disconnect` stops it. It asks for the computer's password, like the
+app does. On a server it always runs.
 
 ## Your first network
 
@@ -462,7 +463,7 @@ could not find its network, so it keeps the trackers on and says so in the log.
 | `EXIT_NODE` | `exit_node` | off | Let your devices use this device's internet connection. |
 | `EXIT_ALLOW_LAN` | `exit_allow_lan` | off | Also let them into this device's local network. |
 | `USE_EXIT` | `use_exit` | off | Send this device's internet traffic through an exit node. |
-| `VPN_ROUTES` | `vpn_routes` | off | On Linux: let `USE_EXIT` cover [everything this machine starts](#full-vpn-on-linux). macOS and Windows always do that. |
+| `VPN_ROUTES` | `vpn_routes` | off | On Linux: let `USE_EXIT` cover [everything this machine starts](#full-vpn-on-linux). The app does that on every system. |
 | `EXIT_PEER` | `exit_peer` | the fastest | Always this one: a name or address. `public`: only public ones. |
 | `USE_PUBLIC_EXITS` | `use_public_exits` | off | Use a public exit node if none of yours is online. |
 | `STATIC_PUBLIC_EXITS` | `static_public_exits` | | Public exit nodes to try as well, `address:port` with commas. |
@@ -585,6 +586,7 @@ curl --unix-socket /shared/control.sock http://apgo/api/info
 |---|---|
 | Containers | `/shared/control.sock` |
 | OpenWrt, pfSense | `/var/run/apgo/control.sock` |
+| Linux desktop app | `/run/apgo/control.sock` |
 | macOS | `/Library/Application Support/APGO/control.sock` |
 | Windows | `%USERPROFILE%\.apgo\control.sock` |
 

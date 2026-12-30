@@ -11,7 +11,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -39,7 +38,7 @@ func doConnect() {
 	// this app has it. Starting a second one would not help.
 	info, up := fetchInfo()
 	if clientLocked.Load() {
-		notify(lockedHelp)
+		notify(lockedHelp())
 		doSettings()
 		return
 	}
@@ -96,24 +95,6 @@ func notify(msg string) {
 	ps := fmt.Sprintf("Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show(%s,'APGO')", psQuote(msg))
 	// Fire-and-forget so it doesn't block the tray loop.
 	_ = exec.Command(psExe(), "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps).Start()
-}
-
-// promptPassword shows a masked WinForms input box; "" if cancelled. The title
-// is passed via the environment to avoid quoting problems.
-func promptPassword(title string) string {
-	ps := `Add-Type -AssemblyName System.Windows.Forms,System.Drawing;` +
-		`$f=New-Object Windows.Forms.Form;$f.Text='APGO';$f.Width=410;$f.Height=170;$f.StartPosition='CenterScreen';$f.TopMost=$true;` +
-		`$l=New-Object Windows.Forms.Label;$l.Text=$env:APGO_PROMPT;$l.AutoSize=$true;$l.Top=14;$l.Left=14;$f.Controls.Add($l);` +
-		`$t=New-Object Windows.Forms.TextBox;$t.UseSystemPasswordChar=$true;$t.Top=46;$t.Left=14;$t.Width=366;$f.Controls.Add($t);` +
-		`$b=New-Object Windows.Forms.Button;$b.Text='OK';$b.Top=84;$b.Left=296;$b.Width=84;$b.DialogResult='OK';$f.Controls.Add($b);$f.AcceptButton=$b;` +
-		`if($f.ShowDialog() -eq 'OK'){[Console]::Out.Write($t.Text)}`
-	cmd := exec.Command(psExe(), "-NoProfile", "-STA", "-Command", ps)
-	cmd.Env = append(os.Environ(), "APGO_PROMPT="+title)
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimRight(string(out), "\r\n")
 }
 
 func openBrowser(url string) {

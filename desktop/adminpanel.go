@@ -215,18 +215,7 @@ func localOnly(next http.Handler) http.Handler {
 }
 
 func openAdminPanel() {
-	if adminAddr == "" {
-		notify("Admin panel isn't ready yet.")
-		return
-	}
 	openPanel("/")
-}
-
-func openAdminKeyPage() {
-	if adminAddr == "" {
-		return
-	}
-	openPanel("/adminkey")
 }
 
 // pushAdminPubKey tells the local running client the admin public key so it
@@ -237,38 +226,6 @@ func pushAdminPubKey(pub string) {
 	}
 	body, _ := json.Marshal(map[string]string{"pubkey": pub})
 	_, _, _ = ctlDo("POST", "/api/set-admin-pubkey", body)
-}
-
-// setupAdminKey creates the network admin signing key (or shows the existing
-// public key). Run it once, then put the shown ADMIN_PUBLIC_KEY on every node.
-func setupAdminKey() {
-	if adminKeyAvailable() {
-		openAdminKeyPage()
-		return
-	}
-	pw := promptPassword("Set a password for the network admin signing key (min 12 characters):")
-	if pw == "" {
-		return
-	}
-	// Ask twice — a typo here would leave the signing key permanently locked
-	// behind a password nobody knows.
-	if promptPassword("Confirm the admin key password:") != pw {
-		notify("Admin key: the passwords didn't match — nothing was created. Try again.")
-		return
-	}
-	pub, err := genAdminKey(pw)
-	if err != nil {
-		notify("Admin key: " + err.Error())
-		return
-	}
-	// Store the public key in the config (so the client trusts + auto-seeds it
-	// on the next connect) and push it to a running client now.
-	c := loadConfig()
-	c.AdminPublicKey = pub
-	_ = saveConfig(c)
-	safeGo("push-admin-pubkey", func() { pushAdminPubKey(pub) })
-	notify("Admin key created. " + newNetworkZTMessage(pw))
-	openAdminKeyPage()
 }
 
 // --- auth helpers --------------------------------------------------------
@@ -363,7 +320,7 @@ func handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if !setupTokenOK(r.FormValue("k")) {
+	if !setupTokenOK(r.FormValue("k")) && !peerIsMe(r) {
 		setupBlocked(w) // not opened from the app (setuptoken.go)
 		return
 	}
@@ -471,7 +428,7 @@ func setupPage(msg string) string {
 	}
 	return authCard("Create dashboard login",
 		`<input type="hidden" name="k" value="`+htmlEsc(setupToken)+`">
-		<p style="color:var(--muted);font-size:13px;text-align:center;margin:0 0 6px">Set a username and password for this Mac's admin panel.</p>
+		<p style="color:var(--muted);font-size:13px;text-align:center;margin:0 0 6px">Set a username and password for this computer's admin panel.</p>
 		<label>Username</label><input name="username" autofocus spellcheck="false" autocapitalize="off">
 		<label>Password</label><input name="password" type="password">
 		<label>Confirm password</label><input name="password2" type="password">
@@ -723,8 +680,8 @@ func trustOfferedKey(fp string) string {
 
 func adminKeyPageHTML(msg string) string {
 	pub := adminPublicKeyB64()
-	body := `<p>No admin key is set up on this Mac yet. Use the menu-bar item
-	<b>Set up admin key…</b> to create one.</p>`
+	body := `<p>No admin key is set up on this computer yet. You can create one in
+	<a href="/settings">Settings</a>.</p>`
 	if foreignAdminKeyFile() {
 		body += `<p>The admin key file on this computer belongs to a different
 		network, so it is not used here. Creating a key moves it aside (it is

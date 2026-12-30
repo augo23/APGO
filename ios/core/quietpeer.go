@@ -58,6 +58,10 @@ package overlaymobile
 // session, or a new handshake, also ends the holds on the peer's other sessions:
 // the phone is back, and a route it does not come back on is dead.
 //
+// A phone on hold can still send a user's packet over a held session, without
+// ending the hold. It repeats the hold first: that says where it is by now, and
+// that this is the route to answer on.
+//
 //	OVLYCTL1 L 'n' 0 0                send me your signed records (recordsync.go)
 //
 // The frame travels inside the encrypted session, so only the peer itself can
@@ -90,6 +94,9 @@ const (
 	// quietRefreshEvery is how often we look whether a quiet peer still misses a
 	// signed record (recordsync.go). Only when it asks, so its radio is up anyway.
 	quietRefreshEvery = time.Minute
+	// holdRepeat: a hold repeated sooner than this was only sent again because
+	// our answer to it was lost.
+	holdRepeat = 5 * time.Second
 	// holdMax bounds how long a peer may put a session on hold.
 	holdMax = 24 * time.Hour
 )
@@ -113,6 +120,11 @@ type quietState struct {
 	// holdUntil is when the hold on this session ends (UnixNano, 0 = none).
 	// Set at both ends.
 	holdUntil atomic.Int64
+	// heldAt is when the peer last asked for the hold.
+	heldAt atomic.Int64
+	// phone: the peer has asked for quiet before, so silence means that it
+	// sleeps. It calls us when it is back.
+	phone atomic.Bool
 
 	timerMu sync.Mutex
 	timer   *time.Timer // speaks up when the peer misses a round
@@ -212,8 +224,15 @@ func handleQuietFrame(body []byte, raddr *net.UDPAddr) {
 		handleRecordRequest(raddr, s)
 	case quietHold:
 		if hold := arg * time.Minute; hold > 0 && hold <= holdMax {
-			s.quiet.holdUntil.Store(time.Now().Add(hold).UnixNano())
+			now := time.Now()
+			again := s.held() && now.UnixNano()-s.quiet.heldAt.Load() > int64(holdRepeat)
+			s.quiet.holdUntil.Store(now.Add(hold).UnixNano())
+			s.quiet.heldAt.Store(now.UnixNano())
+			s.quiet.phone.Store(true)
 			s.stopQuietTimer()
+			if again {
+				takeHeldRoute(s, raddr)
+			}
 			if GlobalConn != nil {
 				_ = sendPacket(GlobalConn, raddr, s, buildHoldFrame(quietHeld, hold))
 			}
@@ -226,6 +245,7 @@ func handleQuietFrame(body []byte, raddr *net.UDPAddr) {
 		if self := quietSelf.Load(); self > 0 && every == time.Duration(self) {
 			s.quiet.agreedAt.Store(time.Now().UnixNano())
 			s.quiet.agreed.Store(self)
+			noteOldPeer(s)
 		}
 	case quietAsk:
 		wasHeld := s.quiet.holdUntil.Swap(0) != 0
@@ -243,6 +263,7 @@ func handleQuietFrame(body []byte, raddr *net.UDPAddr) {
 		}
 		s.quiet.askedAt.Store(time.Now().UnixNano())
 		s.quiet.asked.Store(int64(every))
+		s.quiet.phone.Store(true)
 		if GlobalConn != nil {
 			_ = sendPacket(GlobalConn, raddr, s, buildQuietFrame(quietAgree, every))
 			sendQuietBeat(raddr, s)
@@ -271,6 +292,20 @@ func endOtherHolds(s *session) {
 	for _, o := range GlobalSessions.byAddr {
 		if o != s && o.peerStatic == s.peerStatic {
 			o.quiet.holdUntil.Store(0)
+		}
+	}
+}
+
+// takeHeldRoute sends what is for the peer behind s to raddr, where it has just
+// used a session it has on hold. Its other routes may lead to where it was before.
+func takeHeldRoute(s *session, raddr *net.UDPAddr) {
+	endOtherHolds(s)
+	if GlobalSessions == nil || s.peerStatic == ([32]byte{}) {
+		return
+	}
+	for _, a := range GlobalSessions.EstablishedAddrs() {
+		if o := GlobalSessions.GetByAddr(a); o != nil && o != s && o.peerStatic == s.peerStatic {
+			ipLearning.RemapAddr(a, raddr)
 		}
 	}
 }

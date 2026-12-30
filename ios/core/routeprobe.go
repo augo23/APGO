@@ -73,6 +73,7 @@ func routeProbeLoop() {
 	defer t.Stop()
 	var table *SessionTable
 	for range t.C {
+		pauseWhileDormant(nil)
 		cur := GlobalSessions
 		if table == nil {
 			table = cur

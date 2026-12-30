@@ -1,0 +1,30 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=APGO
+GenericName=Private Network
+Comment=Join your devices into one private, encrypted network
+Exec=/usr/libexec/apgo/APGO
+TryExec=/usr/libexec/apgo/APGO
+Icon=org.apgo.desktop
+Terminal=false
+StartupNotify=false
+Categories=Network;RemoteAccess;
+Keywords=vpn;overlay;mesh;p2p;private network;zero trust;
+Actions=settings;connect;disconnect;quit;
+
+[Desktop Action settings]
+Name=Settings
+Exec=/usr/libexec/apgo/APGO --settings
+
+[Desktop Action connect]
+Name=Connect
+Exec=/usr/libexec/apgo/APGO --connect
+
+[Desktop Action disconnect]
+Name=Disconnect
+Exec=/usr/libexec/apgo/APGO --disconnect
+
+[Desktop Action quit]
+Name=Quit the tray app
+Exec=/usr/libexec/apgo/APGO --quit

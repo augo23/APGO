@@ -15,7 +15,7 @@ import (
 var internalSettings = map[string]bool{
 	"HOME": true, "APGO_NET_CHILD": true, "APGO_NETLINK_TEST": true,
 	"APGO_SIGPIPE_CHILD": true, "APGO_SIGPIPE_LOG": true, "CREDENTIALS_DIRECTORY": true,
-	"APGO_TRUST_BASE": true, "APGO_TRUST_DIR": true, "NODE_SETTINGS_IN_CONFIG": true,
+	"APGO_TRUST_BASE": true, "APGO_TRUST_DIR": true, "APGO_KEY_DIR": true, "NODE_SETTINGS_IN_CONFIG": true,
 	"CONTROLLER_BASE_URL": true, "ZERO_TRUST_DEFAULT": true,
 }
 

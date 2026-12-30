@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin || linux
 
 package main
 
@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestMacKeyStore(t *testing.T) {
+func TestFileKeyStore(t *testing.T) {
 	s := fileKeyStore{dir: filepath.Join(t.TempDir(), "APGO")}
 	if _, err := s.load(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("empty store: %v", err)

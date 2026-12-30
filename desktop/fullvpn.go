@@ -94,7 +94,8 @@ func applyExitNodeLive(on bool) string {
 
 // handlePanelNetworkSet persists exit changes made on the MAIN network's row
 // of the dashboard network list (the desktop app owns that config file), then
-// hands the request to the client, which applies them live.
+// hands the request to the client, which applies them live. On Linux, Full VPN
+// over another network needs vpn_routes too, as with `apgo vpn on`.
 func handlePanelNetworkSet(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -123,6 +124,13 @@ func handlePanelNetworkSet(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			registerCurrentProfileUI()
+		}
+	}
+	if cliLinux && req.UseExit != nil {
+		var all map[string]any
+		if json.Unmarshal(body, &all) == nil {
+			all["vpn_routes"] = *req.UseExit
+			body, _ = json.Marshal(all)
 		}
 	}
 	proxyCtl(w, "POST", "/api/network-set", body)

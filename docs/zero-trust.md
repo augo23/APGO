@@ -239,12 +239,13 @@ the internet back only as a reply to a flow it saw going out.
 
 ## Trust anchors on desktop nodes
 
-The desktop app runs the client as root (macOS) or SYSTEM (Windows). On a
+The desktop app runs the client as root (macOS, Linux) or SYSTEM (Windows). On a
 zero-trust network, the client's admin pin must not come from a file the
 logged-in user can edit. So the client keeps one trust directory per network in a
 folder only root or SYSTEM can write:
 
 - macOS: `/Library/Application Support/APGO/trust` (`root:wheel`, 755)
+- Linux: `/var/lib/apgo/trust` (`root:root`, 755)
 - Windows: `%ProgramData%\APGO\trust` (writable only by Administrators and SYSTEM)
 
 The client creates a network's directory by itself, as soon as **Zero-trust

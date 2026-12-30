@@ -12,34 +12,40 @@ import (
 	"math"
 )
 
-func iconPNG() []byte {
-	const s = 44
-	img := image.NewNRGBA(image.Rect(0, 0, s, s))
-	black := color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+const iconSize = 44
 
+func iconPNG() []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, iconSize, iconSize))
+	drawMesh(img, color.NRGBA{A: 255})
+	return encodeIcon(img)
+}
+
+func encodeIcon(img image.Image) []byte {
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func drawMesh(img *image.NRGBA, c color.NRGBA) {
 	// Five nodes with one interior hub (index 2), echoing the project logo.
 	nodes := [5][2]int{{11, 13}, {33, 10}, {22, 22}, {12, 34}, {34, 33}}
 
 	// Edges from the hub, then a couple of perimeter links.
 	for i := 0; i < 5; i++ {
 		if i != 2 {
-			drawLine(img, nodes[2], nodes[i], black)
+			drawLine(img, nodes[2], nodes[i], c)
 		}
 	}
-	drawLine(img, nodes[0], nodes[1], black)
-	drawLine(img, nodes[3], nodes[4], black)
+	drawLine(img, nodes[0], nodes[1], c)
+	drawLine(img, nodes[3], nodes[4], c)
 
 	for i, n := range nodes {
 		r := 3
 		if i == 2 {
 			r = 4
 		}
-		fillDisc(img, n[0], n[1], r, black)
+		fillDisc(img, n[0], n[1], r, c)
 	}
-
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
 }
 
 func fillDisc(img *image.NRGBA, cx, cy, r int, c color.NRGBA) {
