@@ -88,8 +88,9 @@ func gossipedAdminKeyFile() (adminKeyFile, bool) {
 	return akf, true
 }
 
-// distributeSealedKey hands the ciphertext blob to our client, which stores it
-// and gossips it to every node. It reports whether the client accepted it.
+// distributeSealedKey hands the ciphertext blob to our client, which keeps it on
+// this node and takes the public key in it for the network's. It reports whether
+// the client accepted it.
 func distributeSealedKey(akf adminKeyFile) error {
 	blob, err := json.Marshal(akf)
 	if err != nil {
@@ -246,13 +247,13 @@ func changeAdminPassword(oldPw, newPw string) error {
 
 // signRevocation decrypts the admin key with password and signs a revoke/restore
 // for targetPubB64.
-func signRevocation(password, targetPubB64, action string, rootOnly bool) (SignedRevocation, error) {
+func signRevocation(at ztAt, password, targetPubB64, action string) (SignedRevocation, error) {
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
 
 	seq := time.Now().UnixNano()
 	ts := time.Now().Unix()
-	sig, err := adminSignB64(password, []byte(canonicalRevocation(action, targetPubB64, seq, ts)), rootOnly)
+	sig, err := adminSignOn(at, password, []byte(canonicalRevocation(action, targetPubB64, seq, ts)), false)
 	if err != nil {
 		return SignedRevocation{}, err
 	}
@@ -289,12 +290,6 @@ func signProvision(password, targetPubB64, address, name string) (SignedProvisio
 	}, nil
 }
 
-// signApproval signs an admission approve/deny for a device static key.
-// signApproval signs an approval for the main network.
-func signApproval(password, targetPubB64, action string) (SignedApproval, error) {
-	return signApprovalBound(password, targetPubB64, action, networkTagOn(mainCtlSocket()), false)
-}
-
 // signNetworkConfig signs a network name + PSK rotation with a fresh epoch.
 func signNetworkConfig(password, name, psk string) (SignedNetworkConfig, error) {
 	adminKeyMu.Lock()
@@ -324,35 +319,16 @@ func signNetworkPolicy(password, targetPubB64 string, postQuantum bool) (SignedP
 		Sig: sig}, nil
 }
 
-// bootstrapApprovals approves this device + all current peers when the admin key
-// is created, so admission control only gates devices connecting from now on.
+// bootstrapApprovals is called right after an admin key was created. It approves
+// this device, and on a network from before zero trust that is still open also
+// the devices that are connected: they belong to it already. On a new network
+// whoever connected before there was an admin waits like any other device.
 func bootstrapApprovals(password string) {
-	pubs := map[string]bool{}
-	if _, body, err := ctlDo("GET", "/api/info", nil); err == nil {
-		var m struct {
-			PubKey string `json:"public_key"`
-		}
-		if json.Unmarshal(body, &m) == nil && m.PubKey != "" {
-			pubs[m.PubKey] = true
-		}
-	}
-	if _, body, err := ctlDo("GET", "/api/sessions", nil); err == nil {
-		var sess []struct {
-			PubKey string `json:"pubkey"`
-		}
-		if json.Unmarshal(body, &sess) == nil {
-			for _, s := range sess {
-				if s.PubKey != "" {
-					pubs[s.PubKey] = true
-				}
-			}
-		}
-	}
-	for pub := range pubs {
-		if rec, err := signApproval(password, pub, "approve"); err == nil {
-			if blob, err := json.Marshal(rec); err == nil {
-				_, _, _ = ctlDo("POST", "/api/approve-signed", blob)
-			}
+	z, err := fetchZT(ztMain())
+	closed := err == nil && z.Active
+	for _, d := range listDevices(ztMain()) {
+		if d.Self || !closed {
+			_ = approveOn(ztMain(), password, d.PubKey, "approve")
 		}
 	}
 }

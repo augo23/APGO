@@ -79,6 +79,7 @@ func installTestAdminKey(t *testing.T, password string) {
 // derivation or the signature scheme drifts from the desktop signer, approvals
 // from mobile are silently IGNORED by every peer rather than rejected loudly.
 func TestMobileSignedApprovalVerifies(t *testing.T) {
+	olderNetwork(t)
 	const pw = "correct horse battery staple"
 	installTestAdminKey(t, pw)
 

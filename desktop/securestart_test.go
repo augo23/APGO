@@ -76,9 +76,6 @@ func TestSecureStart(t *testing.T) {
 		t.Fatal("the new admin key counts as the previous network's")
 	}
 
-	f.mu.Lock()
-	f.localRequired = true
-	f.mu.Unlock()
 	f.moveTo(n.Name, n.PSK)
 	for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if got := f.steps(); slices.Contains(got, "mode") {
@@ -106,16 +103,15 @@ func TestSecureStartInterrupted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.localRequired = true
 	f.moveTo(n.Name, n.PSK)
-	z, err := fetchZT()
+	z, err := fetchZT(ztMain())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := summarizeZT(z, listDevices(), false); s.State != "unfinished" || !s.RootHere {
+	if s := summarizeZT(ztMain(), z, listDevices(ztMain()), true); s.State != "setup" || !s.Blocks || !s.RootHere {
 		t.Fatalf("summary %+v", s)
 	}
-	if _, err := upgradeNetwork(ztTestPassword, 0); err != nil {
+	if _, err := upgradeNetwork(ztMain(), ztTestPassword, 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.steps(); got[0] != "sealed" || got[len(got)-1] != "mode" {

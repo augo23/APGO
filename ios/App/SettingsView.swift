@@ -52,6 +52,7 @@ struct SettingsView: View {
     @State private var rendezvousPass = ""
     @State private var rendezvousToken = ""
     @State private var rendezvousUsesToken = false
+    @State private var rendezvousStatus = ""   // from the running tunnel
 
     var body: some View {
         NavigationStack {
@@ -111,7 +112,7 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
 
-                Section("Zero trust") {
+                Section("Network admin") {
                     TextField("Admin key fingerprint (sha256:\u{2026})", text: Binding(
                         get: { config.adminKeyFP ?? "" },
                         set: { v in
@@ -122,11 +123,7 @@ struct SettingsView: View {
                         .font(.footnote.monospaced())
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Toggle("Zero-trust network", isOn: Binding(
-                        get: { config.zeroTrust ?? false },
-                        set: { config.zeroTrust = $0 ? true : nil }))
-                        .disabled(config.adminKeyFP == nil)
-                    Text("Devices are admitted only with a short-lived certificate signed by an admin, and this device never trusts an admin key a peer offers. Set by a zero-trust join QR; needs the admin key fingerprint. Reconnect to apply.")
+                    Text("The only admin key this phone trusts. The join QR fills it in.")
                         .font(.footnote).foregroundStyle(.secondary)
                     if let l = ztLine {
                         Text(l).font(.footnote)
@@ -170,8 +167,9 @@ struct SettingsView: View {
                 } header: {
                     Text("Discovery")
                 } footer: {
-                    Text("How this device finds the others. One must stay on, and rendezvous only counts once it has a server. The DHT uses a little more data and battery. An admin panel's setting for this device wins. Reconnect to apply.")
+                    Text("How this device finds the others. One must stay on, and rendezvous only counts once it has a server. Trackers can go off once your rendezvous server is connected and all your devices use it. The DHT uses a little more data and battery. An admin panel's setting for this device wins. Reconnect to apply.")
                 }
+                .task { rendezvousStatus = await tunnel?.fetchText("rendezvous") ?? "" }
 
                 if rendezvousOn {
                     Section {
@@ -189,6 +187,9 @@ struct SettingsView: View {
                                 .autocorrectionDisabled()
                                 .textInputAutocapitalization(.never)
                                 .keyboardType(.URL)
+                        }
+                        if rendezvousActive && !rendezvousStatus.isEmpty {
+                            Text(rendezvousStatus).font(.footnote).foregroundStyle(.secondary)
                         }
                         if !rendezvousActive {
                             Label("Add a server, or switch rendezvous off above.", systemImage: "exclamationmark.triangle.fill")
@@ -391,10 +392,11 @@ struct SettingsView: View {
                 let hours = ((c["expires_in"] as? NSNumber)?.int64Value ?? 0) / 3600
                 ztLine = "Certificate valid for \(hours) h (\(c["overlay_ip"] as? String ?? ""))"
             } else {
-                ztLine = "Zero trust is enforced and this device has NO valid certificate \u{2014} ask an admin to approve it."
+                ztLine = "This phone has no valid certificate: an admin has to approve it."
             }
-        } else if st["warn_only"] as? Bool == true {
-            ztLine = "Zero trust announced; enforced soon."
+        } else if let at = [st["enforce_after"], st["move_ends"]].compactMap({ ($0 as? NSNumber)?.doubleValue }).first(where: { $0 > 0 }) {
+            let day = Date(timeIntervalSince1970: at).formatted(date: .abbreviated, time: .shortened)
+            ztLine = "From \(day) on this network lets in only devices with a certificate."
         } else {
             ztLine = nil
         }

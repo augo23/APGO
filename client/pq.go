@@ -143,12 +143,18 @@ func pqAEADFromSecret(ss []byte) (cipher.AEAD, error) {
 	return chacha20poly1305.New(key)
 }
 
-// buildPQOffer (initiator) generates a fresh ML-KEM keypair and returns an
-// "OVLYCTL1M<pubkey>" control frame, remembering the private key for this peer.
+// buildPQOffer (initiator) returns the offer for a peer that takes part in the
+// post-quantum layer, or nil.
 func buildPQOffer(peer [32]byte) []byte {
-	if !pqEnabled {
+	if !pqEnabled || peerPQOff(peer) {
 		return nil
 	}
+	return pqOfferFrame(peer)
+}
+
+// pqOfferFrame generates a fresh ML-KEM keypair and returns an
+// "OVLYCTL1M<pubkey>" control frame, remembering the private key for this peer.
+func pqOfferFrame(peer [32]byte) []byte {
 	// Idempotent: resend the SAME public key on retransmit instead of a fresh
 	// keypair. Regenerating each time raced with in-flight replies (a reply to an
 	// earlier offer decapsulated against a newer key and silently failed), so the
@@ -322,6 +328,11 @@ func pqUnwrap(peer [32]byte, pt []byte) ([]byte, bool) {
 // key). Clearing on teardown makes both sides start clean and reconverge.
 func pqForget(peer [32]byte) {
 	pqOfferStartOver(peer)
+	pqDropKey(peer)
+}
+
+// pqDropKey stops wrapping what goes to peer, without giving it fresh offers.
+func pqDropKey(peer [32]byte) {
 	pqMu.Lock()
 	delete(pqPeers, peer)
 	pqMu.Unlock()

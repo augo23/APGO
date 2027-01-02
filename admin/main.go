@@ -177,6 +177,8 @@ func panelMux() *http.ServeMux {
 	mux.HandleFunc("/api/network-profile", requireAuthAPI(handleAPINetworkProfile))
 	mux.HandleFunc("/api/netshares", requireAuthAPI(handleAPINetShares))
 	mux.HandleFunc("/api/net-sessions", requireAuthAPI(handleAPINetSessions))
+	mux.HandleFunc("/api/net-status", requireAuthAPI(handleGuestStatus))
+	mux.HandleFunc("/api/net-invite", requireAuthAPI(handleGuestInvite))
 	mux.HandleFunc("/api/share", requireAuthAPI(handleAPIShare))
 	mux.HandleFunc("/network-setup", handleNetworkSetup)
 	registerZT(mux)
@@ -754,7 +756,7 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			loginSucceeded(ip)
-			fmt.Fprint(w, adminKeyPage("Admin key bound to this network and distributed to every node."))
+			fmt.Fprint(w, adminKeyPage("Admin key bound to this network."))
 			return
 		}
 		// Change password if a usable signing key is present; otherwise create one.
@@ -768,7 +770,7 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			loginSucceeded(ip)
-			fmt.Fprint(w, adminKeyPage("Network admin password changed — the re-encrypted key is being distributed to every node."))
+			fmt.Fprint(w, adminKeyPage("Network admin password changed."))
 			return
 		}
 		if r.FormValue("password") != r.FormValue("confirm_password") {
@@ -779,13 +781,7 @@ func handleAdminKey(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, adminKeyPage(err.Error()))
 			return
 		}
-		msg := "Admin key created. "
-		if r.FormValue("zero_trust") == "on" {
-			msg += newNetworkZTMessage(r.FormValue("password"))
-		} else {
-			msg += "Zero trust is off, as you chose: any device with the network key can connect. The encrypted admin key is being distributed to every node."
-		}
-		fmt.Fprint(w, adminKeyPage(msg))
+		fmt.Fprint(w, adminKeyPage("Admin key created. "+newAdminMessage(r.FormValue("password"))))
 		return
 	}
 	fmt.Fprint(w, adminKeyPage(""))
@@ -798,11 +794,11 @@ func adminKeyPage(msg string) string {
 	}
 	inner, offers := "", ""
 	if akf, ok := currentAdminKeyFile(); ok && akf.PublicKey != "" {
-		inner = `<p class="sub">The network admin key is set up and distributed (encrypted) to every node, so you can sign from any node with the network admin password. Its public key:</p>
+		inner = `<p class="sub">The network admin key is set up. It is kept on this node, encrypted with the network admin password: back it up. Another node can become an admin device with a key of its own on the Zero trust page. Its public key:</p>
   <textarea readonly onclick="this.select()">ADMIN_PUBLIC_KEY=` + html.EscapeString(akf.PublicKey) + `</textarea>
   <p class="sub" style="margin-top:12px">Its fingerprint. Devices that join with the join QR pin it automatically; on nodes configured by hand, set it as <code>ADMIN_KEY_FP</code> (or <code>admin_key_fp</code> in the config) so they refuse any other admin key a peer offers:</p>
   <textarea readonly onclick="this.select()" style="height:48px">ADMIN_KEY_FP=` + html.EscapeString(adminKeyFingerprintB64(akf.PublicKey)) + `</textarea>
-  <p class="sub" style="margin-top:18px">Change the network admin password (re-encrypts and re-distributes the key):</p>
+  <p class="sub" style="margin-top:18px">Change the network admin password (re-encrypts the key):</p>
   <label>Current network admin password</label><input name="current_password" type="password">
   <label>New network admin password (min 12 characters)</label><input name="new_password" type="password">
   <label>Confirm new network admin password</label><input name="confirm_password" type="password">
@@ -812,7 +808,7 @@ func adminKeyPage(msg string) string {
 		offers = adminOffersHTML(adminKeyOffers())
 		if networkHasAdminKey() {
 			// A public key is trusted but the encrypted signing key isn't here.
-			note = `<p class="msg">This node trusts an admin key but the encrypted signing key hasn't reached it. If the network already has one, it should sync within a few keepalive cycles once connected. If this is a fresh network (or a leftover key from a previous one), create a new key below — it will replace the trusted one.</p>`
+			note = `<p class="msg">This node trusts an admin key, but the signing key is on another node. Approve devices there, or make this node an admin device too on the <a href="/zero-trust">Zero trust page</a>. Only if this is a fresh network with a leftover key from a previous one, create a new key below: it replaces the trusted one.</p>`
 		}
 		if foreignAdminKeyFile() {
 			// adminkeybind.go: a key file from a different network is here.
@@ -824,11 +820,10 @@ func adminKeyPage(msg string) string {
 			inner = `<h2 style="font-size:16px;margin:26px 0 6px;padding-top:18px;border-top:1px solid var(--line)">Or create a new one</h2>
   <p class="msg" style="text-align:left">Only if you are sure this network has no admin yet. A second admin key splits the network.</p>`
 		}
-		inner += `<p class="sub">No network admin key here yet. Create one to enable signed, network-wide revocations, approvals, and IP/name changes — the encrypted key is distributed to every node so you can manage from anywhere with the <b>network admin password</b>. This is separate from your dashboard login.</p>
+		inner += `<p class="sub">No network admin key here yet. Without one nobody can let a device in. Create it to approve and revoke devices and to change their names and addresses, with the <b>network admin password</b>. This is separate from your dashboard login.</p>
   <label>Set the network admin password (min 12 characters)</label><input name="password" type="password" autofocus>
   <label>Confirm the network admin password</label><input name="confirm_password" type="password">
-  <label style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" name="zero_trust" checked style="width:auto;margin-top:4px"> <span>Zero trust (recommended)</span></label>
-  <p class="sub">A device gets in only after you approve it, not just because it knows the network key. Signing stays on this machine: other nodes get no copy of the admin key, so back up this one, and certify other admin devices on the Zero trust page. Public exit nodes are switched off.</p>
+  <p class="sub">A device gets in only after you approve it, not just because it knows the network key. Signing stays on this machine: other nodes get no copy of the admin key, so back up this one, and certify other admin devices on the Zero trust page.</p>
   <button type="submit">Create network admin key</button>` + note
 	}
 	return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
@@ -1062,8 +1057,7 @@ func handleAPIRevoke(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "peer public key required", http.StatusBadRequest)
 			return
 		}
-		other := otherNetwork(req.Net)
-		if req.Password == "" && passwordNeeded(other) {
+		if req.Password == "" && passwordNeededOn(ztAt(sock), false) {
 			http.Error(w, "admin password required", http.StatusUnauthorized)
 			return
 		}
@@ -1071,7 +1065,7 @@ func handleAPIRevoke(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "restore" {
 			action = "restore"
 		}
-		rec, err := signRevocation(req.Password, req.PubKey, action, other)
+		rec, err := signRevocation(ztAt(sock), req.Password, req.PubKey, action)
 		if err == errWrongPassword {
 			http.Error(w, "incorrect admin password", http.StatusUnauthorized)
 			return

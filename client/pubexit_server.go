@@ -8,6 +8,9 @@ package main
 //
 //   - OFF unless explicitly enabled, and only allowed on a node that has
 //     already opted into public service (DHT on AND public relay on);
+//   - the network admin's decision under zero trust: this node serves only while
+//     it has a valid certificate and an admin-signed setting for it says
+//     public_exit (pxPermission). Strangers never become members by using it;
 //   - metered by its own bandwidth budget (separate from the relay and the
 //     internal exit), plus a per-client rate and a per-client new-flow rate;
 //   - limited in clients, sessions per source address and handshake rate;
@@ -86,6 +89,7 @@ type pxPending struct {
 
 type pxServer struct {
 	enabled atomic.Bool
+	wanted  atomic.Bool // switched on; not enabled while the admin's permission is missing
 	conn    *net.UDPConn
 	static  noise.DHKey // loaded on first enable (nodes that never serve create no key)
 	keyPath string
@@ -221,26 +225,54 @@ func publicExitPrereqs() string {
 	return "a public exit node must also have " + strings.Join(missing, " and ") + " turned on"
 }
 
+// pxPermission says why this node may not serve strangers yet, or "". Under
+// zero trust the network's admin decides that, not the device alone: with a
+// signed setting for this node, which counts only while its certificate does.
+func pxPermission() string {
+	if !ztActive() {
+		return ""
+	}
+	if !ztCertValid(gKP.pub) {
+		return "an admin has to approve this device first"
+	}
+	if on := effectiveNodeConfig(selfPubB64()).PublicExit; on == nil || !*on {
+		return "an admin has to allow it for this device (public_exit=on)"
+	}
+	return ""
+}
+
+// stop ends the service without changing what was asked for.
+func (s *pxServer) stop() {
+	if s.enabled.Swap(false) {
+		n := s.closeAll()
+		log.Printf("[public-exit] public exit node OFF — closed %d client session(s)", n)
+	}
+}
+
 // SetEnabled switches public-exit service. Enabling checks the prerequisites
 // and sets up the address pool and OS NAT first; it fails (and stays off)
-// rather than advertise a service it cannot safely provide.
+// rather than advertise a service it cannot safely provide. If only the admin's
+// permission is missing it waits for that: the janitor starts it then.
 func (s *pxServer) SetEnabled(on bool) error {
 	if !on {
-		if s.enabled.Swap(false) {
-			n := s.closeAll()
-			log.Printf("[public-exit] public exit node OFF — closed %d client session(s)", n)
-		}
+		s.wanted.Store(false)
+		s.stop()
 		return nil
 	}
 	if s.enabled.Load() {
 		return nil
 	}
-	if ztRequired() {
-		return fmt.Errorf("this network is in zero-trust mode, which does not allow serving strangers as a public exit")
-	}
 	if why := publicExitPrereqs(); why != "" {
+		s.wanted.Store(false)
 		return fmt.Errorf("%s", why)
 	}
+	if why := pxPermission(); why != "" {
+		if !s.wanted.Swap(true) {
+			log.Printf("[public-exit] public exit node is waiting: %s", why)
+		}
+		return nil
+	}
+	s.wanted.Store(false) // until it runs: what fails below is not retried
 	s.mu.Lock()
 	if len(s.static.Private) == 0 {
 		s.static = pxLoadStatic(s.keyPath)
@@ -274,6 +306,7 @@ func (s *pxServer) SetEnabled(on bool) error {
 		s.natReady, s.natErr = true, ""
 		s.mu.Unlock()
 	}
+	s.wanted.Store(true)
 	s.enabled.Store(true)
 	st := s.limits.Status()
 	log.Printf("[public-exit] public exit node ON — sharing this connection with any APGO user "+
@@ -380,7 +413,7 @@ func handlePubExitPacket(data []byte, raddr *net.UDPAddr) {
 }
 
 func (s *pxServer) handleHandshake(data []byte, raddr *net.UDPAddr) {
-	if !s.enabled.Load() || ztRequired() {
+	if !s.enabled.Load() {
 		// Deny only a correctly sized hello: never answer junk.
 		if data[1] == pxHello && len(data) == pxHelloSize {
 			s.deny(raddr, pxDenyDisabled)
@@ -857,36 +890,47 @@ func (s *pxServer) janitor() {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
 	for range t.C {
-		now := time.Now()
-		var expired []uint32
-		s.mu.Lock()
-		for id, p := range s.pending {
-			if now.Sub(p.created) > pxHandshakeTTL {
-				delete(s.pending, id)
-				s.decSource(p.addr.IP.String())
+		s.sweep(time.Now())
+	}
+}
+
+// sweep drops what has expired and checks that this node may still serve.
+func (s *pxServer) sweep(now time.Time) {
+	var expired []uint32
+	s.mu.Lock()
+	for id, p := range s.pending {
+		if now.Sub(p.created) > pxHandshakeTTL {
+			delete(s.pending, id)
+			s.decSource(p.addr.IP.String())
+		}
+	}
+	for id, ss := range s.sessions {
+		idle := now.Sub(time.Unix(0, ss.lastSeen.Load())) > pxIdle
+		if idle || now.Sub(ss.created) > pxLease+10*time.Minute {
+			expired = append(expired, id)
+		}
+	}
+	s.mu.Unlock()
+	for _, id := range expired {
+		s.remove(id, true)
+	}
+	if s.enabled.Load() {
+		// The operator's opt-in to public service is the condition for
+		// this one; if they withdraw it, stop.
+		if why := publicExitPrereqs(); why != "" {
+			_ = s.SetEnabled(false)
+			log.Printf("[public-exit] stopped: %s", why)
+		} else if why := pxPermission(); why != "" {
+			s.stop() // still wanted: it goes on once the permission is back
+			log.Printf("[public-exit] paused: %s", why)
+		} else if s.limits.QuotaExceeded() {
+			if n := s.closeAll(); n > 0 {
+				log.Printf("[public-exit] bandwidth quota used up — closed %d client session(s)", n)
 			}
 		}
-		for id, ss := range s.sessions {
-			idle := now.Sub(time.Unix(0, ss.lastSeen.Load())) > pxIdle
-			if idle || now.Sub(ss.created) > pxLease+10*time.Minute {
-				expired = append(expired, id)
-			}
-		}
-		s.mu.Unlock()
-		for _, id := range expired {
-			s.remove(id, true)
-		}
-		if s.enabled.Load() {
-			// The operator's opt-in to public service is the condition for
-			// this one; if they withdraw it, stop.
-			if why := publicExitPrereqs(); why != "" {
-				_ = s.SetEnabled(false)
-				log.Printf("[public-exit] stopped: %s", why)
-			} else if s.limits.QuotaExceeded() {
-				if n := s.closeAll(); n > 0 {
-					log.Printf("[public-exit] bandwidth quota used up — closed %d client session(s)", n)
-				}
-			}
+	} else if s.wanted.Load() && pxPermission() == "" {
+		if err := s.SetEnabled(true); err != nil {
+			log.Printf("[public-exit] public exit node NOT started: %v", err)
 		}
 	}
 }
@@ -907,7 +951,7 @@ func (s *pxServer) advertise() {
 	if gDHT != nil && gDHT.enabled.Load() {
 		gDHT.lookupPeers(pxDirectoryKey(), port)
 	}
-	directoryPeers("public-exit", pxDirectoryKey(), currentTrackers(), port)
+	directoryPeers("public-exit", pxDirectoryKey(), directoryTrackers(), port)
 }
 
 func (s *pxServer) advertiseLoop() {
@@ -924,6 +968,7 @@ type pxServerStatus struct {
 	Enabled       bool            `json:"enabled"`
 	Error         string          `json:"error,omitempty"`
 	Prerequisite  string          `json:"prerequisite,omitempty"`
+	Waiting       string          `json:"waiting,omitempty"` // switched on, but not allowed yet
 	Clients       int             `json:"clients"`
 	MaxClients    int             `json:"max_clients"`
 	PerClientBps  int64           `json:"per_client_bps"`
@@ -958,6 +1003,9 @@ func publicExitStatus() pxServerStatus {
 	}
 	s.mu.Unlock()
 	st.Prerequisite = publicExitPrereqs()
+	if s.wanted.Load() && !st.Enabled {
+		st.Waiting = pxPermission()
+	}
 	st.SessionsTotal = s.statSessions.Load()
 	st.Denied = s.statDenied.Load()
 	st.Filtered = s.statFiltered.Load()

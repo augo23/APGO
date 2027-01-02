@@ -200,11 +200,11 @@ func TestResignUnboundApprovals(t *testing.T) {
 	fc.unbound = []map[string]string{{"pubkey": "QUFB", "action": "approve"}, {"pubkey": "QkJC", "action": "deny"}}
 	fc.mu.Unlock()
 
-	tag := networkTagOn(controlSocket)
+	tag := ztMain().tag()
 	if tag != "tag-net-r" {
 		t.Fatalf("network tag %q", tag)
 	}
-	resignUnboundApprovals(pw, controlSocket, tag, false)
+	resignUnboundApprovals(ztMain(), pw)
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	if len(fc.posted) != 2 {

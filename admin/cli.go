@@ -736,15 +736,19 @@ PATH is how packets get there:
 		{"Internet through another device", "exits", "", "exit nodes and their delay", "json net=", "", cliExits},
 		{"Internet through another device", "exit-node", "[on|off]", "let your devices use this device's internet connection", "json", "", cliExitNode},
 		{"Internet through another device", "public-exit", "[on|off] [up=20mbit] [down=20mbit] [quota=200GB] [max_clients=16]", "let any APGO user use it", "json", `
-Strangers' traffic then leaves from your internet address. It needs the DHT and
-the public relay: apgo discovery dht=on public_relay=on up=20mbit`, cliPublicExit},
+Strangers' traffic then leaves from your internet address. They reach the public
+internet only, never your network. It needs the DHT and the public relay:
+  apgo discovery dht=on public_relay=on up=20mbit
+An admin has to allow it too: apgo set DEVICE public_exit=on`, cliPublicExit},
 
 		{"Finding each other", "discovery", "[NAME=VALUE...]", "trackers, DHT and relays: show or change", "json", `
   dht=on|off                find devices through the BitTorrent DHT
-  trackers=on|off           find devices through trackers
+  trackers=on|off           find devices through public BitTorrent trackers
   use_public_relays=on|off  use strangers' relays if there is no direct path
   public_relay=on|off       be such a relay; needs a limit:
-  up=20mbit down=20mbit quota=200GB`, cliDiscovery},
+  up=20mbit down=20mbit quota=200GB
+One of trackers, DHT and the rendezvous server always stays on. If that is the
+server alone, it has to answer before the change is made.`, cliDiscovery},
 		{"Finding each other", "trackers", "[add|remove URL...]", "the tracker list: show or change", "json", "", cliTrackers},
 		{"Finding each other", "rendezvous", "[URL...|on|off|test|sign-in|sign-out]", "discovery over HTTPS: show or change", "json user=", `
   apgo rendezvous https://rv.example.com   use this server
@@ -845,14 +849,10 @@ func cliStatus(c *cliRun, args []string) error {
 		}
 	}
 	approved := "yes"
-	if i.yes("admission_required") && !i.yes("self_approved") {
+	if cliNoAdmin(i) && i.yes("zero_trust") {
+		approved = "NO: this network has no admin yet"
+	} else if i.yes("admission_required") && !i.yes("self_approved") {
 		approved = "NO: approve it on a device that manages the network, and compare the device code"
-	}
-	zt := "off"
-	if at := i.num("zt_enforce_after"); at > time.Now().Unix() {
-		zt = "on, but blocks nothing before " + time.Unix(at, 0).Format("2006-01-02 15:04")
-	} else if i.yes("zero_trust") {
-		zt = "on"
 	}
 	internet := "this device's own connection"
 	if use, ok := c.internetVia(i); ok {
@@ -870,7 +870,6 @@ func cliStatus(c *cliRun, args []string) error {
 		"Address", i.str("overlay_ip"),
 		"Device code", i.str("device_code"),
 		"Approved", approved,
-		"Zero trust", zt,
 		"Post-quantum", cliOnOff(i.yes("post_quantum")),
 		"Connected to", fmt.Sprintf("%d device(s)", i.num("sessions")),
 		"Internet", internet,
@@ -884,11 +883,24 @@ func cliStatus(c *cliRun, args []string) error {
 	return nil
 }
 
+// cliNoAdmin: the node knows no admin key, and no peer names one either.
+func cliNoAdmin(i cliObj) bool {
+	l, _ := i["admin_key_offers"].([]any)
+	return !i.yes("admin_trusted") && !i.yes("admin_key_pinned") && len(l) == 0
+}
+
 func (c *cliRun) problems(i cliObj) (l []string) {
 	add := func(s string) {
 		if s != "" {
 			l = append(l, s)
 		}
+	}
+	if at := i.num("zt_enforce_after"); !i.yes("zero_trust") && at > time.Now().Unix() {
+		add("This network is from before zero trust. From " + time.Unix(at, 0).Format("2006-01-02 15:04") +
+			" on only devices with a certificate get in. See on a device that manages the network: apgo zt")
+	}
+	if cliNoAdmin(i) {
+		add("This network has no admin yet, and only an admin can let devices in. On its first device: apgo key create")
 	}
 	add(i.obj("ip_conflict").str("reason"))
 	add(i.str("exit_node_error"))
@@ -1048,7 +1060,7 @@ func (c *cliRun) joined() error {
 		return err
 	}
 	c.sayf("This device is on the network, with the address %s.", i.str("overlay_ip"))
-	if i.yes("self_approved") && !i.yes("zero_trust") {
+	if i.yes("self_approved") {
 		return nil
 	}
 	c.sayf("Now approve it on a device that manages the network. Its device code is\n\n    %s\n", cliSafe(i.str("device_code")))
@@ -1591,9 +1603,7 @@ func cliExitNode(c *cliRun, args []string) error {
 		return nil
 	}
 	c.sayf("This device is now an exit node, until it restarts. To keep it, set EXIT_NODE=1.")
-	if i.yes("zero_trust") || i.num("zt_enforce_after") > 0 {
-		c.sayf("On a zero-trust network an admin has to allow it too: apgo set %s exit_node=on", i.str("overlay_ip"))
-	}
+	c.sayf("An admin has to allow it too: apgo set %s exit_node=on", i.str("overlay_ip"))
 	return nil
 }
 
@@ -1611,7 +1621,7 @@ func cliPublicExit(c *cliRun, args []string) error {
 			"Carried", cliBytes(s.num("bytes_carried")),
 			"Upload", cliRate(s.obj("bandwidth").num("up_limit_bytes_per_sec")),
 			"Download", cliRate(s.obj("bandwidth").num("down_limit_bytes_per_sec")),
-			"Missing", s.str("prerequisite"), "Problem", s.str("error"))
+			"Waiting", s.str("waiting"), "Missing", s.str("prerequisite"), "Problem", s.str("error"))
 		return nil
 	}
 	on, err := cliSwitch(args[0])
@@ -1637,18 +1647,30 @@ func cliPublicExit(c *cliRun, args []string) error {
 			return cliUsage(fmt.Sprintf("public-exit has no setting %q. See: apgo help public-exit", k))
 		}
 	}
-	if err := c.post("/api/public-exit", body, nil); err != nil {
+	var s cliObj
+	if err := c.post("/api/public-exit", body, &s); err != nil {
 		return err
+	}
+	me := "this"
+	if c.host.panel == nil {
+		me = "DEVICE"
+		if i, err := c.info(); err == nil && i.str("overlay_ip") != "" {
+			me = cliSafe(i.str("overlay_ip"))
+		}
 	}
 	if !on {
 		c.sayf("This device is no longer a public exit node.")
+		c.sayf("If an admin has allowed it, it is one again after a restart. To end that: apgo set %s public_exit=off", me)
 		return nil
 	}
-	c.sayf("Any APGO user can now use this device's internet connection, until it restarts.")
-	if c.host.panel != nil {
-		c.sayf("To keep it: apgo set this public_exit=on")
-	} else {
-		c.sayf("To keep it, set PUBLIC_EXIT=1.")
+	if why := s.str("waiting"); why != "" {
+		c.sayf("Not yet: %s. This device then starts by itself.", cliSafe(why))
+		c.sayf("An admin does that with: apgo set %s public_exit=on", me)
+		return nil
+	}
+	c.sayf("Any APGO user can now use this device's internet connection.")
+	if len(set) > 0 {
+		c.sayf("Limits given here last until it restarts. An admin can keep them: apgo set %s public_exit_up=20mbit", me)
 	}
 	return nil
 }
@@ -1697,6 +1719,10 @@ func cliDiscovery(c *cliRun, args []string) error {
 		} else {
 			rv += ", " + strings.Join(l, " ")
 		}
+		tip := ""
+		if d.yes("trackers_on") && d.yes("rendezvous_working") {
+			tip = "the rendezvous server answers, so trackers can go once all your devices use it: trackers=off"
+		}
 		pub := cliOnOff(relay.yes("enabled"))
 		if relay.yes("enabled") {
 			b := relay.obj("bandwidth")
@@ -1705,9 +1731,11 @@ func cliDiscovery(c *cliRun, args []string) error {
 		c.facts("Trackers", cliOnOff(d.yes("trackers_on"))+by("trackers_on"),
 			"DHT", fmt.Sprintf("%s, %d nodes known%s", cliOnOff(d.yes("dht_on")), s.obj("dht").num("nodes"), by("dht")),
 			"Rendezvous", rv+by("rendezvous_on"),
+			"", cliRendezvousHealth(d),
 			"Public relays", cliOnOff(s.obj("relay_client").yes("enabled")),
 			"Be a relay", pub,
-			"Note", d.str("forced"))
+			"Note", d.str("forced"),
+			"Tip", tip)
 		return nil
 	}
 	set, err := cliSettings(args)
@@ -1745,6 +1773,24 @@ func cliDiscovery(c *cliRun, args []string) error {
 		return err
 	}
 	return cliDiscovery(c, nil)
+}
+
+// cliRendezvousHealth is how the servers behaved when the node last asked.
+func cliRendezvousHealth(d cliObj) string {
+	var out []string
+	list, _ := d["rendezvous_health"].([]any)
+	for _, v := range list {
+		m, _ := v.(map[string]any)
+		switch h := cliObj(m); h.str("state") {
+		case "ok":
+			out = append(out, "connected, answered "+cliDuration(time.Duration(h.num("seconds_ago"))*time.Second)+" ago")
+		case "error":
+			out = append(out, "NOT working: "+h.str("problem"))
+		default:
+			out = append(out, "not asked yet")
+		}
+	}
+	return strings.Join(out, "; ")
 }
 
 func cliTrackers(c *cliRun, args []string) error {
@@ -1817,7 +1863,7 @@ func cliRendezvous(c *cliRun, args []string) error {
 				signIn = "as " + u
 			}
 		}
-		c.facts("Server", servers, "In use", cliOnOff(s.yes("rendezvous_active")), "Sign-in", signIn)
+		c.facts("Server", servers, "In use", cliOnOff(s.yes("rendezvous_active")), "", cliRendezvousHealth(s), "Sign-in", signIn)
 	}
 	if len(args) == 0 {
 		show(s)
@@ -1910,6 +1956,13 @@ func cliNetworks(c *cliRun, args []string) error {
 		if n.LastError != "" {
 			notes = append(notes, n.LastError)
 		}
+		if n.Running && !n.Main && n.ControlSocket != "" {
+			var i cliObj
+			code, b, err := c.host.ctl(n.ControlSocket, http.MethodGet, "/api/info", nil)
+			if cliAnswer(code, b, err, &i) == nil && !i.yes("self_approved") {
+				notes = append(notes, "WAITS FOR APPROVAL there, device code "+i.str("device_code"))
+			}
+		}
 		rows = append(rows, []string{n.NetworkName, n.OverlayCIDR, state, strings.Join(notes, ", ")})
 	}
 	c.table(rows)
@@ -1937,12 +1990,9 @@ func cliNetworkCmd(c *cliRun, args []string) error {
 				return err
 			}
 			jp, _ := parseJoinCode(code)
-			if jp.ZeroTrust {
-				return errors.New("a zero-trust network can only be a device's main network")
-			}
 			body = map[string]any{"mode": "join", "network_name": jp.NetworkName, "psk": jp.PSK, "overlay_cidr": jp.OverlayCIDR,
 				"rendezvous_servers": jp.RendezvousServers, "trackers": jp.Trackers, "cipher": jp.Cipher,
-				"post_quantum": jp.PostQuantum, "pq_auth": jp.PQAuth}
+				"post_quantum": jp.PostQuantum, "pq_auth": jp.PQAuth, "admin_key_fp": jp.AdminKeyFP}
 		}
 		var n cliNetwork
 		if err := c.post("/api/network-add", body, &n); err != nil {
@@ -1950,6 +2000,7 @@ func cliNetworkCmd(c *cliRun, args []string) error {
 		}
 		if what == "join" {
 			c.sayf("Joined %q next to the main network.", cliSafe(n.NetworkName))
+			c.sayf("Now approve this device there, on a device that manages it. Its device code is in: apgo networks")
 			return nil
 		}
 		c.sayf("Created %q (%s). Its join code: apgo network invite %s", cliSafe(n.NetworkName), n.OverlayCIDR, cliSafe(n.NetworkName))
@@ -1973,12 +2024,13 @@ func cliNetworkCmd(c *cliRun, args []string) error {
 		if err := c.get("/api/join-info", &p); err != nil {
 			return err
 		}
-		p.Kind, p.ZeroTrust, p.RendezvousAuth, p.RendezvousServers = "apgo-join", false, "", nil
+		p.Kind, p.RendezvousAuth, p.RendezvousServers = "apgo-join", "", nil
 		if err := c.get("/api/network-profile?name="+url.QueryEscape(n.NetworkName), &p); err != nil {
 			return err
 		}
+		p.ZeroTrust = p.AdminKeyFP != ""
 		b, _ := json.Marshal(p)
-		fmt.Fprintln(c.err, "Whoever has this code can join the network:")
+		fmt.Fprintln(c.err, "A device needs this code to join the network, and then an admin's approval:")
 		c.sayf("%s", encodeJoinCode(b))
 		return nil
 	case "on", "off":

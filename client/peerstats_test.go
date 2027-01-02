@@ -136,6 +136,7 @@ func addApproval(pub [32]byte, action string) {
 // peer in both directions at once. This is what produced 100% packet loss on a
 // mesh that was otherwise healthy.
 func TestNoEnforcementUntilFirstApproval(t *testing.T) {
+	olderNetwork(t)
 	resetAdmissionState(t)
 	installTestAdminKey(t)
 	withEnv(t, "ADMISSION_ENFORCE", "")
@@ -156,6 +157,7 @@ func TestNoEnforcementUntilFirstApproval(t *testing.T) {
 
 // A "deny" record is not an approval and must not switch enforcement on.
 func TestDenyRecordDoesNotEnableEnforcement(t *testing.T) {
+	olderNetwork(t)
 	resetAdmissionState(t)
 	installTestAdminKey(t)
 	withEnv(t, "ADMISSION_ENFORCE", "")
@@ -168,6 +170,7 @@ func TestDenyRecordDoesNotEnableEnforcement(t *testing.T) {
 }
 
 func TestAdmissionEnforceEnvForcesOn(t *testing.T) {
+	olderNetwork(t)
 	resetAdmissionState(t)
 	installTestAdminKey(t)
 	withEnv(t, "ADMISSION_ENFORCE", "1")
@@ -177,6 +180,7 @@ func TestAdmissionEnforceEnvForcesOn(t *testing.T) {
 }
 
 func TestAdmissionEnforceEnvForcesOff(t *testing.T) {
+	olderNetwork(t)
 	resetAdmissionState(t)
 	installTestAdminKey(t)
 	withEnv(t, "ADMISSION_ENFORCE", "0")
@@ -190,6 +194,7 @@ func TestAdmissionEnforceEnvForcesOff(t *testing.T) {
 
 // No admin key at all: admission control is not in use and nothing engages.
 func TestNoAdminKeyNeverEnforces(t *testing.T) {
+	olderNetwork(t)
 	resetAdmissionState(t)
 	withEnv(t, "ADMISSION_ENFORCE", "")
 	clearAdminPub() // explicitly: no admin key on this network

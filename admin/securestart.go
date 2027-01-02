@@ -1,18 +1,17 @@
 package main
 
-// securestart.go creates a network that is zero trust from its first packet.
+// securestart.go creates a network, closed from its first packet.
 // Shared verbatim by the container admin panel (admin/) and the desktop app
 // (desktop/).
 //
 // A new network used to start open: its first node ran with nothing but the
 // network key, and the admin key came later, if anyone thought of it. Here the
-// admin key is made FIRST, before the node has ever connected. Its fingerprint
-// goes into the node's configuration together with "zero trust", so the node
-// admits nobody from the start. The network key is always generated: one that
+// admin key is made FIRST, before the node has ever connected, and its
+// fingerprint goes into the node's configuration. The network key is always generated: one that
 // somebody typed might belong to a network that already has an admin.
 //
 // Once the client runs on the new network it gets the admin key, its own
-// certificate and the signed zero-trust setting (finishWhenConnected). That
+// certificate and the signed mode (finishWhenConnected). That
 // needs the password, which is kept in memory for the purpose and nowhere else.
 // If the panel is stopped before, the network stays closed, and the Zero trust
 // page asks for the password to finish.
@@ -188,19 +187,19 @@ func (n newNetwork) finishWhenConnected(password string) {
 }
 
 // finishSecureStart hands the client the admin key, certifies this node and
-// switches the mode on. It can be repeated until it works.
+// publishes the mode. It can be repeated until it works.
 func finishSecureStart(password string) error {
 	if err := handOverAdminKey(); err != nil {
 		return err
 	}
-	z, err := fetchZT()
+	z, err := fetchZT(ztMain())
 	if err != nil {
 		return err
 	}
 	if z.Mode != nil {
 		return nil // done, here or on the Zero trust page
 	}
-	_, _, _, err = ztSwitchOn(password, 0)
+	_, _, _, err = ztSetUp(ztMain(), password, 0)
 	return err
 }
 

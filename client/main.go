@@ -235,10 +235,9 @@ type ClientConfig struct {
 	// A seeded admin key that doesn't match is refused. ADMIN_KEY_FP
 	// overrides it. See adminpin.go.
 	AdminKeyFP string `yaml:"admin_key_fp"`
-	// ZeroTrust makes this node apply zero-trust rules from its first packet
-	// (no trust-on-first-use, admission by device certificate only), before
-	// it has heard the network's signed mode switch. Set by joining with a
-	// zero-trust join QR; ZERO_TRUST=1 also sets it. See ztcore.go.
+	// ZeroTrust (or ZERO_TRUST=1) ends the move period of an older network on
+	// this node at once (ztmove.go). Everything else is zero trust as it is;
+	// false changes nothing.
 	ZeroTrust bool `yaml:"zero_trust"`
 	// PortPrediction enables symmetric-NAT hole punching: this node probes
 	// its NAT's port-allocation pattern and advertises a spread of predicted
@@ -2958,20 +2957,11 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 		noteZTModeFrom(raddr, body[1:])
 		return
 	case 'P':
-		// Peer seeds the network admin public key (trust-on-first-use). Adopted
-		// only if we don't already trust one.
+		// Peer names the network's admin public key (adminpin.go, adminoffer.go).
 		adoptSeededAdminPub(string(body[1:]), adminSourceLabel(raddr))
 		return
 	case 'Q':
-		// Peer seeds the password-encrypted admin key blob (superseded by epoch).
-		// Never under zero trust, even before it is enforced.
-		if ztRequired() {
-			return
-		}
-		if storeSealedAdminKey(body[1:], true) {
-			log.Printf("[adminkey] sealed admin key received from peer %s", adminSourceLabel(raddr))
-		}
-		return
+		return // the password-sealed admin key, from an earlier version: not taken from a peer
 	case 'N':
 		// Peer announces its friendly name; record it against its static key.
 		if s := GlobalSessions.GetByAddr(raddr); s != nil {
@@ -4382,14 +4372,24 @@ func main() {
 		log.Printf("[handshake] quantum-resistant PSK authentication ENABLED (XXpsk0) — all nodes must match")
 	}
 	applyIPBindingConfig(cfg.IPBinding)
+	// Zero trust (ztmove.go): decided before anything else is written to the
+	// state directory. A guest network's process finds its decision there.
+	approvalsFile := os.Getenv("APPROVALS_FILE")
+	if approvalsFile == "" {
+		approvalsFile = "/state/approvals.json"
+	}
+	stateDir := filepath.Dir(approvalsFile)
+	if ztMoveStart(stateDir, !isNetChild() && ztOlderState(stateDir)) {
+		for _, n := range effectiveNetworks(cfg) {
+			ztMoveGuest(filepath.Join(networksBaseDir(), n.id()), n.NetworkName)
+		}
+	}
 	zeroTrustSet := cfg.ZeroTrust || envTruthy(os.Getenv("ZERO_TRUST"))
 	selectTrustDir(cfg.NetworkName, cfg.AdminKeyFP, zeroTrustSet)
 	applyAdminKeyPin(cfg.AdminKeyFP)
-	// After the pin: a trust directory may say "follow the network", and a node
-	// told to require zero trust itself still does.
+	ztMoveFromTrustDir()
 	if zeroTrustSet {
-		ztLocalRequired.Store(true)
-		log.Printf("[zt] zero-trust rules required by local configuration")
+		ztMoveSkip()
 	}
 	// Dual-stack IPv6 transport (on by default). Must be set BEFORE udpListener.
 	ipv6Enabled = ipv6FromConfig(cfg.IPv6, os.Getenv("IPV6"))
@@ -4424,12 +4424,6 @@ func main() {
 	// Load the trusted admin public key, then any persisted network-wide
 	// revocations (re-verified against that key) before traffic starts.
 	loadAdminPublicKey()
-	// Admission approvals persist alongside revocations; default to the state dir
-	// so admission control survives restarts even without explicit config.
-	approvalsFile := os.Getenv("APPROVALS_FILE")
-	if approvalsFile == "" {
-		approvalsFile = "/state/approvals.json"
-	}
 	// Zero-trust records (delegations, device certificates, mode, access
 	// rules): right after the admin key, and BEFORE the other signed stores,
 	// because any of those may be signed by a delegate (ztcore.go).
@@ -4493,6 +4487,12 @@ func main() {
 		myFriendlyName = sanitizeName(cfg.FriendlyName)
 	}
 
+	if ip, ok := ztOwnAddress(); ok && ztActive() && stripMask(cfg.Tun.AddressCIDR) != ip {
+		if cfg.Tun.AddressCIDR != "" {
+			log.Printf("[zt] this device's certificate is for %s: using that instead of %s", ip, cfg.Tun.AddressCIDR)
+		}
+		cfg.Tun.AddressCIDR = ztWithMask(ip)
+	}
 	if cfg.Tun.AddressCIDR == "" {
 		if cfg.OverlayCIDR == "" {
 			log.Fatalf("config: set overlay_cidr (or an explicit tun.address_cidr / OVERLAY_ADDRESS)")
@@ -5446,7 +5446,7 @@ func main() {
 			//
 			// Frames identical for every recipient are also built ONCE per
 			// tick (they used to be re-marshalled per peer).
-			var rosterFrame, pqStatus, seed, sealed []byte
+			var rosterFrame, pqStatus, seed []byte
 			warnIfSelfUnapproved()
 			// A stale provision from a previous install of THIS machine silently
 			// black-holes everything addressed to it — see overlayIPClaimants.
@@ -5455,8 +5455,7 @@ func main() {
 			if heavy {
 				rosterFrame = buildRosterFrame()
 				pqStatus = buildPQStatus()
-				seed = buildAdminSeed()        // nil unless we trust an admin key
-				sealed = buildSealedKeyFrame() // nil unless we hold the sealed blob
+				seed = buildAdminSeed() // nil unless we trust an admin key
 			}
 			for _, addr := range targets {
 				s := GlobalSessions.GetByAddr(addr)
@@ -5470,11 +5469,6 @@ func main() {
 				_ = sendPacket(GlobalConn, addr, s, keepalive)
 				if seed != nil && adminSeedDue(s.peerStatic, seed) {
 					_ = sendPacket(GlobalConn, addr, s, seed)
-				}
-				// The sealed admin key only goes to ADMITTED peers — never
-				// hand a pending device an offline guess at the password.
-				if mayReceiveAdminSecrets(s.peerStatic) {
-					sendRecord(addr, s, sealed)
 				}
 				if heavy {
 					sendRecord(addr, s, buildPathReport(addr))
@@ -5537,12 +5531,12 @@ func main() {
 	// until PQ is up (idempotent offers don't race with in-flight replies),
 	// then go quiet. Only runs while a peer isn't yet PQ-ready.
 	go func() {
-		if !pqEnabled {
-			return
-		}
 		t := time.NewTicker(1500 * time.Millisecond)
 		defer t.Stop()
 		for range t.C {
+			if !pqEnabled {
+				continue // it can be switched on while we run (policy.go)
+			}
 			for _, addr := range GlobalSessions.EstablishedAddrs() {
 				s := GlobalSessions.GetByAddr(addr)
 				if s == nil || !s.Established() || !pqInitiator(s.peerStatic) || pqReady(s.peerStatic) || !pqMayOfferFast(s.peerStatic) {
@@ -5588,6 +5582,7 @@ func main() {
 	}
 	// Everything a node record can switch exists now.
 	restoreNodeConfig()
+	go rendezvousRenewLoop(infoHash, peerID, kp, psk)
 	mu.Lock()
 	lastAnnounceTime = time.Now()
 	mu.Unlock()

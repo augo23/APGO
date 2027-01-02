@@ -31,9 +31,9 @@ struct OverlayConfig: Codable, Equatable {
     // The core refuses any other admin key a peer seeds. Optional so configs
     // saved by older builds still decode; nil = unpinned (legacy TOFU).
     var adminKeyFP: String? = nil
-    // Zero-trust network (ios/core ztcore.go): never trust an offered admin
-    // key, and expect a device certificate. Only meaningful with adminKeyFP.
-    // Optional so older saved configs decode; nil = off.
+    // The network was never open, so the core gives it no time to move to device
+    // certificates (ios/core ztmove.go). Set by the join QR. Every network is
+    // closed in the end; nil only means that an older one may still be moving.
     var zeroTrust: Bool? = nil
     var cipher: String = ""               // transport cipher; "" = core default, set by join QR
     var ipv6: Bool = true                 // dual-stack transport (direct v6, no NAT), on by default

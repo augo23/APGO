@@ -137,3 +137,39 @@ func TestLostRecordsAreAskedForAgain(t *testing.T) {
 		t.Fatalf("asked %d more times for records that arrived", n)
 	}
 }
+
+// A peer that is blocked only because its certificate never arrived here is
+// asked for it at once, not at the next repeat. One that has none is not asked
+// with every packet it sends.
+func TestBlockedPeerIsAskedForItsCertificate(t *testing.T) {
+	_, ss, got := quietNet(t, 1)
+	peer := ss[0].peerStatic
+	certAskMu.Lock()
+	clear(certAsked)
+	certAskMu.Unlock()
+	end := ztMoveEnds.Load()
+	t.Cleanup(func() { ztMoveEnds.Store(end) })
+	asked := func() (n int) {
+		time.Sleep(20 * time.Millisecond)
+		for _, f := range got(0) {
+			if bytes.Equal(f, buildQuietFrame(quietNeed, 0)) {
+				n++
+			}
+		}
+		return n
+	}
+	ztMoveEnds.Store(time.Now().Add(time.Hour).Unix())
+	admissionOK(peer, "test")
+	if n := asked(); n != 0 {
+		t.Fatalf("asked %d times although nothing is blocked", n)
+	}
+	ztMoveEnds.Store(0)
+	for i := 0; i < 50; i++ {
+		if admissionOK(peer, "test") {
+			t.Fatal("let in without a certificate")
+		}
+	}
+	if n := asked(); n != 1 {
+		t.Fatalf("asked %d times for 50 blocked packets, want 1", n)
+	}
+}

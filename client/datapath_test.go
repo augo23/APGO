@@ -7,6 +7,7 @@ import "testing"
 // receive path without a counter, this identity breaks and the next person to
 // debug a dead tunnel is back to guessing.
 func TestDataPathVerdictNamesTheDominantDrop(t *testing.T) {
+	olderNetwork(t)
 	t.Cleanup(func() {
 		statRxData.Store(0)
 		statRxDelivered.Store(0)

@@ -116,10 +116,6 @@ func applyJoinCodeToForm(r *http.Request) (*joinPayload, error) {
 		set("last_octet", "") // the form was showing this computer's address on another network
 	}
 	set("admin_key_fp", jp.AdminKeyFP)
-	set("zero_trust", "")
-	if jp.ZeroTrust {
-		set("zero_trust", "on")
-	}
 	set("rendezvous", strings.Join(jp.RendezvousServers, ","))
 	set("rendezvous_user", "")
 	set("rendezvous_pass", "")
@@ -164,7 +160,7 @@ func saveSettingsForm(r *http.Request) (string, error) {
 			}
 		}
 		r.Form.Set("network_name", name)
-		for _, k := range []string{"join_code", "psk", "admin_key_fp", "zero_trust"} {
+		for _, k := range []string{"join_code", "psk", "admin_key_fp"} {
 			r.Form.Del(k) // boxes of the other two choices
 		}
 	case "join":
@@ -180,6 +176,7 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	}
 	c := loadConfig()
 	prevNet := c.NetworkName
+	discoveryWas := discoveryKey(c)
 	prevExitNode := c.ExitNode
 	prevPublicExit := c.PublicExit
 	prevPXLimits := [5]string{c.PublicExitUpLimit, c.PublicExitDownLimit, c.PublicExitQuota,
@@ -194,6 +191,9 @@ func saveSettingsForm(r *http.Request) (string, error) {
 		// Nor may its admin key be trusted on the new one: the client takes
 		// this as explicit configuration, above any pin.
 		c.AdminPublicKey = ""
+		// This computer has never been on it, so it has nothing to move: only
+		// devices with a certificate get in from the start.
+		c.ZeroTrust = true
 	}
 	if join != nil {
 		if join.Cipher != "" {
@@ -213,7 +213,6 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	// Post-quantum is controlled network-wide from the Security policy page
 	// (one place), not here — leave c.PostQuantum as loaded (default on).
 	c.IPv6 = r.FormValue("ipv6") == "on"
-	c.ZeroTrust = r.FormValue("zero_trust") == "on"
 	if fp := strings.TrimSpace(r.FormValue("admin_key_fp")); fp == "" || pinRE.MatchString(fp) {
 		c.AdminKeyFP = fp
 	} else {
@@ -262,6 +261,20 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	if c.PublicExit && (!dht || !c.PublicRelay) {
 		return "", fmt.Errorf("a public exit node must also find peers through the DHT and be a public relay — tick both, or untick Public exit node")
 	}
+	// Serving strangers is the admin's decision as well. A computer without an
+	// admin key only asks for it: the client waits for the permission.
+	pxWas, pxPW := prevPublicExit, r.FormValue("public_exit_admin_password")
+	if v := r.FormValue("public_exit_was"); v != "" {
+		pxWas = v == "on"
+	}
+	if c.NetworkName == prevNet && (c.PublicExit != pxWas || pxPW != "") && canSignAdmin() {
+		if _, running := runningPublicExit(); running {
+			pushPublicExitLimits(c) // before it may start, never after
+			if err := publishPublicExitSetting(c.PublicExit, pxPW); err != nil {
+				return "", err
+			}
+		}
+	}
 	c.OverlayCIDR = strings.TrimSpace(r.FormValue("overlay_cidr"))
 	if c.OverlayCIDR == "" {
 		c.OverlayCIDR = "10.22.55.0/24"
@@ -300,6 +313,11 @@ func saveSettingsForm(r *http.Request) (string, error) {
 		if err := checkDiscoverySwitches(tr, dht, rv, c.RendezvousServers); err != nil {
 			return "", err
 		}
+		if now := discoveryKey(c); now != discoveryWas && !tr && !dht {
+			if why := rendezvousSilence(c.RendezvousServers, c.RendezvousAuth); why != "" {
+				return "", fmt.Errorf("not saved: the rendezvous server would be the only way left to find your devices, and it can't be used: %s Fix that first, or leave trackers or the DHT on", why)
+			}
+		}
 	}
 
 	// Tracker list (Discovery tab). Only from a form that carries the box, and
@@ -335,11 +353,7 @@ func saveSettingsForm(r *http.Request) (string, error) {
 				return "", err
 			}
 			c.AdminPublicKey = pub
-			if r.FormValue("new_network_zero_trust") == "on" {
-				notify("Admin key created. " + newNetworkZTMessage(pw))
-			} else {
-				notify("Admin key created — distributing it to your devices.")
-			}
+			notify("Admin key created. " + newAdminMessage(pw))
 		}
 	} else if np := r.FormValue("admin_new_password"); np != "" {
 		if np != r.FormValue("admin_new_password_confirm") {
@@ -352,7 +366,7 @@ func saveSettingsForm(r *http.Request) (string, error) {
 			return "", err
 		}
 		desktopLoginOK()
-		notify("Network admin password changed — redistributing the key.")
+		notify("Network admin password changed.")
 	}
 
 	// Dashboard login change (inline on this page; was the separate /account
@@ -389,7 +403,7 @@ func saveSettingsForm(r *http.Request) (string, error) {
 		if created, err = createNetwork(c.NetworkName, adminPw, r.FormValue("new_admin_password_confirm")); err != nil {
 			return "", err
 		}
-		c.PSK, c.AdminPublicKey, c.AdminKeyFP, c.ZeroTrust = created.PSK, created.AdminPub, created.adminFP(), true
+		c.PSK, c.AdminPublicKey, c.AdminKeyFP = created.PSK, created.AdminPub, created.adminFP()
 	}
 	if err := saveConfig(c); err != nil {
 		if action == "create" {
@@ -432,6 +446,25 @@ func saveSettingsForm(r *http.Request) (string, error) {
 	return strings.Join(notes, " "), nil
 }
 
+// publicExitSignHTML asks for the admin password when the switch is changed, or
+// while the client waits for an admin to allow it. Without an admin key here,
+// it says who can.
+func publicExitSignHTML(canSign, waiting bool) string {
+	if !canSign {
+		return `<div class="hint" style="margin-left:24px">A network admin has to allow it for this computer, on their panel. It then starts by itself.</div>`
+	}
+	hidden := " hidden"
+	if waiting {
+		hidden = ""
+	}
+	return `<div id="public_exit_admin_pw" style="margin-left:24px"` + hidden + `>
+        <label for="public_exit_admin_password">Network admin password</label>
+        <input id="public_exit_admin_password" name="public_exit_admin_password" type="password" autocomplete="current-password">
+        <div class="hint">Needed to allow this, or to end it. An admin device's passphrase works too.</div>
+      </div>
+      <script>(function(){var b=document.getElementById("public_exit"),p=document.getElementById("public_exit_admin_pw"),w=b.checked,open=!p.hidden;b.addEventListener("change",function(){p.hidden=!open&&(b.checked===w);});})();</script>`
+}
+
 func settingsPage(c mConfig) string {
 	port := "" // blank = automatic
 	if c.UDPListenPort > 0 {
@@ -464,6 +497,10 @@ func settingsPage(c mConfig) string {
 	exitNodeChecked, exitNodeWas := "", "off"
 	if exitOn {
 		exitNodeChecked, exitNodeWas = "checked", "on"
+	}
+	pxOn, pxWaiting := c.PublicExit, false
+	if st, ok := runningPublicExit(); ok {
+		pxOn, pxWaiting = c.PublicExit || st.Enabled, st.Waiting != ""
 	}
 	maxClients := ""
 	if c.PublicExitMaxClients > 0 {
@@ -504,16 +541,18 @@ func settingsPage(c mConfig) string {
 		// The client may still be on another network, whose admin key this is not.
 		adminSection, newNet = `<div class="hint">For a new network, set its admin password on the <b>Network</b> tab.</div>`, newNetworkHTML
 	}
+	rvLive, trackersLive := rendezvousLiveHTML()
 	return strings.NewReplacer(
 		"{{NETWORK}}", html.EscapeString(c.NetworkName),
 		"{{PSK}}", html.EscapeString(c.PSK),
 		"{{FRIENDLY}}", html.EscapeString(c.FriendlyName),
 		"{{IPV6CHECK}}", ipv6Checked,
-		"{{ZTCHECK}}", checkedIf(c.ZeroTrust),
 		"{{ADMINFP}}", html.EscapeString(c.AdminKeyFP),
 		"{{EXITNODECHECK}}", exitNodeChecked,
 		"{{EXITNODEWAS}}", exitNodeWas,
-		"{{PUBLICEXITCHECK}}", checkedIf(c.PublicExit),
+		"{{PUBLICEXITCHECK}}", checkedIf(pxOn),
+		"{{PUBLICEXITWAS}}", cliOnOff(pxOn),
+		"{{PXSIGN}}", publicExitSignHTML(canSignAdmin(), pxWaiting),
 		"{{PXUP}}", html.EscapeString(c.PublicExitUpLimit),
 		"{{PXDOWN}}", html.EscapeString(c.PublicExitDownLimit),
 		"{{PXQUOTA}}", html.EscapeString(c.PublicExitQuota),
@@ -522,6 +561,8 @@ func settingsPage(c mConfig) string {
 		"{{DHTCHECK}}", dhtChecked,
 		"{{TRACKERSCHECK}}", trackersChecked,
 		"{{RVONCHECK}}", rvOnChecked,
+		"{{RVLIVE}}", rvLive,
+		"{{TRACKERSLIVE}}", trackersLive,
 		"{{USERELAYSCHECK}}", useRelaysChecked,
 		"{{PUBLICRELAYCHECK}}", publicRelayChecked,
 		"{{CIDR}}", html.EscapeString(cidr),
@@ -546,7 +587,7 @@ func settingsPage(c mConfig) string {
 func adminSectionHTML() string {
 	if adminKeyAvailable() {
 		pub := currentNetworkAdminPub()
-		body := `<div class="hint">This network has an admin key. It's distributed (encrypted) to every device, so you can manage nodes from any device with the network admin password.</div>`
+		body := `<div class="hint">This network has an admin key. It is kept on this computer, encrypted with the network admin password: back it up. Another device can become an admin device with a key of its own on the <a href="/zero-trust">Zero trust page</a>.</div>`
 		if pub != "" {
 			body += `
     <textarea readonly onclick="this.select()" style="width:100%;height:64px;margin-top:8px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px;font-family:ui-monospace,Menlo,monospace;font-size:12px">ADMIN_PUBLIC_KEY=` + html.EscapeString(pub) + `</textarea>`
@@ -558,16 +599,15 @@ func adminSectionHTML() string {
     <input id="admin_new_password" name="admin_new_password" type="password" autocomplete="off">
     <label for="admin_new_password_confirm">Confirm new network admin password</label>
     <input id="admin_new_password_confirm" name="admin_new_password_confirm" type="password" autocomplete="off">
-    <div class="hint">Re-encrypts the admin key under the new password and re-distributes it to every device. Leave blank to keep the current password.</div>`
+    <div class="hint">Re-encrypts the admin key under the new password. Leave blank to keep the current password.</div>`
 		return body
 	}
-	return `<label for="admin_key_password">Create network admin key — set the network admin password (optional)</label>
+	return `<label for="admin_key_password">Create network admin key — set the network admin password</label>
     <input id="admin_key_password" name="admin_key_password" type="password" spellcheck="false" autocapitalize="off">
     <label for="admin_key_password_confirm">Confirm the network admin password</label>
     <input id="admin_key_password_confirm" name="admin_key_password_confirm" type="password" spellcheck="false" autocapitalize="off">
-    <div class="hint">No network admin key exists yet. Enter a <b>network admin password</b> (min 12 characters) to create one now — it's seeded (encrypted) to all your devices automatically and unlocks network-wide revocation, approvals, and node changes. This is separate from your dashboard login password. Leave blank to skip.</div>
-    <label class="check"><input type="checkbox" name="new_network_zero_trust" checked> Zero trust for this network (recommended)</label>
-    <div class="hint">Applies when you create the key. A device gets in only after you approve it, not just because it knows the network key. Signing stays on this computer: other devices get no copy of the admin key, so back it up, and certify other admin devices on the Zero trust page. Public exit nodes are switched off.</div>`
+    <div class="hint">No network admin key exists yet, and without one nobody can let a device in. Enter a <b>network admin password</b> (min 12 characters) to create it now: then you approve and revoke devices and change their names and addresses. This is separate from your dashboard login password.</div>
+    <div class="hint">A device gets in only after you approve it, not just because it knows the network key. Signing stays on this computer: other devices get no copy of the admin key, so back it up, and certify other admin devices on the Zero trust page.</div>`
 }
 
 // dashboardSectionHTML renders the dashboard-login (account) change fields
@@ -726,8 +766,6 @@ const settingsTmpl = `<!DOCTYPE html>
         <input id="admin_key_fp" name="admin_key_fp" value="{{ADMINFP}}" placeholder="sha256:… (from another admin panel)" autocomplete="off" spellcheck="false">
         <div class="hint">Pins the network admin key: any other key a device offers is refused. Without it you confirm the key on the dashboard after connecting.</div>
 
-        <label class="check"><input type="checkbox" name="zero_trust" {{ZTCHECK}}> Block every device without a certificate, from the first moment</label>
-        <div class="hint">For a zero-trust network; needs the fingerprint above. Turns on by itself once the network switches zero trust on. This computer then keeps the trusted admin key in a folder only the system can change.</div>
       </div>
 
       <label for="overlay_cidr">Overlay subnet</label>
@@ -748,6 +786,7 @@ const settingsTmpl = `<!DOCTYPE html>
 
       <label class="check"><input type="checkbox" name="trackers_enabled" id="trackers_enabled" {{TRACKERSCHECK}}> Announce to public BitTorrent trackers</label>
       <div class="hint" id="trackers_hint">The default way to find your devices. Switch it off to stop publishing this computer's address to public trackers once the DHT or a rendezvous server is doing the job; the tracker list is kept. Applies on reconnect.</div>
+      {{TRACKERSLIVE}}
       <div style="margin-left:24px">
         <label for="trackers">Trackers</label>
         <textarea id="trackers" name="trackers" rows="6" spellcheck="false" autocapitalize="off" placeholder="udp://tracker.example.org:6969/announce" style="width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;font-size:12px">{{TRACKERS}}</textarea>
@@ -759,6 +798,7 @@ const settingsTmpl = `<!DOCTYPE html>
 
       <label class="check"><input type="checkbox" name="rendezvous_enabled" id="rendezvous_enabled" {{RVONCHECK}}> Use rendezvous servers</label>
       <div class="hint" id="rendezvous_hint">Your own HTTPS discovery server: works on networks that block BitTorrent, and on its own lets you switch trackers and the DHT off. Unticking keeps the addresses below. Applies on reconnect.</div>
+      {{RVLIVE}}
       <div style="margin-left:24px">
         <label for="rendezvous">Server URLs</label>
         <input id="rendezvous" name="rendezvous" type="text" value="{{RENDEZVOUS}}" spellcheck="false" autocapitalize="off" placeholder="https://rv.example.com">
@@ -785,7 +825,7 @@ const settingsTmpl = `<!DOCTYPE html>
       <div class="hint" style="margin-top:14px">At least one of these three always stays on. A network admin can also set them for every device at once (Network tab → Discovery for every node), which takes precedence over the boxes here.</div>
 
       <label class="check"><input type="checkbox" name="use_public_relays" {{USERELAYSCHECK}}> Use public relays when a direct path fails</label>
-      <div class="hint">Last resort when two devices can't connect through their routers: they meet through a volunteer relay, which only forwards encrypted data it cannot read. Applies on reconnect.</div>
+      <div class="hint">Last resort when two devices can't connect through their routers: they meet through a volunteer relay, which can belong to any network and only forwards encrypted data it cannot read. It is found through the DHT, trackers or your rendezvous server, whichever are on. Applies on reconnect.</div>
     </section>
 
     <!-- ===== Sharing ===== -->
@@ -798,7 +838,7 @@ const settingsTmpl = `<!DOCTYPE html>
       <div id="exit_admin_pw" style="margin-left:24px" hidden>
         <label for="exit_admin_password">Network admin password</label>
         <input id="exit_admin_password" name="exit_admin_password" type="password" autocomplete="current-password">
-        <div class="hint">Needed to change this setting. Under zero trust, an admin device's passphrase works too.</div>
+        <div class="hint">Needed to change this setting. An admin device's passphrase works too.</div>
       </div>
       <script>(function(){var b=document.getElementById("exit_node"),p=document.getElementById("exit_admin_pw"),w=b.checked;b.addEventListener("change",function(){p.hidden=(b.checked===w);});})();</script>
 
@@ -807,6 +847,8 @@ const settingsTmpl = `<!DOCTYPE html>
 
       <label class="check"><input type="checkbox" id="public_exit" name="public_exit" {{PUBLICEXITCHECK}}> Public exit node</label>
       <div class="hint" id="public_exit_hint">Lets <b>any</b> APGO user send internet traffic out through this computer. They reach the internet only — never your network, your LAN or this computer — and outbound mail is blocked. <b>Their traffic leaves from your IP address.</b> Needs <i>Find peers through the BitTorrent DHT</i> (Discovery tab) and <i>Be a public relay</i>.</div>
+      <input type="hidden" name="public_exit_was" value="{{PUBLICEXITWAS}}">
+      {{PXSIGN}}
       <div id="public_exit_limits" style="margin-left:24px">
         <div class="grid2">
           <div><label for="public_exit_up">Upload limit</label><input id="public_exit_up" name="public_exit_up" type="text" value="{{PXUP}}" placeholder="e.g. 20mbit" spellcheck="false"></div>
@@ -950,11 +992,6 @@ const savedPage = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Saved
 @media (prefers-color-scheme: light){body{background:#fff;color:#000}}</style></head>
 <body><div style="text-align:center"><h2>Settings saved ✓</h2><p>You can close this tab and click <b>Connect</b> in the APGO menu.</p></div></body></html>`
 
-// checkDiscoverySwitches refuses a Settings save that would leave this device
-// no way to find the others: trackers, the DHT, or a rendezvous server that is
-// switched on and has an address. (The client would keep trackers on anyway;
-// refusing here means the form does not claim to have saved something it did
-// not.)
 // rendezvousAuthFromForm turns the sign-in selector and its boxes into the
 // one string the client takes: "user:pass" = HTTP Basic, a bare value = a
 // Bearer token, "" = no credential. kind "" is a form from before the
@@ -987,6 +1024,11 @@ func rendezvousAuthFromForm(kind, user, pass, token string) (string, error) {
 	return user + ":" + pass, nil
 }
 
+// checkDiscoverySwitches refuses a Settings save that would leave this device
+// no way to find the others: trackers, the DHT, or a rendezvous server that is
+// switched on and has an address. (The client would keep trackers on anyway;
+// refusing here means the form does not claim to have saved something it did
+// not.)
 func checkDiscoverySwitches(trackers, dht, rendezvous bool, servers []string) error {
 	hasServer := false
 	for _, s := range servers {

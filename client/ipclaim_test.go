@@ -89,6 +89,7 @@ func TestOverlayIPClaimsSeesAllSources(t *testing.T) {
 // backwards would re-address a live, approved member to make room for a device
 // that has not been admitted yet.
 func TestYieldsToPrefersTheIncumbent(t *testing.T) {
+	olderNetwork(t)
 	resetClaimState()
 
 	if !yieldsTo(ipClaim{pub: key(0x22), provisoned: true}) {

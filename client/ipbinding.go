@@ -634,9 +634,9 @@ func sourceAllowedFrom(pub [32]byte, src string) bool {
 }
 
 func isKnownExit(pub [32]byte) bool {
-	if ztRequired() && !ztMayExit(pub) {
+	if !ztMayExit(pub) {
 		if ztActive() {
-			return false // zero trust: only a certificate makes a node an exit
+			return false // only a certificate makes a node an exit
 		}
 		if ztCertValid(pub) {
 			ztNoteTrial(pub, "it is used as an exit node, but its certificate does not allow that")

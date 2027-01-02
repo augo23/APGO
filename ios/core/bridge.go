@@ -54,9 +54,8 @@ type mobileConfig struct {
 	// AdminKeyFP pins the network admin key ("sha256:..."), carried in the
 	// join QR. With it, a peer can't seed a different admin key (adminpin.go).
 	AdminKeyFP string `json:"admin_key_fp"`
-	// ZeroTrust applies zero-trust rules from the first packet (no
-	// trust-on-first-use; admission by device certificate). Carried in a
-	// zero-trust join QR. See ztcore.go.
+	// ZeroTrust ends the move period of an older network at once (ztmove.go).
+	// Everything else is zero trust as it is; false changes nothing.
 	ZeroTrust bool   `json:"zero_trust"`
 	KeyPath   string `json:"key_path"`  // writable path for the node key
 	UseExit   bool   `json:"use_exit"`  // route ALL traffic via an exit (full VPN)
@@ -201,9 +200,15 @@ func Start(tunFD int, configJSON string) error {
 	// the directory is shared by every profile, and a previous network's admin
 	// key and signed records must not carry over into this one.
 	if dir := filepath.Dir(cfg.NodePrivateKey); dir != "" {
+		known := networkStateKnown(dir, mc.NetworkName, mc.PSK)
 		ndir, err := networkStateDir(dir, mc.NetworkName, mc.PSK)
 		if err != nil {
 			return err
+		}
+		if !known {
+			// Written now: if this start is cut short, the next one finds the
+			// directory, and must not take the network for an older one.
+			_ = ztMoveWrite(filepath.Join(ndir, ztMoveFile), map[string]int64{})
 		}
 		_ = os.Setenv("PROVISIONS_FILE", filepath.Join(ndir, "provisions.json"))
 		_ = os.Setenv("ADMIN_PUBKEY_FILE", filepath.Join(ndir, "admin-pubkey"))
@@ -362,10 +367,10 @@ func PeersJSON() string {
 // AdminKeyAvailable reports whether this device holds the network admin key
 // and can therefore sign approvals given the password.
 //
-// The app should call this before showing an Approve button: the key arrives
-// by mesh gossip, so on a freshly installed phone it is briefly false and then
-// becomes true on its own. A button that appears and then fails is worse than
-// one that appears a few seconds late.
+// The app should call this before showing an Approve button: this device's own
+// key counts once an admin has certified it, so on a freshly installed phone it
+// is false first. A button that appears and then fails is worse than one that
+// appears a few seconds late.
 func AdminKeyAvailable() bool { return adminKeyAvailable() }
 
 // AdmissionRequired reports whether this network gates new devices at all
@@ -414,9 +419,9 @@ func ApproveDevice(password, pubKeyB64, action string) error {
 	if err := applyAndGossipApproval(rec); err != nil {
 		return err
 	}
-	// Under zero trust an approval admits nobody by itself: issue the
-	// device certificate too (its assigned or key-derived address, no tags).
-	if action == "approve" && ztRequired() {
+	// An approval admits nobody by itself: issue the device certificate too (its
+	// assigned or key-derived address, no tags).
+	if action == "approve" {
 		return issueDeviceCert(password, pubKeyB64, "", "", "", false)
 	}
 	return nil

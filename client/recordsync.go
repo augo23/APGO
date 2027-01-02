@@ -191,6 +191,51 @@ func requestMissingCert() {
 	}
 }
 
+// certAskWait is the wait between two requests for one peer's certificate. A
+// device that has none, because nobody approved it, is asked rarely.
+var certAskWait = []time.Duration{0, recordRequestEvery, recordRequestEvery, time.Minute, 10 * time.Minute}
+
+var (
+	certAskMu sync.Mutex
+	certAsked = map[[32]byte]recordSent{}
+)
+
+// requestCertOf asks a peer that is being blocked for its certificate: this node
+// may have missed the record, and the next repeat can be a while away.
+func requestCertOf(pub [32]byte) {
+	if !ztActive() || pub == gKP.pub || ztCertValid(pub) {
+		return
+	}
+	now := time.Now()
+	certAskMu.Lock()
+	defer certAskMu.Unlock()
+	if len(certAsked) > 4096 {
+		clear(certAsked)
+	}
+	e := certAsked[pub]
+	if now.Sub(e.last) > time.Hour {
+		e.n = 0 // it had one in between
+	}
+	if now.Sub(e.last) < certAskWait[min(e.n, len(certAskWait)-1)] {
+		return
+	}
+	certAsked[pub] = recordSent{n: e.n + 1, last: now}
+	go requestRecordsFrom(pub)
+}
+
+// requestMissingCerts does it for every connected peer: this node has just
+// started to block the ones without a certificate.
+func requestMissingCerts() {
+	if GlobalSessions == nil {
+		return
+	}
+	for _, a := range oneRoutePerPeer(GlobalSessions.EstablishedAddrs()) {
+		if s := GlobalSessions.GetByAddr(a); s != nil && s.Established() {
+			requestCertOf(s.peerStatic)
+		}
+	}
+}
+
 // handleRecordRequest answers requestRecords.
 func handleRecordRequest(raddr *net.UDPAddr, s *session) {
 	now := time.Now().UnixNano()

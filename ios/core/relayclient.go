@@ -124,6 +124,8 @@ type relayCircuitClient struct {
 	synth   *net.UDPAddr
 	created time.Time
 	lastRx  time.Time
+	splits  atomic.Bool // the other end understands pieces (relayseg.go)
+	hellos  int
 }
 
 type relayPeerState struct {
@@ -132,11 +134,13 @@ type relayPeerState struct {
 	lastReserve time.Time
 	denied      byte
 	deniedAt    time.Time
+	tries       int // asked since it last answered
 }
 
 type relayClientState struct {
 	enabled   atomic.Bool
 	refreshed atomic.Int64 // last reservation refresh (UnixNano)
+	probing   atomic.Bool  // a probe is due (relaypick.go)
 	conn      *net.UDPConn
 	group     [20]byte
 	port      int
@@ -144,6 +148,10 @@ type relayClientState struct {
 	mu sync.RWMutex
 	// relays we hold (or are seeking) a reservation on.
 	relays map[string]*relayPeerState
+	// cands are the relays we know of, and misses counts the lookups in a row
+	// that led to no slot (relaypick.go).
+	cands  map[string]*relayCand
+	misses int
 	// circuits by id and by synthetic address, so both directions are O(1).
 	circuits map[uint32]*relayCircuitClient
 	bySynth  map[string]*relayCircuitClient
@@ -154,6 +162,11 @@ type relayClientState struct {
 	observed string
 
 	statTx, statRx, statOpened atomic.Uint64
+
+	// Large frames in pieces (relayseg.go).
+	segID atomic.Uint32
+	segMu sync.Mutex
+	segs  map[relaySegKey]*relaySegBuf
 
 	kp  keypair
 	psk []byte
@@ -210,6 +223,8 @@ func (c *relayClientState) SetEnabled(on bool) {
 		c.bySynth = map[string]*relayCircuitClient{}
 		c.relays = map[string]*relayPeerState{}
 		c.mu.Unlock()
+	} else if !was && on {
+		go c.discover()
 	}
 }
 
@@ -224,26 +239,20 @@ func (c *relayClientState) send(relay *net.UDPAddr, sub byte, body []byte) {
 	_, _ = c.conn.WriteToUDP(buf, relay)
 }
 
-// AddRelay registers a candidate relay endpoint and immediately tries to
-// reserve on it.
-func (c *relayClientState) AddRelay(ep string) {
+// AddRelay registers a relay named in the config (relaypick.go).
+func (c *relayClientState) AddRelay(ep string) { c.learn([]string{ep}, true) }
+
+// relayAddr is a relay's address, if it can be one.
+func relayAddr(ep string) *net.UDPAddr {
 	addr, err := net.ResolveUDPAddr("udp", ep)
 	if err != nil || addr == nil || !isValidPeer(ep) {
-		return
+		return nil
 	}
-	c.mu.Lock()
-	if _, ok := c.relays[addr.String()]; ok {
-		c.mu.Unlock()
-		return
-	}
-	if len(c.relays) >= relayClientMaxRelays {
-		c.mu.Unlock()
-		return
-	}
-	c.relays[addr.String()] = &relayPeerState{addr: addr}
-	c.mu.Unlock()
-	c.send(addr, relayReserve, c.group[:])
+	return addr
 }
+
+// relayMayProbe: a phone asks no new relays while it rests.
+func relayMayProbe() bool { return !deviceQuiet() }
 
 // handleRelayPacket is the demux entry point for 0x10 frames arriving on the
 // shared transport socket.
@@ -284,8 +293,7 @@ func (c *relayClientState) handleClient(sub byte, body []byte, raddr *net.UDPAdd
 	case relayReserveOK:
 		c.mu.Lock()
 		if st := c.relays[raddr.String()]; st != nil {
-			st.reserved = true
-			st.lastReserve = time.Now()
+			c.answeredLocked(st)
 		}
 		// The relay reports the endpoint it sees us at. On a carrier network
 		// this is often the ONLY way we learn our external mapping, because
@@ -311,13 +319,17 @@ func (c *relayClientState) handleClient(sub byte, body []byte, raddr *net.UDPAdd
 		if st := c.relays[raddr.String()]; st != nil {
 			st.denied = body[0]
 			st.deniedAt = time.Now()
-			st.reserved = false
+			st.tries = 0
+			if body[0] != denyNoGroup {
+				st.reserved = false
+			}
 		}
 		c.mu.Unlock()
 		// denyNoGroup is not a failure — it means we are the first member
 		// here, and our reservation is doing its job: waiting.
 		if body[0] != denyNoGroup {
 			log.Printf("[relay] %s refused us (reason %d)", raddr, body[0])
+			c.refused(raddr)
 		}
 
 	case relayConnectOK, relayOpen:
@@ -403,6 +415,7 @@ func (c *relayClientState) openCircuit(cid uint32, relay *net.UDPAddr) {
 	// Drive the handshake. connectToPeer takes an endpoint string; the
 	// synthetic address round-trips through it unchanged, and every send to
 	// it is redirected onto the circuit by overlayWriteTo.
+	c.segHello(cc)
 	go connectToPeer(synth.String(), c.kp, c.psk)
 }
 
@@ -438,18 +451,21 @@ func (c *relayClientState) WriteVia(addr *net.UDPAddr, frame []byte) bool {
 	if cc == nil {
 		return false
 	}
-	out := make([]byte, 0, 6+len(frame))
-	out = append(out, PktRelay, relayData)
-	var idb [4]byte
-	binary.BigEndian.PutUint32(idb[:], cc.id)
-	out = append(out, idb[:]...)
-	out = append(out, frame...)
-	noteRadio(true, len(out))
-	if _, err := c.conn.WriteToUDP(out, cc.relay); err != nil {
-		return true // ours, but the write failed; do not fall back to a raw send
+	if !c.writeSplit(cc, frame) {
+		c.writeCircuit(cc, frame)
 	}
 	c.statTx.Add(1)
-	return true
+	return true // ours, also if the write failed: no falling back to a raw send
+}
+
+// writeCircuit sends one payload over a circuit.
+func (c *relayClientState) writeCircuit(cc *relayCircuitClient, payload []byte) {
+	out := make([]byte, 0, 6+len(payload))
+	out = append(out, PktRelay, relayData)
+	out = binary.BigEndian.AppendUint32(out, cc.id)
+	out = append(out, payload...)
+	noteRadio(true, len(out))
+	_, _ = c.conn.WriteToUDP(out, cc.relay)
 }
 
 // deliver hands an inbound circuit payload to the normal transport handler,
@@ -488,6 +504,11 @@ func (c *relayClientState) deliver(cid uint32, payload []byte, from *net.UDPAddr
 	cc.lastRx = time.Now()
 	c.mu.Unlock()
 	c.statRx.Add(1)
+	if payload[0] == pktRelaySeg {
+		if payload = c.joinSplit(cc, payload); payload == nil {
+			return
+		}
+	}
 
 	if gTransportDeliver != nil {
 		// Copy: the caller's buffer is the shared read buffer and is reused
@@ -504,6 +525,7 @@ func (c *relayClientState) refresh() {
 		return
 	}
 	c.refreshed.Store(time.Now().UnixNano())
+	c.sweep()
 	c.mu.RLock()
 	var addrs []*net.UDPAddr
 	for _, st := range c.relays {
@@ -545,10 +567,10 @@ func (c *relayClientState) dropCircuit(synth *net.UDPAddr) {
 // loop maintains reservations and rediscovers relays.
 func (c *relayClientState) loop() {
 	resT := time.NewTicker(relayClientReserveEvery)
-	discT := time.NewTicker(relayClientDiscoverEvery)
 	defer resT.Stop()
-	defer discT.Stop()
 	c.discover()
+	discT := time.NewTimer(c.nextDiscover())
+	defer discT.Stop()
 	for {
 		select {
 		case <-resT.C:
@@ -563,23 +585,23 @@ func (c *relayClientState) loop() {
 			if !deviceQuiet() {
 				c.discover()
 			}
+			discT.Reset(c.nextDiscover())
 		}
 	}
 }
 
-// discover finds public relays in the tracker directory (relaydirectory.go).
+// discover finds public relays on trackers and on this network's rendezvous
+// servers, whichever are switched on (relaydirectory.go).
 //
 // The desktop also queries the DHT; the mobile core has none, which is
-// precisely why the tracker directory exists.
+// precisely why that directory exists.
 func (c *relayClientState) discover() {
 	if !c.enabled.Load() {
 		return
 	}
 	// announcePort 0: we are LOOKING for relays, not advertising as one — a
 	// phone must never publish itself as a relay.
-	for _, ep := range relayDirectoryPeers(currentTrackers(), 0) {
-		c.AddRelay(ep)
-	}
+	c.learn(relayDirectoryPeers(directoryTrackers(), 0), false)
 	c.mu.RLock()
 	n := len(c.relays)
 	c.mu.RUnlock()

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"testing"
 	"time"
@@ -78,4 +79,27 @@ func (e *ztTestEnv) mode(enabled bool, enforceAfter time.Time) SignedZTMode {
 		CertLifetime: 86400, Epoch: now.UnixNano(), Ts: now.Unix()}
 	m.Sig = e.rootSign(canonicalZTMode(m))
 	return m
+}
+
+// A device that gets its certificate in the move period gets the others' at
+// once too. It would cut them off otherwise when it starts to block.
+func TestWelcomeInTheMovePeriod(t *testing.T) {
+	_, ss, got := quietNet(t, 1)
+	self := gKP
+	e := newZTTestEnv(t)
+	gKP = self
+	peer := ss[0].peerStatic
+	third := [32]byte{7, 7}
+	e.cert(third, "10.99.0.7", false)
+	got(0)
+	e.cert(peer, "10.99.0.8", false)
+	time.Sleep(50 * time.Millisecond)
+	recordJobs.Wait()
+	want := base64.StdEncoding.EncodeToString(third[:])
+	for _, f := range got(0) {
+		if bytes.Contains(f, []byte(want)) {
+			return
+		}
+	}
+	t.Fatal("the certificate of the other device was not sent")
 }

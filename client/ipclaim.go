@@ -287,6 +287,9 @@ func resolveOverlayIPCollision(trigger string) {
 	if !haveEstablishedSession() {
 		return
 	}
+	if ztKeepOwnAddress() {
+		return // the certificate says whose address it is
+	}
 	claims := overlayIPClaims(mine)
 	if len(claims) == 0 {
 		clearIPConflictIfSettled()

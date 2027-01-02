@@ -81,9 +81,11 @@ const (
 )
 
 const (
-	relayReservationTTL  = 120 * time.Second
-	relayCircuitIdle     = 120 * time.Second
-	relayMaxPayload      = 1500
+	relayReservationTTL = 120 * time.Second
+	relayCircuitIdle    = 120 * time.Second
+	// Certificates are about 5 kB. Newer clients split them (relayseg.go); this
+	// is for the ones that do not.
+	relayMaxPayload      = 16 << 10
 	relayDirectoryTTL    = 15 * time.Minute
 	relayAdvertisePeriod = 10 * time.Minute
 )
@@ -139,6 +141,7 @@ type publicRelay struct {
 	statDenied       atomic.Uint64
 	statThrottled    atomic.Uint64
 	lastAdvertise    time.Time
+	wake             chan struct{} // just switched on: announce it
 	advertiseRunning atomic.Bool
 }
 
@@ -163,6 +166,7 @@ func startPublicRelay(conn *net.UDPConn, limits *bandwidthLimiter, maxCircuits, 
 		maxPerIP:        maxPerIP,
 		maxReservations: 256,
 		perCircuitBps:   perCircuitBps,
+		wake:            make(chan struct{}, 1),
 	}
 	gPublicRelay = r
 	go r.janitor()
@@ -501,6 +505,31 @@ func (r *publicRelay) janitor() {
 	}
 }
 
+// advertiseLoop keeps this relay in the DHT and on the trackers while it is on,
+// also if it was switched on later. (Rendezvous servers: rendezvousrenew.go.)
+//
+// The DHT half waits for a routing table — announcing into an empty table
+// publishes nothing and merely looks, in the logs, like the relay is working
+// when it is not. The TRACKER half has no such precondition and must not inherit
+// one: besides a rendezvous server it is the only directory the mobile cores
+// can read (they carry no DHT), so gating it on DHT readiness would leave phones
+// unable to find any relay on exactly the networks where the DHT is blocked.
+func (r *publicRelay) advertiseLoop(port int) {
+	time.Sleep(30 * time.Second)
+	for {
+		wait := time.Minute // nowhere to announce it yet
+		dhtReady := gDHT != nil && gDHT.enabled.Load() && gDHT.table.Count() >= dhtK
+		if dhtReady || trackersEnabled() {
+			r.Advertise(port)
+			wait = dhtJitter(relayAdvertisePeriod)
+		}
+		select {
+		case <-time.After(wait):
+		case <-r.wake:
+		}
+	}
+}
+
 // Advertise publishes this relay in the public DHT directory so strangers can
 // find it. Only ever called while the relay is enabled AND has quota left: a
 // relay that advertises while refusing every connection is worse than one that
@@ -527,7 +556,7 @@ func (r *publicRelay) Advertise(port int) {
 		}
 		// Announce with our real port: this PUBLISHES us as a relay rather
 		// than merely looking the directory up.
-		relayDirectoryPeers(currentTrackers(), port)
+		relayDirectoryPeers(directoryTrackers(), port)
 		r.mu.Lock()
 		r.lastAdvertise = time.Now()
 		r.mu.Unlock()
@@ -553,6 +582,10 @@ func (r *publicRelay) SetEnabled(on bool) {
 		}
 		log.Printf("[relay] public relay disabled; closed %d circuit(s)", len(ids))
 	} else if !was && on {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
 		log.Printf("[relay] public relay ENABLED: up=%s down=%s quota=%s",
 			formatRate(r.limits.up.Rate()), formatRate(r.limits.down.Rate()),
 			formatRate(r.limits.Status().QuotaBytes))

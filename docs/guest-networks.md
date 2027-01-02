@@ -24,21 +24,22 @@ as their network, but cannot be on a second one at the same time.
 | Make it | **+ Add Network** → *Create* | `apgo network create guests` |
 | Put a device on it | *Edit* the device, tick the network | `apgo share nas guests` |
 | ... and share its internet there | tick *internal exit* too | `apgo share nas guests --exit-node` |
-| Invite someone | *Join QR* of that network | `apgo network invite guests` |
+| Invite someone | *Join code*, in the section of that network | `apgo network invite guests` |
 | Let their device in | *Approve*, in the section of that network | `apgo approve friend --net guests` |
 | Lock it out | *Revoke* | `apgo revoke friend --net guests` |
 | Take your device off | *Edit*, untick the network | `apgo unshare nas guests` |
 | Use an exit node there | *Use as VPN exit* | `apgo vpn on --net guests` |
 | End it | *Remove* | `apgo network remove guests` |
 
-Approving and sharing ask for the network admin password, because only the main
-admin key is valid on another network.
-
-Until the first device is approved or shared, a guest network lets in everyone who
-has its code. Share a device or approve one before you send the code to anybody.
+A guest network is [zero trust](zero-trust.md) like every other: nobody gets in with
+the code alone, and each device has a certificate for each network it is on. Approving
+and sharing sign it, and ask for the network admin password when they need it. If your
+main network has no admin yet, create the admin password first: it manages your guest
+networks too.
 
 To join a network that someone else made, next to your own, use **+ Add Network** →
-*Join*, or `apgo network join`.
+*Join*, or `apgo network join`, with its join code. Their admin then has to approve your
+device: tell them the device code that the network's section, or `apgo networks`, shows.
 
 ## Good to know
 
@@ -47,8 +48,11 @@ To join a network that someone else made, next to your own, use **+ Add Network*
 - A guest can pass the code on. Whoever joins with it still has to be approved.
 - A device never forwards packets from one network to another.
 - Only one network at a time can carry a device's internet traffic.
-- A guest network does not use certificates like your
-  [zero-trust](zero-trust.md) main network does. Approval decides who gets in.
+- Certificates run out and are renewed as on your main network
+  ([Renewal](zero-trust.md#renewal)). Its state is on the **Zero trust** page, where you
+  choose the network at the top, or in `apgo zt --net guests`.
+- If an address on a guest network is taken already, the newly approved device gets
+  another one and moves to it by itself.
 
 ## In the configuration file
 
@@ -66,6 +70,7 @@ networks:
     overlay_cidr: "10.22.56.0/24"
     # optional: tun_name, mtu, udp_listen_port, cipher, post_quantum, pq_auth,
     # static_peers, rendezvous_servers, trackers, enabled,
+    # admin_key_fp (the fingerprint of its admin key, if somebody else manages it),
     # exit_node (be an exit node there), use_exit and exit_peer (use one there), vpn_routes
 ```
 
@@ -78,8 +83,9 @@ except this device's key, and a crash in one does not touch the others.
 - A network's id is the first 8 hex digits of the SHA-256 hash of its name. The
   interface is called `apg` and the first 4 of them, the control socket is the main
   one with `.id` added, and log lines start with `[net:id]`.
-- The devices of a guest network trust the same admin key as your main network.
-  Each approval names the network it is for, so it is worth nothing on another one.
+- The devices of a guest network trust the same admin key as your main network, or the
+  one named in the join code if somebody else made it. Each approval and certificate
+  names the network it is for, so it is worth nothing on another one.
 - "Put device X on network Y" is a record signed with the admin key that spreads
   over the main network, like a revocation. The guest network's key inside is
   encrypted for that device alone (X25519 and AES-256-GCM). A device that is off

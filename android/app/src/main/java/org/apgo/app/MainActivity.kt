@@ -241,8 +241,8 @@ data class JoinInfo(
     // Pin for the network admin key ("sha256:..."). With it the core refuses
     // any other admin key a peer tries to seed. Blank on older admin panels.
     val adminKeyFp: String = "",
-    // Zero-trust network: admission by admin-signed device certificate; the
-    // core applies those rules from the first packet (ztcore.go).
+    // The network was never open: the core gives it no time to move to device
+    // certificates (ztmove.go).
     val zeroTrust: Boolean = false,
 ) {
     companion object {
@@ -304,7 +304,7 @@ data class UiConfig(
     // battery (ios/core/power.go). Off by default.
     val stayReachable: Boolean = false,
     val adminKeyFp: String = "",       // admin key pin from the join QR; "" = unpinned
-    val zeroTrust: Boolean = false,    // zero-trust network (from the join QR)
+    val zeroTrust: Boolean = false,    // never open to devices without a certificate (from the join QR)
     // Discover peers through the public BitTorrent DHT too. Off by default,
     // like the desktop client.
     val dht: Boolean = false,
@@ -1313,7 +1313,7 @@ fun SettingsScreen(
                 Switch(checked = state.ipv6, onCheckedChange = { state.ipv6 = it })
             }
 
-            ZeroTrustSettings(state)
+            AdminKeySettings(state)
 
             if (appLock != null) {
                 val lockAvailable = appLock.available()
@@ -1400,10 +1400,20 @@ fun SettingsScreen(
                     onCheckedChange = { state.rendezvousEnabled = it })
             }
             Text((if (state.rendezvousEnabled && !rvActive) "Rendezvous is on but has no server yet — enter one below. " else "") +
-                "At least one must stay on, so the last one can't be switched off. The DHT uses a little more data and battery. Your network admin can set these for every device from an admin panel; their setting wins. Reconnect to apply.",
+                "At least one must stay on, so the last one can't be switched off. Trackers can go off once your rendezvous server is connected and all your devices use it. The DHT uses a little more data and battery. Your network admin can set these for every device from an admin panel; their setting wins. Reconnect to apply.",
                 style = MaterialTheme.typography.bodySmall)
             HorizontalDivider()
             Text("Rendezvous servers", style = MaterialTheme.typography.titleSmall)
+            // Whether the servers in use answer, from the running core ("" when
+            // disconnected).
+            val rvStatus by produceState("") {
+                value = withContext(Dispatchers.IO) {
+                    try { Overlaymobile.rendezvousStatus() } catch (e: Throwable) { "" }
+                }
+            }
+            if (rvActive && rvStatus.isNotEmpty()) {
+                Text(rvStatus, style = MaterialTheme.typography.bodySmall)
+            }
             OutlinedTextField(
                 value = rendezvousText,
                 onValueChange = {
@@ -1563,12 +1573,11 @@ fun BatteryUse() {
         style = MaterialTheme.typography.bodySmall)
 }
 
-// Zero trust (ztcore.go / ztmobile.go in the core): whether this profile is on
-// a zero-trust network, this device's certificate, and its admin device key —
-// the key an admin certifies to let this phone approve devices without the
-// network admin password.
+// The network's admin key, this device's certificate (ztcore.go in the core) and
+// its admin device key: the key an admin certifies to let this phone approve
+// devices without the network admin password.
 @Composable
-fun ZeroTrustSettings(state: AppState) {
+fun AdminKeySettings(state: AppState) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var status by remember { mutableStateOf<JSONObject?>(null) }
     var delegateKey by remember { mutableStateOf("") }
@@ -1582,28 +1591,21 @@ fun ZeroTrustSettings(state: AppState) {
         value = state.adminKeyFp,
         onValueChange = { state.adminKeyFp = it.trim() },
         label = { Text("Admin key fingerprint (sha256:\u2026)") },
-        supportingText = { Text("Pins the network's admin key. Filled in by the join QR; required for zero trust.") },
+        supportingText = { Text("The only admin key this phone trusts. The join QR fills it in.") },
         singleLine = true,
         isError = state.adminKeyFp.isNotBlank() && !Regex("^sha256:[A-Za-z0-9_-]{43}$").matches(state.adminKeyFp),
         modifier = Modifier.fillMaxWidth()
     )
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Zero-trust network")
-            Text("Devices are admitted only with a short-lived certificate signed by an admin; this phone never trusts an admin key a peer offers. Set by a zero-trust join QR. Reconnect to apply.",
-                style = MaterialTheme.typography.bodySmall)
-        }
-        Switch(checked = state.zeroTrust, enabled = state.adminKeyFp.isNotBlank() || state.zeroTrust,
-            onCheckedChange = { state.zeroTrust = it })
-    }
     status?.let { st ->
         val cert = st.optJSONObject("self_cert")
         val line = when {
             st.optBoolean("active") && cert != null && cert.optBoolean("valid") ->
                 "Certificate valid for ${cert.optLong("expires_in") / 3600} h (${cert.optString("overlay_ip")})"
-            st.optBoolean("active") -> "Zero trust is enforced and this device has NO valid certificate \u2014 ask an admin to approve it."
-            st.optBoolean("warn_only") -> "Zero trust announced; enforced soon."
-            else -> null
+            st.optBoolean("active") -> "This phone has no valid certificate: an admin has to approve it."
+            else -> st.optLong("enforce_after").let { if (it > 0) it else st.optLong("move_ends") }.takeIf { it > 0 }?.let {
+                "From " + java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+                    .format(java.util.Date(it * 1000)) + " on this network lets in only devices with a certificate."
+            }
         }
         line?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }

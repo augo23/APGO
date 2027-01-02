@@ -124,7 +124,7 @@ A server's dashboard can approve devices without it.
 | `apgo create NAME` | Make a network. `--cidr 10.22.55.0/24` chooses its addresses, `--name NAME` what this device is called. |
 | `apgo join-code` | What a new device needs to join. `--qr` draws it for a phone. |
 | `apgo approve DEVICE...` | Let a waiting device in. `--all` takes every one that waits now. |
-| `apgo deny DEVICE...` | Take the approval back. |
+| `apgo deny DEVICE...` | Take the approval and the certificate back. |
 | `apgo revoke DEVICE...` | Lock a device out of the whole network. `apgo restore DEVICE...` undoes it. |
 | `apgo rename DEVICE NAME` | Give a device a name. |
 | `apgo assign DEVICE ADDRESS` | Give a device a fixed address. |
@@ -137,17 +137,17 @@ A server's dashboard can approve devices without it.
 | Command | What it does |
 |---|---|
 | `apgo zt` | [Zero trust](zero-trust.md): state, certificates, what needs attention. |
-| `apgo zt upgrade [--hours 24]` | Switch it on for a network that is not zero trust yet. Nothing is blocked before the time is up. |
+| `apgo zt upgrade [--hours 24]` | Give the devices of an [older network](zero-trust.md#an-older-network) their certificates. Nothing is blocked before the time is up. |
 | `apgo zt certify` | Certify approved devices that have no certificate. |
 | `apgo zt enforce` | Start blocking now. |
-| `apgo zt extend [--hours 72]` | Start blocking later, or stop blocking for that long. |
+| `apgo zt extend [--hours 72]` | Start blocking later, as long as it has not started. |
 | `apgo zt renew`, `apgo zt auto-renew` | Renew the certificates now, or let this server do it from now on. |
+| `apgo zt lifetime DAYS` | How long new certificates last. |
 | `apgo zt tag DEVICE [TAG...]` | The tags of a device, for the access rules. |
 | `apgo zt rules [FILE]` | Show the [access rules](zero-trust.md#access-rules), or publish the ones in `FILE` (`-` for standard input). |
 | `apgo zt admins` | Other devices that may manage the network. |
 | `apgo zt make-admin` | Make this device one of them. |
 | `apgo zt add-admin KEY --name NAME` | Allow a key that another device showed. `--days 365` sets for how long. `apgo zt remove-admin NAME` takes it back. |
-| `apgo zt off` | Switch zero trust off. |
 | `apgo key` | The network admin key: its fingerprint, and whether this device holds it. |
 | `apgo key create` | Make one for a network that has none. |
 | `apgo key password` | Change the network admin password. |
@@ -158,16 +158,16 @@ A server's dashboard can approve devices without it.
 
 | Command | What it does |
 |---|---|
-| `apgo vpn on [EXIT]` | Send this device's internet traffic through an exit node: the fastest one, always the one you name, or `public` for only [public ones](../README.md#public-exit-nodes). `apgo vpn off` ends it, `apgo vpn` shows it. |
+| `apgo vpn on [EXIT]` | Send this device's internet traffic through an exit node: the fastest one or always the one you name. `apgo vpn off` ends it, `apgo vpn` shows it. |
 | `apgo exits` | Exit nodes and their delay. |
 | `apgo exit-node on\|off` | Let your devices use this device's internet connection. |
-| `apgo public-exit on\|off` | Let any APGO user use it. Limits: `up=20mbit down=20mbit quota=200GB max_clients=16`. Not possible on a zero-trust network. |
+| `apgo public-exit on\|off` | Let [any APGO user](../README.md#public-nodes) use it. Limits: `up=20mbit down=20mbit quota=200GB max_clients=16`. It starts once an admin allows it: `apgo set DEVICE public_exit=on`. |
 
 ### Finding each other
 
 | Command | What it does |
 |---|---|
-| `apgo discovery [NAME=VALUE...]` | Show or change how devices are found: `trackers=on\|off`, `dht=on\|off`, `use_public_relays=on\|off`, and `public_relay=on\|off` with `up= down= quota=` to be a relay for others. |
+| `apgo discovery [NAME=VALUE...]` | Show how devices are found, and whether the rendezvous server answers, or change it: `trackers=on\|off`, `dht=on\|off`, `use_public_relays=on\|off`, and `public_relay=on\|off` with `up= down= quota=` to be a relay for others. |
 | `apgo trackers [add\|remove URL...]` | The tracker list. |
 | `apgo rendezvous [URL...\|on\|off\|test]` | [Discovery over HTTPS](../rendezvous/README.md), for networks that block BitTorrent. |
 | `apgo rendezvous sign-in [--user NAME]` | Its password, or its token without `--user`. `sign-out` forgets it. |
@@ -180,7 +180,7 @@ One device can be on several networks at once. See [guest networks](guest-networ
 |---|---|
 | `apgo networks` | The networks this device is on. |
 | `apgo network create [NAME]` | Make a guest network. `--cidr 10.22.60.0/24` chooses its addresses. |
-| `apgo network join [CODE]` | Join another network next to the main one. |
+| `apgo network join [CODE]` | Join another network next to the main one. Its admin has to approve this device there; `apgo networks` shows the device code. |
 | `apgo network invite NAME` | Print its join code. |
 | `apgo network on\|off NAME` | Start it, or keep it without running it. |
 | `apgo network remove NAME` | Leave it. |
@@ -189,7 +189,7 @@ One device can be on several networks at once. See [guest networks](guest-networ
 | `apgo shares` | Which device is on which guest network. |
 
 `status`, `peers`, `approve`, `deny`, `revoke`, `restore`, `revocations`, `vpn`,
-`exits`, `get` and `post` work on another network with `--net NAME`.
+`exits`, `zt`, `get` and `post` work on another network with `--net NAME`.
 
 ### A Mac or Windows PC
 
@@ -210,7 +210,7 @@ On the device at home:
 apgo exit-node on
 ```
 
-On a zero-trust network, which every new one is, an admin allows it too:
+An admin has to allow it too:
 
 ```sh
 apgo set nas exit_node=on
@@ -411,10 +411,10 @@ without either. They have to be the same on every device.
 | `POST_QUANTUM` | `post_quantum` | on | The ML-KEM layer. |
 | `PQ_AUTH` | `pq_auth` | on | The network key in the handshake, against quantum computers. |
 | `ADMIN_KEY_FP` | `admin_key_fp` | | The fingerprint of the admin key to trust (`apgo key`). Any other is refused. |
-| `ZERO_TRUST` | `zero_trust` | off | Require [zero trust](zero-trust.md#settings) on this node, whatever the network says. |
+| `ZERO_TRUST` | `zero_trust` | | `1` closes an [older network](zero-trust.md#an-older-network) on this node at once, instead of within two weeks. Every other network is closed anyway, and nothing opens one. |
 
-A network set up by hand has no admin key. Until you run `apgo key create`, every
-device that knows the network key gets in.
+A network set up by hand has no admin key, and without one nobody gets in: run
+`apgo key create` on one device, and give the others its fingerprint.
 
 ### This device
 
@@ -441,12 +441,18 @@ device that knows the network key gets in.
 At least one of trackers, DHT and rendezvous stays on. With all three off the node
 could not find its network, so it keeps the trackers on and says so in the log.
 
+With a [rendezvous server](../rendezvous/README.md) on every device, trackers can go:
+`apgo set all trackers_on=off`. If the server would then be the only way left, it has to
+answer first, or the change is refused. Settings made here in variables or the file are not
+checked like that. Without trackers and the DHT, a device finds only the
+[public relays and exits](../README.md#public-nodes) that use the same server.
+
 | Variable | In the file | Default | Meaning |
 |---|---|---|---|
-| `TRACKERS_ENABLED` | `trackers_enabled` | on | Find devices through BitTorrent trackers. |
+| `TRACKERS_ENABLED` | `trackers_enabled` | on | Find devices, public relays and public exits through BitTorrent trackers. Off, none is contacted. An [additional network](guest-networks.md) without a rendezvous server of its own still uses them. |
 | `TRACKERS_FILE` | `trackers`, `tracker_list_file` | `/state/trackers.txt` | The list, one URL per line. A list in this file wins over the ones in the configuration. |
 | | `tracker_mode` | `bootstrap` | `passive`: find others, but do not appear on the trackers yourself. |
-| | `min_announce_interval_seconds` | `900` | Shortest time between two announces. |
+| | `min_announce_interval_seconds` | `900` | Time between two announces to trackers. A rendezvous server hears from the device every 4 minutes. |
 | `DHT` | `dht` | off | Find devices through the BitTorrent DHT. |
 | `RENDEZVOUS_SERVERS` | `rendezvous_servers` | | HTTPS servers for networks that block BitTorrent, with commas. |
 | `RENDEZVOUS_ENABLED` | `rendezvous_enabled` | on | Use them. |
@@ -465,7 +471,7 @@ could not find its network, so it keeps the trackers on and says so in the log.
 | `USE_EXIT` | `use_exit` | off | Send this device's internet traffic through an exit node. |
 | `VPN_ROUTES` | `vpn_routes` | off | On Linux: let `USE_EXIT` cover [everything this machine starts](#full-vpn-on-linux). The app does that on every system. |
 | `EXIT_PEER` | `exit_peer` | the fastest | Always this one: a name or address. `public`: only public ones. |
-| `USE_PUBLIC_EXITS` | `use_public_exits` | off | Use a public exit node if none of yours is online. |
+| `USE_PUBLIC_EXITS` | `use_public_exits` | off | Use a [public exit node](../README.md#public-nodes) if none of yours is online. |
 | `STATIC_PUBLIC_EXITS` | `static_public_exits` | | Public exit nodes to try as well, `address:port` with commas. |
 | `USE_PUBLIC_RELAYS` | `use_public_relays` | off | Use strangers' relays if there is no other path. They cannot read the traffic. |
 | `STATIC_RELAYS` | `static_relays` | | Relays to use, `address:port` with commas. |
@@ -474,7 +480,7 @@ could not find its network, so it keeps the trackers on and says so in the log.
 | `RELAY_QUOTA`, `RELAY_QUOTA_DAYS` | `relay_quota`, `relay_quota_days` | none, `30` | Its volume, and for how many days. |
 | `RELAY_MAX_CIRCUITS`, `RELAY_MAX_PER_IP` | `relay_max_circuits`, `relay_max_per_ip` | `64`, `4` | Connections at once: all, and from one address. |
 | `RELAY_PER_CIRCUIT_LIMIT` | `relay_per_circuit_limit` | `256kB` | Bandwidth of one connection. |
-| `PUBLIC_EXIT` | `public_exit` | off | Let any APGO user use this device's internet connection. Needs `DHT=1` and `PUBLIC_RELAY=1`, and a network without zero trust. |
+| `PUBLIC_EXIT` | `public_exit` | off | Let any APGO user use this device's internet connection. Needs `DHT=1`, `PUBLIC_RELAY=1`, and an admin's `apgo set DEVICE public_exit=on`; it waits for that. |
 | `PUBLIC_EXIT_UP_LIMIT`, `PUBLIC_EXIT_DOWN_LIMIT` | `public_exit_up_limit`, `public_exit_down_limit` | none | Its bandwidth. |
 | `PUBLIC_EXIT_QUOTA` | `public_exit_quota`, `public_exit_quota_days` | none, `30` | Its volume, and for how many days. |
 | `PUBLIC_EXIT_MAX_CLIENTS` | `public_exit_max_clients` | `16` | Users at once. |
@@ -511,8 +517,7 @@ device that has the address.
 | Variable | Default | Meaning |
 |---|---|---|
 | `ADMIN_PUBLIC_KEY` | | The whole public admin key, instead of its fingerprint. |
-| `ADMIN_TOFU` | off | Trust the first admin key another device offers. Off, a person has to confirm it (`apgo trust`). |
-| `ADMISSION_ENFORCE` | automatic | On a network without zero trust: `1` always blocks devices that are not approved, `0` never does. Automatic starts with the first approval. |
+| `ADMISSION_ENFORCE` | automatic | Counts only while an [older network](zero-trust.md#an-older-network) is moving: `1` blocks devices that are not approved, `0` does not. Automatic starts with the first approval. |
 | `REVOCATION_TTL_SECONDS` | `1800` | How long a device stays locked out on a network without an admin key. With one it is until you undo it. |
 | `APGO_RESET_ADMIN` | | `1` for one start: forget the admin key. |
 
@@ -529,7 +534,7 @@ the ones without a default. Without them, that information is lost on a restart.
 | `REVOCATIONS_FILE` | | Locked-out devices. |
 | `PROVISIONS_FILE` | | Names and addresses an admin assigned. |
 | `ADMIN_PUBKEY_FILE` | | The public admin key. |
-| `SEALED_ADMIN_KEY_FILE` | | The admin key, locked with the admin password (networks without zero trust). |
+| `SEALED_ADMIN_KEY_FILE` | | The admin key, locked with the admin password. Older versions kept a copy on every device; new networks have none. |
 | `APPROVALS_FILE` | `/state/approvals.json` | Approved devices. |
 | `ZT_STATE_FILE` | next to `APPROVALS_FILE` | Certificates and rules. |
 | `NETCONFIG_FILE` | `/state/netconfig.json` | A network name and key that an admin rotated to. |
@@ -634,4 +639,3 @@ Start with `apgo status`. It names the problem if it knows it.
 | Another address than you set | Another device has it. `apgo assign DEVICE ADDRESS` settles whose it is. |
 | "Already in use" after a reinstall | The address still belongs to the old installation. Assign it to the new one the same way. |
 | Internet stops with `vpn on` | No exit node can be reached. See `apgo exits`. |
-| "does not allow serving strangers as a public exit" | Public exit nodes are not possible on a zero-trust network. |

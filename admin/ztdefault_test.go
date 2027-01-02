@@ -34,9 +34,17 @@ type ztFakeClient struct {
 	nodeConfig map[string]SignedNodeConfig
 	trustedFP  string
 
+	approvals []SignedApproval
+
 	netName, netPSK string // the network the client is on
-	localRequired   bool
+	tag             string
+	older           bool // the network is from before zero trust, and still open
+	addresses       map[string]string
+	networks        []map[string]any
 }
+
+// ztFakeLimit is how long an older network stays open at most.
+const ztFakeLimit = 14 * 24 * time.Hour
 
 func (f *ztFakeClient) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
@@ -62,8 +70,30 @@ func (f *ztFakeClient) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = w.Write(f.sealed)
 	case "/api/info":
+		fp := f.trustedFP
+		var akf adminKeyFile
+		if fp == "" && json.Unmarshal(f.sealed, &akf) == nil && akf.PublicKey != "" {
+			fp = adminKeyFingerprintB64(akf.PublicKey)
+		}
+		tag := f.tag
+		if tag == "" {
+			tag = "tag"
+		}
+		approved := false
+		for _, a := range f.approvals {
+			approved = approved || (a.PubKey == testKeyB64(1) && a.Action == "approve")
+		}
 		put(map[string]any{"public_key": testKeyB64(1), "overlay_ip": "10.9.0.1", "friendly_name": "self",
-			"exit_node": f.selfExit, "network_tag": "tag", "admin_key_fp": f.trustedFP})
+			"exit_node": f.selfExit, "network_tag": tag, "admin_key_fp": fp, "self_approved": approved})
+	case "/api/networks":
+		put(f.networks)
+	case "/api/zt-address":
+		put(map[string]string{"address": f.addresses[r.URL.Query().Get("pubkey")]})
+	case "/api/approve-signed":
+		var a SignedApproval
+		_ = json.NewDecoder(r.Body).Decode(&a)
+		f.approvals = append(f.approvals, a)
+		put(map[string]bool{"ok": true})
 	case "/api/sessions":
 		put(f.peers)
 	case "/api/zt":
@@ -90,12 +120,16 @@ func (f *ztFakeClient) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			put(map[string]bool{"ok": true})
 			return
 		}
-		z := ztRemote{Mode: f.mode, Required: f.mode != nil && f.mode.Enabled, SelfPubKey: testKeyB64(1), ModeHolders: f.holders,
-			LocalRequired: f.localRequired}
-		if z.Required {
-			z.Active = f.mode.EnforceAfter <= time.Now().Unix()
-			z.WarnOnly = !z.Active
+		z := ztRemote{Mode: f.mode, SelfPubKey: testKeyB64(1), ModeHolders: f.holders}
+		if f.older {
+			z.EnforceFrom = time.Now().Add(ztFakeLimit).Unix()
+			if f.mode != nil {
+				z.EnforceFrom = min(z.EnforceFrom, f.mode.EnforceAfter)
+			}
+			z.WarnOnly = z.EnforceFrom > time.Now().Unix()
+			z.MoveEnds = z.EnforceFrom
 		}
+		z.Active = !z.WarnOnly
 		b, _ := json.Marshal(f.trial)
 		_ = json.Unmarshal(b, &z.Trial)
 		newest := map[string]int{}
@@ -107,7 +141,7 @@ func (f *ztFakeClient) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			gone := f.revoked[c.PubKey]
-			z.Certs = append(z.Certs, ztRemoteCert{SignedDeviceCert: c, Valid: !f.rejectCert && !gone, Revoked: gone, ExpiresIn: c.NotAfter - time.Now().Unix()})
+			z.Certs = append(z.Certs, ztRemoteCert{SignedDeviceCert: c, Valid: !f.rejectCert && !gone && c.NotAfter > time.Now().Unix(), Revoked: gone, ExpiresIn: c.NotAfter - time.Now().Unix()})
 		}
 		for _, d := range f.dels {
 			z.Delegations = append(z.Delegations, ztRemoteDelegation{SignedDelegation: d, FP: delegateFPHex(d.DelegatePub), Valid: true})
@@ -135,6 +169,18 @@ func testKeyB64(b byte) string {
 	return strings.Trim(string(out), `"`)
 }
 
+func (f *ztFakeClient) serve(t *testing.T, sock string) *ztFakeClient {
+	t.Helper()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: f}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return f
+}
+
 func newZTFake(t *testing.T) *ztFakeClient {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "ztd") // short: unix socket path limit
@@ -143,14 +189,7 @@ func newZTFake(t *testing.T) *ztFakeClient {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "c.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &ztFakeClient{}
-	srv := &http.Server{Handler: f}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
+	f := (&ztFakeClient{}).serve(t, sock)
 	useTestClient(t, dir, sock)
 	testDelegateKeyFile = filepath.Join(dir, "delegate-key.json")
 	netIDCache.Lock()
@@ -168,14 +207,19 @@ func newZTFake(t *testing.T) *ztFakeClient {
 
 const ztTestPassword = "a new network's password"
 
-// A new network with one node enforces zero trust from the start.
+// A new network needs certificates from the start. A device that connected before
+// there was an admin waits for approval like any other.
 func TestNewNetworkIsZeroTrust(t *testing.T) {
 	f := newZTFake(t)
 	f.selfExit = true
+	f.peers = []map[string]any{{"pubkey": testKeyB64(2), "overlay_ip": "10.9.0.2", "name": "early"}}
 	if _, err := genAdminKey(ztTestPassword); err != nil {
 		t.Fatal(err)
 	}
-	msg := newNetworkZTMessage(ztTestPassword)
+	msg := newAdminMessage(ztTestPassword)
+	if len(f.approvals) != 1 || f.approvals[0].PubKey != testKeyB64(1) {
+		t.Fatalf("approved %+v, want this device only", f.approvals)
+	}
 	if f.mode == nil || !f.mode.Enabled || f.mode.EnforceAfter > time.Now().Unix() {
 		t.Fatalf("mode %+v (%s)", f.mode, msg)
 	}
@@ -196,15 +240,16 @@ func TestNewNetworkIsZeroTrust(t *testing.T) {
 	} else if len(f.dels) != 1 || passwordNeeded(false) {
 		t.Fatal("this node cannot renew certificates by itself")
 	}
-	if _, err := enableZTForNewNetwork(ztTestPassword); err == nil {
-		t.Fatal("an existing zero-trust setting was replaced")
+	if _, err := setUpNewAdmin(ztTestPassword); err == nil {
+		t.Fatal("a network that has certificates was set up again")
 	}
 }
 
-// With other devices connected they are certified too, and nothing is blocked
-// for a day.
-func TestNewNetworkWithPeersWarnsFirst(t *testing.T) {
+// On a network from before zero trust the connected devices belong to it already:
+// they are approved and certified too, and nothing is blocked for a day.
+func TestOlderNetworkWithoutAdmin(t *testing.T) {
 	f := newZTFake(t)
+	f.older = true
 	f.peers = []map[string]any{
 		{"pubkey": testKeyB64(2), "overlay_ip": "10.9.0.2", "name": "nas", "exit": true, "approved": true},
 		{"pubkey": testKeyB64(3), "overlay_ip": "10.9.0.3", "name": "phone", "approved": true},
@@ -212,7 +257,10 @@ func TestNewNetworkWithPeersWarnsFirst(t *testing.T) {
 	if _, err := genAdminKey(ztTestPassword); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := enableZTForNewNetwork(ztTestPassword); err != nil {
+	if len(f.approvals) != 3 {
+		t.Fatalf("approved %+v, want everyone who is connected", f.approvals)
+	}
+	if _, err := setUpNewAdmin(ztTestPassword); err != nil {
 		t.Fatal(err)
 	}
 	if wait := time.Until(time.Unix(f.mode.EnforceAfter, 0)); wait < 23*time.Hour {
@@ -227,21 +275,22 @@ func TestNewNetworkWithPeersWarnsFirst(t *testing.T) {
 	}
 }
 
-// If this node's certificate does not hold, the network must stay as it was.
-func TestNewNetworkNotLockedOut(t *testing.T) {
+// Without a certificate that holds for this node there is no mode, and the person
+// is told what is left to do.
+func TestNewNetworkUnfinished(t *testing.T) {
 	f := newZTFake(t)
 	f.rejectCert = true
 	if _, err := genAdminKey(ztTestPassword); err != nil {
 		t.Fatal(err)
 	}
-	if msg := newNetworkZTMessage(ztTestPassword); f.mode != nil || !strings.Contains(msg, "OFF") {
+	if msg := newAdminMessage(ztTestPassword); f.mode != nil || !strings.Contains(msg, "One step is left") {
 		t.Fatalf("mode %+v, message %q", f.mode, msg)
 	}
 }
 
 func TestExpiryWarning(t *testing.T) {
 	now := time.Now()
-	z := ztRemote{Required: true, Mode: &SignedZTMode{Enabled: true, CertLifetime: 90 * 86400}}
+	z := ztRemote{Mode: &SignedZTMode{Enabled: true, CertLifetime: 90 * 86400}}
 	cert := func(left time.Duration, revoked bool) ztRemoteCert {
 		return ztRemoteCert{SignedDeviceCert: SignedDeviceCert{NotAfter: now.Add(left).Unix()}, Revoked: revoked}
 	}
@@ -257,8 +306,8 @@ func TestExpiryWarning(t *testing.T) {
 	if msg := ztExpiryWarning(z, "me", now); !strings.Contains(msg, "own key") {
 		t.Fatalf("got %q", msg)
 	}
-	z.Required = false
+	z.Mode = nil
 	if ztExpiryWarning(z, "me", now) != "" {
-		t.Fatal("warned on a network without zero trust")
+		t.Fatal("warned on a network without certificates")
 	}
 }

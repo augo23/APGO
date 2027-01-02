@@ -93,14 +93,14 @@ The router has a stable address on `ovl0`. The node key and managed state live i
 connection. The client sets up the NAT with iptables. On newer, nftables-based
 OpenWrt either install `iptables-nft`, or do it yourself: enable `masq` on the `wan`
 zone for the overlay subnet (`uci set firewall.@zone[1].masq_src='10.22.55.0/24'`)
-and add a forwarding from `apgo` to `wan`. On a zero-trust network an admin allows
+and add a forwarding from `apgo` to `wan`. An admin has to allow
 it too: `apgo set openwrt-router exit_node=on`.
 
 ## Public exit node
 
 `option public_exit '1'` shares the router's internet with **any APGO user**
-(public internet only) and turns on the DHT and the public relay it needs. It is not
-possible on a zero-trust network.
+(public internet only) and turns on the DHT and the public relay it needs. It starts once
+an admin of your network allows it: `apgo set openwrt-router public_exit=on`.
 The in-process NAT and block rules use iptables, like the internal exit, so on
 nftables-based OpenWrt install `iptables-nft` first. Its own limits:
 `public_exit_up_limit`, `public_exit_down_limit`, `public_exit_quota`,

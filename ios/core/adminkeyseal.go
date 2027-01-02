@@ -35,21 +35,16 @@ func loadSealedAdminKey() {
 	}
 	if data, err := readStateFile(sealedKeyFile); err == nil {
 		// A blob on this node's own disk was accepted before, so it needs no
-		// confirming even if the public key beside it was lost. The pin and
-		// zero trust still apply.
-		storeSealedAdminKeyForce(data, false, !adminKeySet() && !ztRequired())
+		// confirming even if the public key beside it was lost. The pin still
+		// applies, and so does zero trust once the move period is over.
+		storeSealedAdminKeyForce(data, false, !adminKeySet() && !ztActive())
 	}
 }
 
-// storeSealedAdminKey adopts blob if its epoch is newer than what we hold and it
-// belongs to the admin key we already trust (or we trust none yet). It sets the
-// trusted admin public key and optionally persists. Returns true if adopted.
-func storeSealedAdminKey(blob []byte, persist bool) bool {
-	return storeSealedAdminKeyForce(blob, persist, false)
-}
-
-// storeSealedAdminKeyForce is like storeSealedAdminKey but, when force is true
-// (a LOCAL admin action over the control socket, not gossip), it may replace
+// storeSealedAdminKeyForce adopts blob if its epoch is newer than what we hold
+// and it belongs to the admin key we already trust. It sets the trusted admin
+// public key and optionally persists. Returns true if adopted. With force (a
+// LOCAL admin action over the control socket) it may replace
 // the blob without the epoch ordering and — only while this node holds a bare
 // trusted public key with NO sealed blob for it (a stale key left on a state
 // volume) — establish a different admin key. A node that holds a live sealed
@@ -172,18 +167,4 @@ func getSealedAdminKey() []byte {
 	sealedMu.Lock()
 	defer sealedMu.Unlock()
 	return sealedBlob
-}
-
-// buildSealedKeyFrame returns an "OVLYCTL1Q<blob>" gossip payload, or nil.
-func buildSealedKeyFrame() []byte {
-	if ztRequired() {
-		return nil // zero trust: the sealed admin key never travels
-	}
-	blob := getSealedAdminKey()
-	if blob == nil {
-		return nil
-	}
-	out := append([]byte(nil), ctlMagic...)
-	out = append(out, 'Q')
-	return append(out, blob...)
 }

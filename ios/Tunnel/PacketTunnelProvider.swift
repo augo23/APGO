@@ -202,6 +202,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         case "battery":
             // What the overlay cost this phone, day by day, as text.
             completionHandler?(OverlaymobilePowerReport().data(using: .utf8))
+        case "rendezvous":
+            // Whether the rendezvous servers answer, one line each.
+            completionHandler?(OverlaymobileRendezvousStatus().data(using: .utf8))
         case "adminoffers":
             // Admin keys other devices name while this one trusts none.
             completionHandler?(OverlaymobileAdminKeyOffersJSON().data(using: .utf8))

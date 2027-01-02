@@ -9,6 +9,9 @@ package main
 // exit (one on this device's own network) has been available for a few
 // seconds. An internal exit always wins as soon as it is available.
 //
+// Zero trust does not stand in the way: it decides who is on this network, and a
+// public exit never is. Using one is this device's own choice, off by default.
+//
 // What the client protects itself against: a public exit is a stranger. It
 // only ever receives internet-bound packets (never overlay or private-range
 // traffic), each session uses a fresh key that identifies nothing, and every
@@ -123,8 +126,7 @@ func startPubExitClient() *pxClient {
 // internal are read by the caller BEFORE taking c.mu (they take the exit
 // lock; never nest it inside c.mu). Caller holds c.mu.
 func (c *pxClient) wanted(now time.Time, pinned, internal bool) bool {
-	if !usingExit() || !pxUsePublic.Load() || ztRequired() {
-		// Zero trust: never hand traffic to a stranger's exit (ztcore.go).
+	if !usingExit() || !pxUsePublic.Load() {
 		c.noInternal = time.Time{}
 		return false
 	}
@@ -263,7 +265,7 @@ func (c *pxClient) discover() {
 	go func() {
 		defer c.discovering.Store(false)
 		eps := pxDiscoverDHT()
-		eps = append(eps, directoryPeers("public-exit", pxDirectoryKey(), currentTrackers(), 0)...)
+		eps = append(eps, directoryPeers("public-exit", pxDirectoryKey(), directoryTrackers(), 0)...)
 		c.mu.Lock()
 		added := 0
 		for _, ep := range eps {
@@ -492,7 +494,7 @@ func (c *pxClient) handleData(sid uint32, data []byte, raddr *net.UDPAddr) {
 // It returns false when no public exit is ready (the caller then drops).
 func pxClientSend(pkt []byte) bool {
 	c := gPxClient
-	if c == nil || ztRequired() {
+	if c == nil {
 		return false
 	}
 	c.mu.Lock()

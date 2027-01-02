@@ -250,6 +250,8 @@ func discoveryStatus() map[string]any {
 		"rendezvous_servers":    s.RendezvousServers,
 		"rendezvous_auth_set":   s.RendezvousAuth != "",
 		"rendezvous_auth_style": credentialStyle(s.RendezvousAuth),
+		"rendezvous_health":     rendezvousHealth(),
+		"rendezvous_working":    rendezvousWorking(),
 		"forced":                forced,
 		// Which switches an admin-signed record decides, so the app can say
 		// "set by your network admin" instead of a toggle that seems not to work.

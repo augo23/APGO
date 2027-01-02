@@ -22,26 +22,11 @@ func runGenKey() {
 	}
 	fmt.Println("Admin key created.")
 	fmt.Println()
-	if zeroTrustForNewNetworks() {
-		fmt.Println(newNetworkZTMessage(password))
-		fmt.Println("Nodes set up without the join QR need the admin key's fingerprint:")
-		fmt.Println("  ADMIN_KEY_FP=" + adminKeyFingerprintB64(pub))
-	} else {
-		fmt.Println("Zero trust is off (ZERO_TRUST_DEFAULT=0): any device with the network key can connect.")
-		fmt.Println("The key is auto-seeded to peers. You can also pin it on every node with:")
-		fmt.Println("  ADMIN_PUBLIC_KEY=" + pub)
-	}
+	fmt.Println(newAdminMessage(password))
+	fmt.Println("Nodes set up without the join QR need the admin key's fingerprint:")
+	fmt.Println("  ADMIN_KEY_FP=" + adminKeyFingerprintB64(pub))
 	fmt.Println()
 	fmt.Println("Store the password safely — it cannot be recovered and every revoke/restore needs it.")
-}
-
-// zeroTrustForNewNetworks is genkey's opt-out; the dashboard has a checkbox.
-func zeroTrustForNewNetworks() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("ZERO_TRUST_DEFAULT"))) {
-	case "0", "false", "no", "off":
-		return false
-	}
-	return true
 }
 
 func readPasswordFromStdin() []byte {

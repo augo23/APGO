@@ -518,8 +518,7 @@ func handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "peer public key required", http.StatusBadRequest)
 			return
 		}
-		other := otherNetwork(req.Net)
-		if req.Password == "" && passwordNeeded(other) {
+		if req.Password == "" && passwordNeededOn(ztAt(sock), false) {
 			http.Error(w, "admin password required", http.StatusUnauthorized)
 			return
 		}
@@ -527,7 +526,7 @@ func handleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 		if req.Action == "restore" {
 			action = "restore"
 		}
-		rec, err := signRevocation(req.Password, req.PubKey, action, other)
+		rec, err := signRevocation(ztAt(sock), req.Password, req.PubKey, action)
 		if err == errWrongPassword {
 			http.Error(w, "incorrect admin password", http.StatusUnauthorized)
 			return

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -52,16 +53,20 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 	resetAdminTrustState()
 	resetPower()
 	keepReachable.Store(cfg.StayReachable)
-	if envTruthy(os.Getenv("ZERO_TRUST")) {
-		// Set by the bridge from the profile (a zero-trust join QR).
-		ztLocalRequired.Store(true)
-	}
 	applyRuntimeConfig(cfg)
 
 	// An admin-signed network name/PSK rotation (compromise recovery) overrides
 	// the config before we derive the info-hash or parse the PSK.
 	applyNetConfigFile(cfg)
 	setCurrentNetwork(cfg.NetworkName)
+	// Zero trust (ztmove.go). Approvals live in this network's own directory; if it
+	// was there before, and nothing in it says otherwise, so was the network.
+	if af := os.Getenv("APPROVALS_FILE"); af != "" {
+		ztMoveStart(filepath.Dir(af), true)
+	}
+	if envTruthy(os.Getenv("ZERO_TRUST")) {
+		ztMoveSkip()
+	}
 
 	overlayCIDR = cfg.OverlayCIDR
 	pqEnabled = cfg.PostQuantum
@@ -475,10 +480,9 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 			// client. This was 5-6 packets per route per 10s, each one waking
 			// the radio on this phone and on every phone peer it sends to.
 			// The roster is also built once per tick, not once per peer.
-			var seed, sealed, rosterFrame, pqStatus []byte
+			var seed, rosterFrame, pqStatus []byte
 			if heavy {
 				seed = buildAdminSeed()
-				sealed = buildSealedKeyFrame()
 				rosterFrame = buildRosterFrame()
 				pqStatus = buildPQStatus()
 			}
@@ -496,9 +500,6 @@ func run(tun io.ReadWriteCloser, cfg *ClientConfig, stop <-chan struct{}) error 
 				_ = sendPacket(GlobalConn, addr, s, keepalive)
 				if seed != nil && adminSeedDue(s.peerStatic, seed) {
 					_ = sendPacket(GlobalConn, addr, s, seed)
-				}
-				if mayReceiveAdminSecrets(s.peerStatic) {
-					sendRecord(addr, s, sealed)
 				}
 				if heavy {
 					sendRecord(addr, s, buildPathReport(addr))

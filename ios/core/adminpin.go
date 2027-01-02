@@ -20,8 +20,7 @@ package overlaymobile
 // adopted key that does not match is discarded at startup. The join QR now
 // carries the pin, so every device that joins by QR or join code is protected
 // from its first packet. With NO pin, a key a peer offers is only noted, and
-// trusted once a person confirms it on this node (adminoffer.go). ADMIN_TOFU=1
-// brings the old trust-on-first-use behaviour back.
+// trusted once a person confirms it on this node (adminoffer.go).
 //
 // SEALED-BLOB SIGNATURES
 //
@@ -117,8 +116,8 @@ func applyAdminKeyPin(fromConfig string) {
 	n := normalizeAdminKeyFP(v)
 	if n == "" {
 		// Fail CLOSED. An operator who set a pin meant "only this key"; a typo
-		// must not silently drop the node back to trust-on-first-use, where
-		// any PSK peer could seed its own key. The sentinel never equals a
+		// must not silently turn into no pin at all, where a person can be
+		// talked into confirming another key. The sentinel never equals a
 		// real fingerprint, so every seeded or persisted key is refused until
 		// the pin is fixed. (An explicit ADMIN_PUBLIC_KEY still wins.)
 		log.Printf("[adminkey] admin_key_fp / ADMIN_KEY_FP %q is not a valid SHA-256 fingerprint — REFUSING every seeded admin key until it is fixed", v)
@@ -140,29 +139,13 @@ func adminKeyPinned() string {
 	return adminPin
 }
 
-// adminTOFUAllowed reports whether an UNPINNED node may adopt a seeded key
-// without anyone confirming it. Off unless ADMIN_TOFU asks for it. A key the
-// node already learned stays trusted either way (loadAdminPublicKey).
-func adminTOFUAllowed() bool {
-	if ztRequired() {
-		return false // zero trust: the admin key comes from enrollment, never a peer
-	}
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_TOFU"))) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}
-
 // adminKeyPinAllows reports whether raw may become this node's trusted admin
-// key through gossip or persisted TOFU state. It does not consider explicit
-// local configuration (ADMIN_PUBLIC_KEY), which always wins.
+// key because a peer named it: only if it is the pinned one. It does not
+// consider explicit local configuration (ADMIN_PUBLIC_KEY), which always wins,
+// or a key the node already learned (loadAdminPublicKey).
 func adminKeyPinAllows(raw []byte) bool {
 	pin := adminKeyPinned()
-	if pin == "" {
-		return adminTOFUAllowed()
-	}
-	return adminKeyFingerprint(raw) == pin
+	return pin != "" && adminKeyFingerprint(raw) == pin
 }
 
 // trustedAdminKeyFP is the fingerprint of the currently trusted key ("" none).

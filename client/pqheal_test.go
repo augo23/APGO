@@ -157,3 +157,55 @@ func TestPQResetFrameShape(t *testing.T) {
 		t.Fatal("reset frame too short for handleControl")
 	}
 }
+
+// A peer whose post-quantum layer is off gets nothing wrapped and no offers:
+// after a restart it could open neither.
+func TestPeerWithPQOffGetsClassicalFrames(t *testing.T) {
+	pqHealReset(t)
+	gKP.pub = [32]byte{1} // offerer
+	peer := [32]byte{9}
+	t.Cleanup(func() { forgetPeerPQStatus(peer) })
+	establishedPQ(t, peer)
+	setPeerPQ(peer, false)
+	if _, ok := pqWrap(peer, []byte{0x45}); ok {
+		t.Fatal("still wrapping for a peer that said its layer is off")
+	}
+	if buildPQOffer(peer) != nil {
+		t.Fatal("offered to a peer that said its layer is off")
+	}
+	setPeerPQ(peer, true)
+	if buildPQOffer(peer) == nil {
+		t.Fatal("no offer after the peer switched its layer on again")
+	}
+}
+
+// Version 2.0.0 keeps wrapping whatever the peer says. A node that is switched
+// off makes a key with it, to read what it sends, and wraps nothing itself.
+func TestPQOffNodeCanStillReadOldPeers(t *testing.T) {
+	pqHealReset(t)
+	pqEnabled = false
+	gKP.pub = [32]byte{1} // offerer
+	peer := [32]byte{9}
+	for i := 0; i < pqHealThreshold; i++ {
+		pqHealUnopenable(peer, nil)
+	}
+	if pqHealRenegotiations() != 1 {
+		t.Fatalf("%d repairs, want 1", pqHealRenegotiations())
+	}
+	if pqOfferFrame(peer) == nil {
+		t.Fatal("no offer built")
+	}
+	if buildPQOffer(peer) != nil {
+		t.Fatal("offered as if the layer were on")
+	}
+	// The offer got lost: the next frames that do not open start over.
+	pqHealMu.Lock()
+	pqHealPeers[peer].lastAction = time.Time{}
+	pqHealMu.Unlock()
+	for i := 0; i < pqHealThreshold; i++ {
+		pqHealUnopenable(peer, nil)
+	}
+	if pqHealRenegotiations() != 2 {
+		t.Fatal("a lost offer was never repeated")
+	}
+}

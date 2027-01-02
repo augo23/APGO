@@ -1,24 +1,28 @@
 package overlaymobile
 
-// ztcore.go is ZERO-TRUST MODE: short-lived device certificates, delegated
-// admin keys, and admin-signed access rules. It is kept IDENTICAL (apart from
-// the package line) between the desktop client and the mobile core
+// ztcore.go is ZERO TRUST: short-lived device certificates, delegated admin
+// keys, and admin-signed access rules. It is kept IDENTICAL (apart from the
+// package line) between the desktop client and the mobile core
 // (ios/core/ztcore.go); the few build-specific hooks it needs are listed in
 // zthooks.go of each tree.
 //
-// WHAT CHANGES WHEN IT IS ON
+// It is always on, and nothing switches it off (ztmove.go has the one, bounded
+// exception, for networks from before it). That means:
 //
 //   - Admission requires a valid DEVICE CERTIFICATE: an admin-signed record
 //     binding a device's static key to its overlay address, its tags, whether
-//     it may be an exit node, and an expiry (default 7 days). Approvals alone
-//     no longer admit anyone, and enforcement is on from the first packet.
+//     it may be an exit node, and an expiry (default 7 days). An approval alone
+//     admits nobody. A network without an admin admits nobody either.
 //   - The certificate's address is the ONLY address that key may use; claims,
 //     derivation and learning no longer count.
 //   - If an access-rule set (ACL) has been published, traffic between nodes is
 //     default-deny and each node enforces the rules on what it RECEIVES, with
 //     connection tracking so replies to its own connections come back.
-//   - Trust-on-first-use of the admin key is off, the password-sealed admin
-//     key is no longer gossiped, and public exits are not used or served.
+//   - The admin key is never taken from a peer by itself (adminoffer.go), and the
+//     password-sealed admin key is not gossiped.
+//   - Public relays and public exits (publicrelay.go, pubexit_*.go) are a service
+//     between networks: who uses one is never on the other's network. A node
+//     serves as a public exit only if an admin signed that it may.
 //   - An unadmitted peer may only exchange self-verifying signed records and
 //     the post-quantum negotiation with this node — nothing else.
 //
@@ -29,20 +33,23 @@ package overlaymobile
 // revoke them. A delegate signs everything day to day (approvals, revocations,
 // address assignments, policy, node config, certificates, ACLs), so the root
 // key can live offline. Root-only, whatever signs it: delegations themselves,
-// the zero-trust mode switch, network name/PSK rotation, and network shares.
+// the mode record, network name/PSK rotation, and network shares.
 //
 // A delegate-signed record carries an ENVELOPE in its existing "sig" field:
 // "OVLYDLG1" + SHA-256(delegate public key) + the delegate's signature. Every
 // existing record type therefore accepts delegate signatures with no format
 // change, and nodes that predate this file simply fail to verify them.
 //
-// TURNING IT ON
+// THE MODE RECORD
 //
-// The mode record carries an enforce-after time. Before it, nodes log what
-// they WOULD drop, so an admin can issue certificates to every device and
-// watch for gaps before anything is cut off. Mixed networks work: enforcement
-// is receiver-side, and a node too old to know about certificates can still
-// be certified (its key is what is certified) and talk to enforcing nodes.
+// It names how long certificates last and, for a network that is being moved,
+// from when on nodes block. Before that time they log what they WOULD drop, so an
+// admin can issue certificates to every device and watch for gaps before
+// anything is cut off. It used to be a switch as well (Enabled): that field is
+// always true now, nodes of earlier versions need it, and a record that says
+// false is refused. Mixed networks work: enforcement is receiver-side, and a
+// node too old to know about certificates can still be certified (its key is
+// what is certified) and talk to enforcing nodes.
 
 import (
 	"bytes"
@@ -59,7 +66,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cloudflare/circl/sign"
@@ -114,9 +120,9 @@ type SignedDeviceCert struct {
 	Sig       string   `json:"sig"`
 }
 
-// SignedZTMode is the network-wide switch. ROOT-signed.
+// SignedZTMode is the network's zero-trust record. ROOT-signed.
 type SignedZTMode struct {
-	Enabled      bool   `json:"enabled"`
+	Enabled      bool   `json:"enabled"`       // always true; see the file comment
 	EnforceAfter int64  `json:"enforce_after"` // unix seconds; before it, warn only
 	CertLifetime int64  `json:"cert_lifetime"` // seconds; guidance for renewers
 	Epoch        int64  `json:"epoch"`
@@ -364,12 +370,6 @@ var zt = &ztState{
 	certs:       map[[32]byte]ztCert{},
 }
 
-// ztLocalRequired is set by local configuration (zero_trust in the config or
-// join QR, ZERO_TRUST=1, or a trust directory): this node behaves as if the
-// network had switched zero-trust on, from its first packet, and never falls
-// back to trust-on-first-use.
-var ztLocalRequired atomic.Bool
-
 // resetZTState forgets every zero-trust record (profile switch on mobile,
 // factory reset, tests).
 func resetZTState() {
@@ -380,57 +380,12 @@ func resetZTState() {
 	zt.acl = nil
 	zt.path = ""
 	zt.mu.Unlock()
-	ztLocalRequired.Store(false)
+	ztMove.Lock()
+	ztMove.path, ztMove.nets = "", nil
+	ztMoveEnds.Store(0)
+	ztMove.Unlock()
 	ztFlows.reset()
 	ztTrialReset()
-}
-
-// ztRequired reports whether this node runs under zero-trust rules at all
-// (switched on network-wide, even if not yet enforced, or required locally).
-// It is what turns off trust-on-first-use and sealed-key gossip.
-func ztRequired() bool {
-	if ztLocalRequired.Load() {
-		return true
-	}
-	zt.mu.RLock()
-	defer zt.mu.RUnlock()
-	return zt.mode != nil && zt.mode.Enabled
-}
-
-// ztActive reports whether zero-trust rules are ENFORCED right now.
-//
-// A node that requires them locally enforces from its first packet, before it
-// has heard of any mode. Only the root admin key can end that, by switching the
-// mode off for the network: certificates are no longer renewed then, so a node
-// that went on asking for them would cut itself off from everyone.
-func ztActive() bool {
-	zt.mu.RLock()
-	m := zt.mode
-	zt.mu.RUnlock()
-	if ztLocalRequired.Load() {
-		return m == nil || m.Enabled
-	}
-	return m != nil && m.Enabled && time.Now().Unix() >= m.EnforceAfter
-}
-
-// ztWarnOnly reports whether the mode is on but its enforce-after time has not
-// arrived: nodes log what they would drop.
-func ztWarnOnly() bool {
-	if ztLocalRequired.Load() {
-		return false
-	}
-	return ztRequired() && !ztActive()
-}
-
-// ztEnforceAfter is when the network starts enforcing (Unix seconds), or 0 if
-// zero trust is not switched on.
-func ztEnforceAfter() int64 {
-	zt.mu.RLock()
-	defer zt.mu.RUnlock()
-	if zt.mode == nil || !zt.mode.Enabled {
-		return 0
-	}
-	return zt.mode.EnforceAfter
 }
 
 // ztCertFor returns pub's current, valid certificate.
@@ -489,7 +444,7 @@ func ztMayExit(pub [32]byte) bool {
 }
 
 // ztControlAllowed decides whether a control frame of type kind from a peer
-// is processed. Under zero trust an unadmitted peer gets only the signed,
+// is processed. An unadmitted peer gets only the signed,
 // self-verifying records (so it can receive its certificate and the admin's
 // decisions) and the post-quantum negotiation its session needs.
 func ztControlAllowed(kind byte, peer [32]byte, havePeer bool) bool {
@@ -502,14 +457,11 @@ func ztControlAllowed(kind byte, peer [32]byte, havePeer bool) bool {
 	case 'N':
 		return true // only ever a claim, see ztNotePeerName
 	case 'P':
-		// Admin key seeding is safe only against a pin: the pin is what
-		// authenticates the key, so any peer may deliver it. With no pin
-		// (trust-on-first-use) it is refused.
-		pin := adminKeyPinned()
-		return pin != "" && pin != adminKeyPinInvalid
+		// Any peer may name the admin key: a pin is what makes it count, and
+		// without one it is only kept for a person to confirm (adminoffer.go).
+		return true
 	case 'Q':
-		// The sealed admin key never travels under zero trust.
-		return false
+		return false // the sealed admin key does not travel
 	}
 	return havePeer && ztAdmitted(peer)
 }
@@ -538,9 +490,11 @@ func ztMayTell(frame []byte, peer [32]byte) bool {
 }
 
 // ztWelcome tells a device that has just been admitted what was withheld until
-// now, rather than leaving it to the slow periodic refresh.
+// now, rather than leaving it to the slow periodic refresh. In the move period
+// too: the certificates of the others were withheld (ztFloodTo), and without them
+// it would cut them off at the moment it starts to block.
 func ztWelcome(pub [32]byte) {
-	if GlobalSessions == nil || GlobalConn == nil || pub == gKP.pub || !ztActive() || !ztCertValid(pub) {
+	if GlobalSessions == nil || GlobalConn == nil || pub == gKP.pub || !ztCertValid(pub) {
 		return
 	}
 	for _, a := range GlobalSessions.EstablishedAddrs() {
@@ -750,6 +704,9 @@ func applyZTRecord(kind byte, payload []byte) (bool, error) {
 		if !verifyZTMode(m) {
 			return false, errors.New("zero-trust mode must be signed by the root admin key")
 		}
+		if !m.Enabled {
+			return false, errors.New("zero trust cannot be switched off")
+		}
 		zt.mu.Lock()
 		if zt.mode == nil || m.Epoch > zt.mode.Epoch {
 			mm := m
@@ -758,11 +715,8 @@ func applyZTRecord(kind byte, payload []byte) (bool, error) {
 		}
 		zt.mu.Unlock()
 		if changed {
-			if m.Enabled {
-				log.Printf("[zt] zero-trust mode ON network-wide (enforced from %s)", time.Unix(m.EnforceAfter, 0).Format(time.RFC3339))
-			} else {
-				log.Printf("[zt] zero-trust mode switched OFF network-wide")
-			}
+			log.Printf("[zt] the network's zero-trust settings: devices without a certificate are blocked from %s", time.Unix(m.EnforceAfter, 0).Format(time.RFC3339))
+			ztMoveFollow(m)
 			ipBindings.ForgetVerdicts()
 		}
 	case ztKindACL:
@@ -943,13 +897,13 @@ func ztFrames() [][]byte { return ztFramesFor(nil) }
 
 // ztFramesFor returns the records a given peer may receive (nil = all).
 //
-// Under zero trust an UNADMITTED peer gets only what it needs to become
-// admitted — the delegations, the mode switch and its OWN certificate — not
+// An UNADMITTED peer gets only what it needs to become
+// admitted — the delegations, the mode record and its OWN certificate — not
 // the rest of the network's certificates (every device's name, address and
 // tags) or its access rules.
 func ztFramesFor(peer *[32]byte) [][]byte {
 	f := zt.snapshot()
-	restricted := peer != nil && ztRequired() && !ztAdmitted(*peer)
+	restricted := peer != nil && !ztAdmitted(*peer)
 	own := ""
 	if peer != nil {
 		own = base64.StdEncoding.EncodeToString(peer[:])
@@ -991,7 +945,7 @@ func ztFloodTo(targets peerAddrs, frames [][]byte, repeat bool) {
 		if s == nil || !s.Established() {
 			continue
 		}
-		restricted := ztRequired() && !ztAdmitted(s.peerStatic)
+		restricted := !ztAdmitted(s.peerStatic)
 		for _, f := range frames {
 			if f == nil || (restricted && !ztFrameForStranger(f, s.peerStatic)) {
 				continue
@@ -1065,6 +1019,13 @@ type ztDelegationInfo struct {
 	Valid bool   `json:"valid"`
 }
 
+// ztReady reports whether an admin has set this network's certificates up.
+func ztReady() bool {
+	zt.mu.RLock()
+	defer zt.mu.RUnlock()
+	return zt.mode != nil
+}
+
 // ztStatus is what GET /api/zt returns.
 func ztStatus() map[string]any {
 	f := zt.snapshot()
@@ -1107,19 +1068,20 @@ func ztStatus() map[string]any {
 		}
 	}
 	return map[string]any{
-		"active":         ztActive(),
-		"required":       ztRequired(),
-		"warn_only":      ztWarnOnly(),
-		"local_required": ztLocalRequired.Load(),
-		"trust_dir":      ztTrustDir() != "",
-		"mode":           f.Mode,
-		"acl":            f.ACL,
-		"certs":          certs,
-		"delegations":    dels,
-		"self_cert":      self,
-		"self_pubkey":    base64.StdEncoding.EncodeToString(gKP.pub[:]),
-		"drops":          ztDropCount.Load(),
-		"trial":          ztTrialNotes(),
+		"active":        ztActive(),
+		"required":      true, // panels of earlier versions ask
+		"warn_only":     ztWarnOnly(),
+		"enforce_after": ztEnforceAfter(),
+		"move_ends":     ztMoveEnds.Load(), // 0: this device blocks already
+		"trust_dir":     ztTrustDir() != "",
+		"mode":          f.Mode,
+		"acl":           f.ACL,
+		"certs":         certs,
+		"delegations":   dels,
+		"self_cert":     self,
+		"self_pubkey":   base64.StdEncoding.EncodeToString(gKP.pub[:]),
+		"drops":         ztDropCount.Load(),
+		"trial":         ztTrialNotes(),
 	}
 }
 

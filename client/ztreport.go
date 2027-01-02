@@ -76,9 +76,9 @@ func ztModeHolders() []string {
 }
 
 // ztUncertifiedPeers counts the devices connected now that have no valid
-// certificate while zero trust is on, i.e. those it blocks or will block.
+// certificate, i.e. those this device blocks or will block.
 func ztUncertifiedPeers() int {
-	if GlobalSessions == nil || !ztRequired() {
+	if GlobalSessions == nil {
 		return 0
 	}
 	seen := map[[32]byte]bool{}
@@ -119,14 +119,18 @@ func fillIdentity(rows []SessionInfo) []SessionInfo {
 	return rows
 }
 
-// warnOpenNetwork says once a day that this network lets in everyone who has
-// the network key.
+// warnOpenNetwork says once a day that a network has no admin: nobody gets in,
+// or, in the move period, everybody who has the network key.
 func warnOpenNetwork() {
 	time.Sleep(2 * time.Minute) // a node that is joining learns its admin key first
 	for {
 		if !adminKeySet() && adminKeyPinned() == "" {
-			log.Printf("[admission] this network has no admin key, so ANY device with the network key gets in. " +
-				"Create the admin key in the admin panel to switch zero trust on.")
+			const how = "Create the admin password on one device (admin panel, or apgo key create) and confirm that admin on the others (apgo trust)."
+			if end := ztMoveEnds.Load(); end != 0 {
+				log.Printf("[admission] this network has no admin, so ANY device with the network key gets in until %s, and none after that. %s", time.Unix(end, 0).Format(time.RFC3339), how)
+			} else {
+				log.Printf("[admission] this device knows no admin of this network, so it lets nobody in. %s", how)
+			}
 		}
 		time.Sleep(24 * time.Hour)
 	}

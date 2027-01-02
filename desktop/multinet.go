@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"regexp"
@@ -217,6 +218,11 @@ func registerMultinetPanel(mux *http.ServeMux) {
 				return
 			}
 			body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+			body, err := guestJoinBody(body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			proxyCtl(w, "POST", ep, body)
 		}))
 	}
@@ -228,6 +234,8 @@ func registerMultinetPanel(mux *http.ServeMux) {
 		}
 		proxyCtlOn(w, sock, "GET", "/api/sessions", nil)
 	}))
+	mux.HandleFunc("/api/net-status", apiAuth(handleGuestStatus))
+	mux.HandleFunc("/api/net-invite", apiAuth(handleGuestInvite))
 	mux.HandleFunc("/api/share", apiAuth(handlePanelShare))
 }
 
@@ -309,9 +317,10 @@ func handlePanelShare(w http.ResponseWriter, r *http.Request) {
 	}
 	recBytes, _ := json.Marshal(rec)
 	code, resp, err := ctlDo("POST", "/api/netshare-signed", recBytes)
-	if err == nil && code == http.StatusOK && req.Action == "share" {
-		if sock, err := netSocketByID(netIDFor(req.NetworkName)); err == nil {
-			approveOnOther(req.Password, sock, req.PubKey)
+	if err == nil && code == http.StatusOK {
+		if msg := ztFollowShare(req.Password, req.PubKey, req.NetworkName, req.Action, req.ExitNode); msg != "" {
+			log.Printf("[zt] device %s: %s", req.PubKey, msg)
+			resp, _ = json.Marshal(map[string]any{"ok": true, "action": req.Action, "message": msg})
 		}
 	}
 	writeCtlReply(w, code, resp, err)

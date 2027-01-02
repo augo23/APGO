@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestTrustDirAnchors(t *testing.T) {
@@ -37,9 +36,6 @@ func TestTrustDirAnchors(t *testing.T) {
 	applyAdminKeyPin(adminKeyFingerprint(evil))
 	if adminKeyPinned() != adminKeyFingerprint(good) {
 		t.Fatalf("pin = %q, want the trust directory's", adminKeyPinned())
-	}
-	if !ztRequired() || adminTOFUAllowed() {
-		t.Fatal("a trust directory must imply zero-trust rules")
 	}
 	loadAdminPublicKey()
 	if adminKeySet() {
@@ -74,7 +70,7 @@ func TestTrustDirAnchors(t *testing.T) {
 // APGO_TRUST_BASE: one directory per network, enrolled by the client itself.
 func TestTrustBasePerNetwork(t *testing.T) {
 	e := newZTTestEnv(t)
-	reset := func() { ztTrustDirPath, ztTrustNetDir = "", ""; ztLocalRequired.Store(false) }
+	reset := func() { ztTrustDirPath, ztTrustNetDir = "", "" }
 	t.Cleanup(reset)
 	sys := t.TempDir()
 	_ = os.Chmod(sys, 0o755)
@@ -94,15 +90,15 @@ func TestTrustBasePerNetwork(t *testing.T) {
 		applyAdminKeyPin(pin)
 	}
 
-	// An ordinary network is left alone.
-	start("home", good, false)
-	if ztTrustDir() != "" || adminKeyPinned() != good {
-		t.Fatalf("an ordinary network got a trust directory (%q)", ztTrustDir())
+	// A network without an admin has nothing to protect.
+	start("home", "", false)
+	if ztTrustDir() != "" || adminKeyPinned() != "" {
+		t.Fatalf("a network without an admin got a trust directory (%q)", ztTrustDir())
 	}
-	// One that asks for zero trust is enrolled at the first start...
-	start("home", good, true)
+	// One whose admin is known is enrolled at the first start...
+	start("home", good, false)
 	home := trustDirFor(base, "home")
-	if ztTrustDir() != home || adminKeyPinned() != good || !ztLocalRequired.Load() {
+	if ztTrustDir() != home || adminKeyPinned() != good {
 		t.Fatalf("not enrolled: dir=%q pin=%q", ztTrustDir(), adminKeyPinned())
 	}
 	// ...and from then on the user's config cannot change or drop the pin.
@@ -118,30 +114,37 @@ func TestTrustBasePerNetwork(t *testing.T) {
 		t.Fatal("two networks share one trust directory")
 	}
 
-	// A running network that switches zero trust on enrolls this computer, and
-	// the trial stays the network's decision.
+	// A running node that learns its admin enrolls this computer, and what is left
+	// of the move period goes along.
 	reset()
 	clearAdminPub()
-	setAdminPubBytes(e.rootPub)
 	if tryTrustEnroll(base, "club") {
-		t.Fatal("enrolled before zero trust was switched on")
+		t.Fatal("enrolled without an admin")
 	}
-	if err := e.submit(ztKindMode, e.mode(true, time.Now().Add(time.Hour))); err != nil {
-		t.Fatal(err)
-	}
+	setAdminPubBytes(e.rootPub)
+	setCurrentNetwork("club")
+	ztOlderNetwork()
+	end := ztEnforceAfter()
 	if !tryTrustEnroll(base, "club") {
 		t.Fatal("not enrolled")
 	}
-	start("club", "", false)
-	if adminKeyPinned() != good || ztLocalRequired.Load() {
-		t.Fatalf("pin=%q required=%v", adminKeyPinned(), ztLocalRequired.Load())
+	moving := func(network, pin string) {
+		t.Helper()
+		resetZTState()
+		start(network, pin, false)
+		ztMoveFromTrustDir()
+		if adminKeyPinned() != good || ztActive() || ztEnforceAfter() != end {
+			t.Fatalf("%s: pin=%q open until %d, want %d", network, adminKeyPinned(), ztEnforceAfter(), end)
+		}
 	}
-	// Renaming the network keeps the anchors.
+	moving("club", "")
+	// Renaming the network keeps the anchors and the period.
+	t.Setenv("NETCONFIG_FILE", filepath.Join(t.TempDir(), "netconfig.json"))
+	notePastNetwork("club")
 	trustDirFollowsRename("club-2")
-	start("club-2", evil, false)
-	if adminKeyPinned() != good || ztLocalRequired.Load() {
-		t.Fatalf("after the rename: pin=%q required=%v", adminKeyPinned(), ztLocalRequired.Load())
-	}
+	setCurrentNetwork("club-2")
+	moving("club-2", evil)
+	setCurrentNetwork("zt-test-net")
 
 	// The single directory of earlier versions is taken over by its network only.
 	if err := os.WriteFile(filepath.Join(base, "admin_key_fp"), []byte(good+"\n"), 0o644); err != nil {
@@ -152,7 +155,7 @@ func TestTrustBasePerNetwork(t *testing.T) {
 		t.Fatal("the earlier trust directory was not taken over")
 	}
 	start("other", evil, false)
-	if ztTrustDir() != "" {
+	if adminKeyPinned() != evil {
 		t.Fatal("another network took over the earlier trust directory")
 	}
 

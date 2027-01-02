@@ -62,6 +62,10 @@ type SecondaryNetwork struct {
 	// PostQuantum / PQAuth: nil = inherit the main network's values.
 	PostQuantum *bool `yaml:"post_quantum,omitempty" json:"post_quantum,omitempty"`
 	PQAuth      *bool `yaml:"pq_auth,omitempty" json:"pq_auth,omitempty"`
+	// AdminKeyFP is the fingerprint of the network's admin key when somebody else
+	// manages it (from their join code). Empty: the main network's admin key
+	// governs this one too.
+	AdminKeyFP string `yaml:"admin_key_fp,omitempty" json:"admin_key_fp,omitempty"`
 	// ExitNode: BE an internet exit for this network (e.g. a data-center VPS
 	// shared into a guest network as a rentable exit). UseExit/ExitPeer: route
 	// THIS device's internet traffic via an exit on this network — this is how
@@ -325,6 +329,31 @@ func superviseChild(c *netChild) {
 	}
 }
 
+// restartNetChildren restarts the networks that match, to pick up a change.
+func restartNetChildren(match func(SecondaryNetwork) bool) {
+	supMu.Lock()
+	for id, c := range supChildren {
+		if !match(c.net) {
+			continue
+		}
+		c.stopping = true
+		if c.cmd != nil && c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
+		delete(supChildren, id)
+	}
+	supMu.Unlock()
+	reconcileNetworks()
+}
+
+// guestNetworksGetAdmin hands a new admin key of the main network on to the
+// guest networks it governs. Without one nobody can let a device in there.
+func guestNetworksGetAdmin() {
+	if !isNetChild() {
+		restartNetChildren(func(n SecondaryNetwork) bool { return n.AdminKeyFP == "" })
+	}
+}
+
 // buildChildCmd writes the child's config file and prepares its process with a
 // scrubbed, per-network environment.
 func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) {
@@ -368,6 +397,10 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 		// holds reaches the child as ADMIN_KEY_FP below.
 		"ZERO_TRUST": true, "ZT_STATE_FILE": true, "APGO_TRUST_DIR": true, "APGO_TRUST_BASE": true,
 	}
+	// Its own admin: neither that key nor a trace of the main network's may be
+	// mixed up with the other.
+	foreign := n.AdminKeyFP != "" && n.AdminKeyFP != trustedAdminKeyFP()
+	drop["ADMIN_PUBLIC_KEY"] = foreign
 	var env []string
 	for _, kv := range os.Environ() {
 		if i := strings.IndexByte(kv, '='); i > 0 && drop[kv[:i]] {
@@ -398,10 +431,15 @@ func buildChildCmd(parent *ClientConfig, n SecondaryNetwork) (*exec.Cmd, error) 
 	// The same admin key governs secondary networks (see below), so the
 	// child inherits this node's admin-key pin even when it came from the
 	// config file rather than the environment.
-	if pin := adminKeyPinned(); pin != "" && (os.Getenv("ADMIN_KEY_FP") == "" || ztTrustDir() != "") {
-		env = append(env, "ADMIN_KEY_FP="+pin) // the last one given counts
+	if foreign {
+		env = append(env, "ADMIN_KEY_FP="+n.AdminKeyFP) // the last one given counts
+	} else if pin := adminKeyPinned(); pin != "" && (os.Getenv("ADMIN_KEY_FP") == "" || ztTrustDir() != "") {
+		env = append(env, "ADMIN_KEY_FP="+pin)
 	}
 	cmd.Env = env
+	if foreign {
+		return cmd, nil // it learns the key itself from its peers, by the pin
+	}
 
 	// Seed the child's admin trust from the parent so the SAME admin key
 	// governs the secondary network (approvals, revocations, shares) without
@@ -467,6 +505,7 @@ func childConfig(parent *ClientConfig, n SecondaryNetwork) *ClientConfig {
 		AnnounceOnlyOnIPChange:     parent.AnnounceOnlyOnIPChange,
 		Trackers:                   n.Trackers,
 		TrackerListFile:            parent.TrackerListFile,
+		TrackersEnabled:            parent.TrackersEnabled, // but on without a server of its own: enforceDiscoveryRule
 		RendezvousServers:          n.RendezvousServers,
 		MinAnnounceIntervalSeconds: parent.MinAnnounceIntervalSeconds,
 		Compression:                parent.Compression,
@@ -630,11 +669,21 @@ func registerMultinetAPI(mux *http.ServeMux) {
 		if n.Origin == "" {
 			n.Origin = "local"
 		}
+		if n.AdminKeyFP != "" {
+			if n.AdminKeyFP = normalizeAdminKeyFP(n.AdminKeyFP); n.AdminKeyFP == "" {
+				http.Error(w, "that is not an admin key fingerprint", http.StatusBadRequest)
+				return
+			}
+			if n.AdminKeyFP == trustedAdminKeyFP() || n.AdminKeyFP == adminKeyPinned() {
+				n.AdminKeyFP = "" // the same admin, and it stays that when their key changes
+			}
+		}
 		if err := saveStoredNetwork(n); err != nil {
 			http.Error(w, "persist: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		reconcileNetworks()
+		// Joined again with a newer code: it may run with the old one.
+		restartNetChildren(func(have SecondaryNetwork) bool { return have.NetworkName == n.NetworkName })
 		writeJSON(w, http.StatusOK, n)
 	})
 
@@ -753,16 +802,7 @@ func registerMultinetAPI(mux *http.ServeMux) {
 			return
 		}
 		// Restart the child so the new profile applies.
-		supMu.Lock()
-		if c, ok := supChildren[target.id()]; ok {
-			c.stopping = true
-			if c.cmd != nil && c.cmd.Process != nil {
-				_ = c.cmd.Process.Kill()
-			}
-			delete(supChildren, target.id())
-		}
-		supMu.Unlock()
-		reconcileNetworks()
+		restartNetChildren(func(n SecondaryNetwork) bool { return n.id() == target.id() })
 		writeJSON(w, http.StatusOK, target)
 	})
 }

@@ -592,6 +592,7 @@ func (l *relayLink) read(t *testing.T) []byte { t.Helper(); return readFrame(t, 
 // The full relayed flow at the destination: A's offer is answered through the
 // relay, then A's PQ-sealed data is delivered and the return route learned.
 func TestE2EDestinationFullExchange(t *testing.T) {
+	olderNetwork(t)
 	psk := []byte("psk")
 	b := testKeypair(t)
 	tun := testNode(t, b, psk)
@@ -629,6 +630,7 @@ func TestE2EDestinationFullExchange(t *testing.T) {
 // Relayed data sealed without an ML-KEM secret is refused, and data under a
 // secret the node does not hold triggers a reset to the sender.
 func TestE2EDestinationRequiresPQ(t *testing.T) {
+	olderNetwork(t)
 	psk := []byte("psk")
 	b := testKeypair(t)
 	tun := testNode(t, b, psk)
@@ -719,6 +721,7 @@ func TestLegacyPlaintextRelayRefused(t *testing.T) {
 // Relay role: the frame is forwarded unchanged except for the hop counter, only
 // to the destination's own session, and the relay cannot read it.
 func TestE2ERelayForwardsCiphertextOnly(t *testing.T) {
+	olderNetwork(t)
 	psk := []byte("psk")
 	r := testKeypair(t)
 	testNode(t, r, psk)
@@ -769,6 +772,7 @@ func TestE2ERelayForwardsCiphertextOnly(t *testing.T) {
 
 // Relay role: a next hop whose key does not own the destination is not used.
 func TestE2ERelayOnlyForwardsToOwner(t *testing.T) {
+	olderNetwork(t)
 	psk := []byte("psk")
 	r := testKeypair(t)
 	testNode(t, r, psk)
@@ -795,6 +799,7 @@ func TestE2ERelayOnlyForwardsToOwner(t *testing.T) {
 // the ML-KEM exchange and is not sent; once the reply arrives, packets leave
 // PQ-sealed; packets to the relay itself leave raw.
 func TestSenderRelayedFlow(t *testing.T) {
+	olderNetwork(t)
 	psk := []byte("psk")
 	a := testKeypair(t)
 	testNode(t, a, psk)

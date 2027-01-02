@@ -44,7 +44,7 @@ func canonicalRevocation(action, pubB64 string, seq, ts int64) string {
 // local kicks still work). Parsing + verification go through adminsig.go.
 var adminPub []byte
 
-// adminPubFile persists a trust-on-first-use admin key seeded from a peer, so it
+// adminPubFile persists the admin key this node learned from a peer, so it
 // survives restarts. Empty disables persistence. Set from ADMIN_PUBKEY_FILE.
 var adminPubFile string
 
@@ -109,11 +109,7 @@ func loadAdminPublicKey() {
 	}
 	importAdminPubIntoTrustDir()
 	if adminKeyPinned() == "" && !adminKeySet() {
-		if adminTOFUAllowed() {
-			log.Printf("[revocation] WARNING: ADMIN_TOFU=1, no admin key and no admin_key_fp pin — this node will trust the FIRST admin key a peer offers.")
-		} else {
-			log.Printf("[revocation] no admin key yet. A key a peer offers must be confirmed on this node first; joining with a join code or QR sets it up front.")
-		}
+		log.Printf("[revocation] no admin key yet. A key a peer offers must be confirmed on this node first; joining with a join code or QR sets it up front.")
 	}
 }
 
@@ -147,6 +143,7 @@ func setAdminPub(raw []byte, persist bool) {
 	}
 	if first {
 		defer requestRecords() // whatever this key signed was refused until now
+		defer func() { go guestNetworksGetAdmin(); go seedAdminKey() }()
 	}
 	if persist && adminPubFile != "" {
 		_ = writePlainNoFollow(adminPubFile, []byte(base64.StdEncoding.EncodeToString(raw)), 0o644) // public; the desktop app (running as the user) reads it
@@ -156,13 +153,26 @@ func setAdminPub(raw []byte, persist bool) {
 	}
 }
 
+// seedAdminKey names the admin key to every connected peer right away: one that
+// pinned it takes it, and one that trusts none shows it to a person.
+func seedAdminKey() {
+	frame := buildAdminSeed()
+	if frame == nil || GlobalSessions == nil || GlobalConn == nil {
+		return
+	}
+	for _, addr := range GlobalSessions.EstablishedAddrs() {
+		if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() {
+			_ = sendPacket(GlobalConn, addr, s, frame)
+		}
+	}
+}
+
 // adoptSeededAdminPub handles an admin key named by a peer. It is adopted only
-// if it matches the pin, or if ADMIN_TOFU=1 allows trust-on-first-use;
-// otherwise it waits for a person to confirm it (adminoffer.go). Once a key is
+// if it matches the pin; otherwise it waits for a person to confirm it (adminoffer.go). Once a key is
 // set, by whatever route, it is locked.
 func adoptSeededAdminPub(b64, source string) {
 	if adminKeySet() {
-		return // already trust a key — first-seed / config wins
+		return // already trust a key
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 	if err != nil || !adminPubValid(raw) {
@@ -173,11 +183,7 @@ func adoptSeededAdminPub(b64, source string) {
 		return
 	}
 	setAdminPub(raw, true)
-	how := "trust-on-first-use"
-	if adminKeyPinned() != "" {
-		how = "matches pinned fingerprint"
-	}
-	log.Printf("[revocation] adopted seeded admin public key %s from peer %s (%s)", adminKeyFingerprint(raw), source, how)
+	log.Printf("[revocation] adopted seeded admin public key %s from peer %s (matches the pinned fingerprint)", adminKeyFingerprint(raw), source)
 	adminKeyLearned() // re-verify any persisted records now that we trust a key
 }
 

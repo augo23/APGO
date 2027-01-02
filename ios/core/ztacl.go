@@ -191,15 +191,21 @@ var (
 	ztDropLogLast = map[[32]byte]time.Time{}
 )
 
+// ztWouldDropEvery is how often a peer is reported that will be blocked once the
+// move period is over.
+const ztWouldDropEvery = time.Hour
+
 // ztNoteDrop counts a refused packet and logs it at most once a minute per
-// peer. In warn-only mode it only logs.
+// peer. In the move period it only logs, once an hour.
 func ztNoteDrop(peer [32]byte, why string, p ztPacket) {
+	every := ztWouldDropEvery
 	if ztActive() {
 		ztDropCount.Add(1)
+		every = time.Minute
 	}
 	ztDropLogMu.Lock()
 	last, seen := ztDropLogLast[peer]
-	fresh := !seen || time.Since(last) > time.Minute
+	fresh := !seen || time.Since(last) > every
 	if fresh {
 		if len(ztDropLogLast) > 4096 {
 			ztDropLogLast = map[[32]byte]time.Time{}
@@ -301,9 +307,6 @@ func ztRulesAllow(peer [32]byte, p ztPacket, toInternet bool) bool {
 // ztIngressAllowed decides whether a packet from peer, addressed to this node,
 // may be delivered to the OS. Call after admission and source checks.
 func ztIngressAllowed(peer [32]byte, pkt []byte) bool {
-	if !ztRequired() {
-		return true
-	}
 	p, ok := parseZTPacket(pkt)
 	if !ok {
 		return !ztActive()
@@ -335,9 +338,6 @@ func ztIngressAllowed(peer [32]byte, pkt []byte) bool {
 // peer's internet-bound packet: its own certificate must allow exit duty and,
 // with rules published, an "internet" rule must allow the peer.
 func ztExitForwardAllowed(peer [32]byte, pkt []byte) bool {
-	if !ztRequired() {
-		return true
-	}
 	p, ok := parseZTPacket(pkt)
 	if !ok {
 		return !ztActive()
@@ -353,7 +353,7 @@ func ztExitForwardAllowed(peer [32]byte, pkt []byte) bool {
 	return !ztActive()
 }
 
-// ztNoteUncertified logs, once a minute per peer, that a peer admitted today
+// ztNoteUncertified logs, once an hour per peer, that a peer admitted today
 // would be refused once zero trust is enforced (it has no valid certificate).
 func ztNoteUncertified(peer [32]byte, where string) {
 	ztNoteTrial(peer, ztNoCertificate)
@@ -361,7 +361,7 @@ func ztNoteUncertified(peer [32]byte, where string) {
 	k := peer
 	k[0] ^= 0xff // separate rate-limit slot from packet drops
 	last, seen := ztDropLogLast[k]
-	fresh := !seen || time.Since(last) > time.Minute
+	fresh := !seen || time.Since(last) > ztWouldDropEvery
 	if fresh {
 		ztDropLogLast[k] = time.Now()
 	}
@@ -373,9 +373,9 @@ func ztNoteUncertified(peer [32]byte, where string) {
 
 // --- the trial ----------------------------------------------------------------
 //
-// Between switching zero trust on and its enforcement time, nodes let everything
-// through and note here what they would have blocked, so a person can put it
-// right before it matters (GET /api/zt, "trial").
+// In the move period (ztmove.go) nodes let everything through and note here what
+// they would have blocked, so a person can put it right before it matters
+// (GET /api/zt, "trial").
 
 type ztTrialNote struct {
 	PubKey string `json:"pubkey"`

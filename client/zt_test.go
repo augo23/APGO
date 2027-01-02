@@ -28,6 +28,7 @@ func newZTTestEnv(t *testing.T) *ztTestEnv {
 	t.Cleanup(resetZTState)
 	setCurrentNetwork("zt-test-net")
 	t.Cleanup(func() { setCurrentNetwork("") })
+	ztOlderNetwork()
 	_, n, _ := net.ParseCIDR("10.99.0.0/24")
 	oldNet := overlayNet
 	overlayNet = n
@@ -42,6 +43,24 @@ func newZTTestEnv(t *testing.T) *ztTestEnv {
 		t.Fatal("root key rejected")
 	}
 	return &ztTestEnv{t: t, rootPriv: priv, rootPub: raw}
+}
+
+// ztOlderNetwork puts this node into the move period, on a network from before
+// zero trust. Without it a node blocks from the start.
+func ztOlderNetwork() {
+	end := time.Now().Add(ztMoveFor).Unix()
+	ztMove.Lock()
+	defer ztMove.Unlock()
+	ztMove.path, ztMove.nets = "", map[string]int64{currentNetworkTag(): end}
+	ztMoveEnds.Store(end)
+}
+
+// olderNetwork is the same for a test about what holds only then: admission by
+// approval, and addresses by derivation or first use.
+func olderNetwork(t *testing.T) {
+	t.Helper()
+	ztOlderNetwork()
+	t.Cleanup(resetZTState)
 }
 
 func (e *ztTestEnv) rootSign(msg string) string {
@@ -293,14 +312,18 @@ func TestZTControlFrameGate(t *testing.T) {
 			t.Fatalf("frame %q accepted from an unadmitted peer", k)
 		}
 	}
-	if ztControlAllowed('P', gKP.pub, true) || ztControlAllowed('Q', gKP.pub, true) {
-		t.Fatal("unpinned admin key seeding and the sealed key must be refused under zero trust")
+	if ztControlAllowed('Q', gKP.pub, true) {
+		t.Fatal("the sealed admin key must be refused")
 	}
-	if adminTOFUAllowed() {
-		t.Fatal("trust-on-first-use must be off under zero trust")
+	// Any peer may name an admin key. Without a pin a person has to confirm it.
+	resetAdminState(t)
+	_, named := newTestAdminKey(t)
+	if !ztControlAllowed('P', stranger, true) {
+		t.Fatal("a device without an admin can never learn who it is")
 	}
-	if buildSealedKeyFrame() != nil {
-		t.Fatal("sealed admin key must not be gossiped under zero trust")
+	adoptSeededAdminPub(base64.StdEncoding.EncodeToString(named), "test")
+	if adminKeySet() || len(pendingAdminOffers()) != 1 {
+		t.Fatal("a key a peer named must wait for a person")
 	}
 }
 
@@ -311,11 +334,187 @@ func TestZTWarnOnlyBeforeEnforceAfter(t *testing.T) {
 	if err := e.submit(ztKindMode, m); err != nil {
 		t.Fatal(err)
 	}
-	if ztActive() || !ztWarnOnly() || !ztRequired() {
-		t.Fatal("before enforce_after the mode must be warn-only")
+	if ztActive() || !ztWarnOnly() {
+		t.Fatal("before enforce_after an older network must be warn-only")
 	}
-	if adminTOFUAllowed() {
-		t.Fatal("TOFU must be off as soon as the mode is announced")
+}
+
+func ztModeRecord(e *ztTestEnv, enabled bool, enforce time.Time) SignedZTMode {
+	m := SignedZTMode{Net: currentNetworkTag(), Enabled: enabled, EnforceAfter: enforce.Unix(), CertLifetime: 3600,
+		Epoch: time.Now().UnixNano(), Ts: time.Now().Unix()}
+	m.Sig = e.rootSign(canonicalZTMode(m))
+	return m
+}
+
+// A device that is not told anything lets nobody in, whether its network has an
+// admin or not.
+func TestZTClosedFromTheStart(t *testing.T) {
+	resetAdminState(t)
+	resetZTState()
+	t.Cleanup(resetZTState)
+	setCurrentNetwork("new-net")
+	t.Cleanup(func() { setCurrentNetwork("") })
+	peer := [32]byte{0x31}
+	if ztMoveStart(t.TempDir(), false) || !ztActive() || admissionOK(peer, "test") {
+		t.Fatal("a new network without an admin let a device in")
+	}
+	_, raw := newTestAdminKey(t)
+	setAdminPubBytes(raw)
+	approvals.mu.Lock()
+	approvals.recs[peer] = storedApproval{Action: "approve", Seq: 1}
+	approvals.mu.Unlock()
+	t.Cleanup(func() {
+		approvals.mu.Lock()
+		delete(approvals.recs, peer)
+		approvals.mu.Unlock()
+	})
+	if admissionOK(peer, "test") {
+		t.Fatal("an approval without a certificate let a device in")
+	}
+}
+
+// Nothing the root key signs opens a device that blocks.
+func TestZTCannotBeSwitchedOff(t *testing.T) {
+	e := newZTTestEnv(t)
+	for name, start := range map[string]func(){
+		"moving": func() {}, "closed": func() { ztMoveSkip() },
+	} {
+		start()
+		was := ztActive()
+		if err := e.submit(ztKindMode, ztModeRecord(e, false, time.Now())); err == nil {
+			t.Fatalf("%s: a record that switches zero trust off was taken", name)
+		}
+		if ztActive() != was {
+			t.Fatalf("%s: a refused record changed something", name)
+		}
+	}
+	if err := e.submit(ztKindMode, ztModeRecord(e, true, time.Now().Add(10*365*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if !ztActive() || ztWarnOnly() {
+		t.Fatal("a date far in the future opened a device that blocks")
+	}
+}
+
+// The admin's date brings the end forward, and back again up to the device's own
+// limit, for as long as the device is open.
+func TestZTMoveFollowsTheAdmin(t *testing.T) {
+	e := newZTTestEnv(t)
+	limit := ztEnforceAfter()
+	if ztActive() || limit < time.Now().Add(ztMoveFor-time.Minute).Unix() {
+		t.Fatalf("not in the move period (ends %d)", limit)
+	}
+	day := time.Now().Add(24 * time.Hour)
+	if err := e.submit(ztKindMode, ztModeRecord(e, true, day)); err != nil || ztEnforceAfter() != day.Unix() {
+		t.Fatalf("ends %d, want the admin's %d (%v)", ztEnforceAfter(), day.Unix(), err)
+	}
+	time.Sleep(time.Millisecond)
+	if err := e.submit(ztKindMode, ztModeRecord(e, true, time.Now().Add(365*24*time.Hour))); err != nil || ztEnforceAfter() > limit {
+		t.Fatalf("ends %d, after the device's own limit %d (%v)", ztEnforceAfter(), limit, err)
+	}
+	if ztActive() {
+		t.Fatal("blocks although more time was given")
+	}
+	time.Sleep(time.Millisecond)
+	e.enable()
+	time.Sleep(time.Millisecond)
+	if !ztActive() {
+		t.Fatal("open after the admin's date")
+	}
+	if err := e.submit(ztKindMode, ztModeRecord(e, true, time.Now().Add(time.Hour))); err != nil || !ztActive() {
+		t.Fatalf("a later date opened it again (%v)", err)
+	}
+}
+
+// The move period is given once per device and network, and it survives neither a
+// restart after it ended nor a file that is changed to a later date.
+func TestZTMovePeriodIsGivenOnce(t *testing.T) {
+	newZTTestEnv(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, ztMoveFile)
+	restart := func(network string, older bool) bool {
+		resetZTState()
+		setCurrentNetwork(network)
+		return ztMoveStart(dir, older)
+	}
+	if !restart("move-home", true) || ztActive() {
+		t.Fatal("an older network was cut off by the update")
+	}
+	first := ztEnforceAfter()
+	if restart("move-home", true) || ztActive() || ztEnforceAfter() != first {
+		t.Fatal("the period started again with a restart")
+	}
+	// A network joined since then is new, even if this device has older state.
+	if restart("move-work", true) || !ztActive() {
+		t.Fatal("a network joined after the update is open")
+	}
+	// Someone writes a later date: no more than the usual period.
+	if err := os.WriteFile(file, []byte(`{"`+networkTag("move-home")+`":99999999999}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restart("move-home", true)
+	if ztEnforceAfter() > time.Now().Add(ztMoveFor+time.Minute).Unix() {
+		t.Fatalf("ends %d: a changed file gave more time", ztEnforceAfter())
+	}
+	// It is over.
+	if err := os.WriteFile(file, []byte(`{"`+networkTag("move-home")+`":1000}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if restart("move-home", true); !ztActive() {
+		t.Fatal("open after the end")
+	}
+	if b, err := os.ReadFile(file); err != nil || string(b) != "{}" {
+		t.Fatalf("the end was not kept: %q, %v", b, err)
+	}
+	if restart("move-home", true); !ztActive() {
+		t.Fatal("open again after a restart")
+	}
+	// Nowhere to keep it, or something else in its place: closed.
+	resetZTState()
+	if ztMoveStart(filepath.Join(dir, "missing"), true); !ztActive() {
+		t.Fatal("open although the decision cannot be kept: every restart would start it again")
+	}
+	if err := os.WriteFile(file, []byte("nonsense"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if restart("move-home", true); !ztActive() {
+		t.Fatal("an unreadable decision left the device open")
+	}
+}
+
+// The period ends by itself while the node runs.
+func TestZTMoveEndsByItself(t *testing.T) {
+	newZTTestEnv(t)
+	dir := t.TempDir()
+	ztMoveStart(dir, true)
+	if ztActive() {
+		t.Fatal("not in the move period")
+	}
+	ztMoveEnds.Store(time.Now().Add(-time.Second).Unix())
+	if !ztActive() || !ztActive() {
+		t.Fatal("still open after the end")
+	}
+	for i := 0; ; i++ {
+		if b, _ := os.ReadFile(filepath.Join(dir, ztMoveFile)); string(b) == "{}" {
+			break
+		} else if i > 200 {
+			t.Fatalf("the end was not written down: %q", b)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestZTMoveSurvivesARename(t *testing.T) {
+	newZTTestEnv(t)
+	t.Setenv("NETCONFIG_FILE", filepath.Join(t.TempDir(), "netconfig.json"))
+	dir := t.TempDir()
+	setCurrentNetwork("before")
+	ztMoveStart(dir, true)
+	end := ztEnforceAfter()
+	notePastNetwork("before")
+	setCurrentNetwork("after")
+	if ztMoveStart(dir, true); ztActive() || ztEnforceAfter() != end {
+		t.Fatal("a rename the admin signed cut the network off")
 	}
 }
 
@@ -334,7 +533,7 @@ func TestZTStatePersistsAndReverifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	resetZTState()
-	if admitted(peer) && ztActive() {
+	if admitted(peer) {
 		t.Fatal("reset did not clear state")
 	}
 	loadZTState()

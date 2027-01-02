@@ -31,8 +31,9 @@ type rendezvousResponse struct {
 	Peers []string `json:"peers"`
 }
 
-// rendezvousAnnounce announces to one server and returns the peers it reports.
-func rendezvousAnnounce(server string, infoHash []byte, peerID, endpoint string) ([]string, error) {
+// rendezvousPost is one announce to one server (rendezvousAnnounce, in
+// rendezvousdir.go, is what to call).
+func rendezvousPost(server string, infoHash []byte, peerID, endpoint string) ([]string, error) {
 	reqBody, _ := json.Marshal(map[string]string{
 		"network":  hex.EncodeToString(infoHash),
 		"endpoint": endpoint,
@@ -76,10 +77,10 @@ func announceRendezvous(servers []string, infoHash []byte, peerID, endpoint stri
 		}
 		peers, err := rendezvousAnnounce(s, infoHash, peerID, endpoint)
 		if err != nil {
-			log.Printf("rendezvous %s failed: %v", s, err)
+			logRendezvous(s, "failed: "+rendezvousProblem(err))
 			continue
 		}
-		log.Printf("rendezvous %s returned %d peer(s)", s, len(peers))
+		logRendezvous(s, fmt.Sprintf("returned %d peer(s)", len(peers)))
 		for _, p := range peers {
 			if !isValidPeer(p) || isSelf(p, endpoint, 0) {
 				continue

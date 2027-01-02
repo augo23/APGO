@@ -117,6 +117,7 @@ func admissionOK(pub [32]byte, where string) bool {
 	if admitted(pub) {
 		return true
 	}
+	requestCertOf(pub)
 	enforcing := admissionEnforced()
 	admissionLogMu.Lock()
 	last, seen := admissionLogSeen[pub]
@@ -226,7 +227,7 @@ func verifyApprovalFrom(rec SignedApproval, fromDisk bool) ([32]byte, bool) {
 // are still taken: not under zero trust, and only while this node holds an
 // unbound approval itself (the network has not been migrated yet).
 func unboundApprovalsAccepted() bool {
-	if ztRequired() {
+	if ztActive() {
 		return false
 	}
 	return approvals.hasUnbound() || !approvals.hasBound()

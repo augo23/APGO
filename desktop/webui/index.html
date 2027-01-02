@@ -110,9 +110,9 @@
   .modal label{display:block; font-size:11px; text-transform:uppercase; letter-spacing:.6px;
     color:var(--muted); margin:15px 0 6px}
   .modal label .lc{text-transform:none; letter-spacing:0}
-  .modal input{width:100%; padding:10px 12px; background:var(--panel-2); color:var(--fg);
+  .modal input, .modal textarea{width:100%; padding:10px 12px; background:var(--panel-2); color:var(--fg);
     border:1px solid var(--line); border-radius:9px; font-size:14px; outline:none}
-  .modal input:focus{border-color:var(--accent)}
+  .modal input:focus, .modal textarea:focus{border-color:var(--accent)}
   .modal .msg{color:var(--danger); font-size:13px; margin-top:12px; min-height:16px; word-break:break-word}
   .modal-actions{display:flex; gap:10px; justify-content:flex-end; margin-top:20px}
   .modal .primary{background:var(--accent); color:var(--bg); border:0; border-radius:9px;
@@ -439,8 +439,9 @@
       <label class="cfgrow">
         <input type="checkbox" id="cfgPublicRelay">
         <span><strong>Be a public relay for others</strong>
-        <em>Carry strangers' encrypted traffic. Needs the DHT &mdash; that is how relays
-        are advertised. Leave the limits blank and this node budgets itself at 80% of
+        <em>Carry strangers' encrypted traffic, also for other people's networks. They find it
+        through the DHT, trackers and rendezvous servers, whichever this node uses.
+        Leave the limits blank and this node budgets itself at 80% of
         its measured capacity, keeping a fifth of the link for its own use.</em></span>
       </label>
       <div id="cfgRelayLimits" class="cfglimits">
@@ -626,17 +627,16 @@
         <div class="tab" id="netTabCreate">Create (be the initiator)</div>
       </div>
       <div id="netJoinFields">
-        <label for="netName">Network name</label>
-        <input id="netName" type="text" spellcheck="false" autocapitalize="off" placeholder="e.g. friends-lan.guest-8a1b2c3d">
-        <label for="netPsk">PSK</label>
-        <input id="netPsk" type="text" spellcheck="false" autocapitalize="off" placeholder="base64:…">
+        <label for="netCode">Join code <span class="lc">— from an admin of that network</span></label>
+        <textarea id="netCode" rows="4" spellcheck="false" autocapitalize="off" placeholder="apgo-join:…" style="resize:vertical;word-break:break-all"></textarea>
+        <p class="who">That admin has to approve this device before it can reach anything there.</p>
       </div>
       <div id="netCreateFields" style="display:none">
         <label for="netNewName">Network name <span class="lc">— blank = auto-generated guest name</span></label>
         <input id="netNewName" type="text" spellcheck="false" autocapitalize="off">
+        <label for="netCidr">Overlay subnet <span class="lc">— blank = auto (next free 10.22.x.0/24)</span></label>
+        <input id="netCidr" type="text" spellcheck="false" autocapitalize="off" placeholder="10.22.56.0/24">
       </div>
-      <label for="netCidr">Overlay subnet <span class="lc">— blank = auto (next free 10.22.x.0/24)</span></label>
-      <input id="netCidr" type="text" spellcheck="false" autocapitalize="off" placeholder="10.22.56.0/24">
       <div class="invite" id="netInvite" style="display:none"></div>
       <div class="msg" id="netMsg"></div>
       <div class="modal-actions">
@@ -891,11 +891,7 @@ async function loadInfo(){
   document.getElementById("cCount").textContent = j.sessions ?? "—";
   document.getElementById("cUptime").textContent = dur(j.uptime_seconds);
   const sec = document.getElementById("cSecurity");
-  if(sec){
-    const on = '<span style="color:#38c172">on</span>', warn = t => '<span style="color:#e6b400">' + t + '</span>';
-    const zt = j.zero_trust ? on : warn((j.zt_enforce_after || 0) * 1000 > Date.now() ? "trial" : "off");
-    sec.innerHTML = "Zero trust " + zt + "<br>PQ " + (j.post_quantum ? on : warn("off")) + (j.admin_trusted ? "" : "<br>" + warn("no admin yet"));
-  }
+  if(sec) sec.innerHTML = j.post_quantum ? '<span style="color:#38c172">PQ enabled</span>' : '<span style="color:#e6b400">PQ disabled</span>';
   renderNat(j);
   // INBOUND REACHABILITY banner. If nothing has ever reached this node from
   // off-LAN, say so plainly and name the port — it is the difference between
@@ -1098,6 +1094,10 @@ async function loadInfo(){
       pxSt.style.display = "";
       pxSt.style.color = "#e6b400"; pxSt.style.borderColor = "#e6b400";
       pxSt.textContent = "⚠ Public exit node is paused: " + px.prerequisite;
+    } else if (px.waiting) {
+      pxSt.style.display = "";
+      pxSt.style.color = "#e6b400"; pxSt.style.borderColor = "#e6b400";
+      pxSt.textContent = "Public exit node is waiting: " + px.waiting + ". It then starts by itself.";
     } else if (px.enabled) {
       const bw = px.bandwidth || {};
       pxSt.style.display = "";
@@ -1191,44 +1191,45 @@ function nameCell(s){
 
 let adminConfigured = false;
 
-// ztBanner says, in one line at the top, how well this network is closed and
-// what to do next. Built from text nodes: names and dates only, no HTML.
+// ztBanner says, in one line at the top, what is left to do before devices can
+// get in, or before an older network closes. Built from text nodes: names and
+// dates only, no HTML.
 let ztBannerKey = "";
 function ztBanner(j){
   const el = document.getElementById("ztBanner");
   if(!el) return;
   const appr = document.getElementById("selfApproval");
-  const required = j.zero_trust_required === true, after = j.zt_enforce_after || 0;
+  const after = j.zt_enforce_after || 0, open = !j.zero_trust; // open: from before zero trust, and not closed yet
+  const ready = j.zt_ready ?? (j.zero_trust || after > 0);
+  const when = after ? "On " + new Date(after*1000).toLocaleString([], {dateStyle:"medium", timeStyle:"short"}) : "With the next update";
   const cut = j.zt_uncertified || 0, code = j.device_code || j.key_fp || "";
-  let kind = "", text = "", link = "", href = "/zero-trust", color = "#e6b400";
+  let text = "", link = "", href = "/zero-trust", color = "#e6b400";
   if((j.admin_key_offers || []).length){
     // the adminOffer banner says it
   }else if(!j.admin_trusted && !j.admin_key_pinned){
-    kind = "nokey"; color = "#ff6b6b";
-    text = "\u26a0 This network has no admin yet. Any device that has the network key gets in, and nobody can remove one.";
+    text = open ? "\u26a0 This network has no admin yet. " + when + " it closes, and without an admin nobody can let a device in."
+                : "This network has no admin yet, so nobody can let a device in.";
+    if(open) color = "#ff6b6b";
     link = "Create the admin password"; href = "/settings#admin";
-  }else if(required && !after && adminConfigured){
-    kind = "unfinished";
+    if(appr) appr.style.display = "none";
+  }else if(!open && !ready && adminConfigured){
     text = "Your network is closed to everyone and is being finished. If this is still here after a minute, enter the admin password once more.";
     link = "Finish setup";
     if(appr) appr.style.display = "none";
-  }else if(required && !j.self_cert_valid && (!after || after*1000 <= Date.now())){
-    kind = "waiting"; color = "#ff6b6b";
+  }else if(!open && !j.self_cert_valid){
+    color = "#ff6b6b";
     text = "\u26a0 This device is waiting to be approved. Open the admin panel of a device that manages the network and approve this one. Its device code: " + code;
     if(appr) appr.style.display = "none"; // the same thing, in other words
-  }else if(after*1000 > Date.now()){
-    kind = "trial";
-    text = "Zero trust starts blocking on " + new Date(after*1000).toLocaleString([], {dateStyle:"medium", timeStyle:"short"}) + ". "
-      + (cut ? cut + " connected device" + (cut === 1 ? " has" : "s have") + " no certificate yet and would be cut off." : "Every connected device has its certificate.");
+  }else if(open && !ready){
+    text = when + " this network closes to every device without a certificate. ";
+    if(adminConfigured) link = "Give your devices theirs";
+    else text += "Give your devices theirs in the admin panel of the device where the network was created.";
+  }else if(open){
+    text = when + " devices without a certificate are blocked. "
+      + (cut ? cut + " connected device" + (cut === 1 ? " has" : "s have") + " none yet and would be cut off." : "Every connected device has its certificate.");
     link = cut ? "See which" : "Details"; if(!cut) color = "";
-  }else if(!required && adminConfigured){
-    kind = "off";
-    text = "Zero trust is off. A device that has the network key is hard to keep out for good.";
-    link = "Upgrade this network";
   }
-  // "Later" hides the suggestion for a week; it never hides a warning.
-  const quiet = kind === "off" && Number(localStorage.getItem("ztLater") || 0) > Date.now();
-  if(!kind || quiet){ el.style.display = "none"; ztBannerKey = ""; return; }
+  if(!text){ el.style.display = "none"; ztBannerKey = ""; return; }
   el.style.display = ""; el.style.borderColor = color || "var(--line)";
   if(ztBannerKey === text + link) return; // do not rebuild under the pointer
   ztBannerKey = text + link;
@@ -1237,13 +1238,6 @@ function ztBanner(j){
     const a = document.createElement("a");
     a.href = href; a.textContent = link; a.style.color = "inherit"; a.style.fontWeight = "600";
     el.append(" ", a);
-  }
-  if(kind === "off"){
-    const b = document.createElement("button");
-    b.type = "button"; b.textContent = "Later";
-    b.style.cssText = "float:right;background:none;border:0;color:var(--muted);font:inherit;cursor:pointer;padding:0 0 0 12px";
-    b.onclick = () => { localStorage.setItem("ztLater", String(Date.now() + 7*86400e3)); el.style.display = "none"; ztBannerKey = ""; };
-    el.append(b);
   }
 }
 
@@ -1780,7 +1774,8 @@ function renderNets(){
       </summary>
       <div class="panel scroll">
         <div class="net-actions">
-          <button class="edit-btn net-invite" data-name="${esc(n.network_name)}">Invite info</button>
+          <button class="edit-btn net-invite" data-name="${esc(n.network_name)}">Join code</button>
+          <a class="edit-btn" id="netCerts-${esc(n.id)}" href="/zero-trust?net=${encodeURIComponent(n.id)}" style="display:none;text-decoration:none">Certificates</a>
           <button class="edit-btn net-useexit" data-name="${esc(n.network_name)}" data-on="${n.use_exit?1:0}"
             title="Route ALL of this device's internet traffic through an exit node on this network (full VPN)">
             ${n.use_exit?'Stop using as VPN exit':'Use as VPN exit'}</button>
@@ -1788,7 +1783,8 @@ function renderNets(){
           <span class="sp"></span>
           <button class="revoke net-remove" data-name="${esc(n.network_name)}">Remove network</button>
         </div>
-        <div class="invite" id="netInviteBox-${esc(n.id)}" style="display:none;border:0;border-bottom:1px solid var(--line);border-radius:0"></div>
+        <div class="invite" id="netNote-${esc(n.id)}" style="display:none;padding:10px 14px;border:0;border-bottom:1px solid var(--line);border-radius:0;color:#e6b400"></div>
+        <div class="invite" id="netInviteBox-${esc(n.id)}" style="display:none;padding:10px 14px;border:0;border-bottom:1px solid var(--line);border-radius:0;word-break:break-all;user-select:all"></div>
         <table>
           <thead><tr><th>Access</th><th>Overlay IP</th><th>Name</th><th>Endpoint</th><th>Key</th><th>Connected</th><th>Last seen</th></tr></thead>
           <tbody id="netRows-${esc(n.id)}"><tr><td class="empty" colspan="7">Loading…</td></tr></tbody>
@@ -1798,8 +1794,31 @@ function renderNets(){
   networks.forEach(n => loadNetSessions(n.id));
 }
 
+// loadNetStatus says what this device still needs on a guest network: every
+// network has its own certificates, so being approved here is not enough.
+async function loadNetStatus(id){
+  const note = document.getElementById("netNote-"+id), certs = document.getElementById("netCerts-"+id);
+  if(!note) return;
+  let s;
+  try{
+    const r = await fetch("/api/net-status?net="+encodeURIComponent(id), {headers:XRW});
+    if(!r.ok) return;
+    s = await r.json();
+  }catch(e){ return; }
+  let t = "";
+  if(!s.admin) t = "This network has no admin yet, so nobody can let a device in. Create the admin password of your main network: it manages this one too.";
+  else if(!s.approved) t = s.manage
+    ? "This device has no certificate on this network yet. Open Certificates to sign it."
+    : "This device is waiting to be approved by an admin of this network. Its device code there: " + (s.device_code||"");
+  else if(s.closes_at) t = "This network closes to every device without a certificate on " + new Date(s.closes_at*1000).toLocaleString([], {dateStyle:"medium", timeStyle:"short"}) + ".";
+  note.textContent = t;
+  note.style.display = t ? "" : "none";
+  if(certs) certs.style.display = s.manage && adminConfigured ? "" : "none";
+}
+
 async function loadNetSessions(id){
   const tb = document.getElementById("netRows-"+id); if(!tb) return;
+  loadNetStatus(id);
   let list = [];
   try{
     const r = await fetch("/api/net-sessions?net="+encodeURIComponent(id), {headers:XRW});
@@ -1844,12 +1863,11 @@ document.getElementById("netsWrap").addEventListener("click", async (e) => {
     const box = document.getElementById("netInviteBox-"+net.id);
     if(box.style.display!=="none"){ box.style.display="none"; return; }
     try{
-      const r = await fetch("/api/network-profile?name="+encodeURIComponent(inv.dataset.name), {headers:XRW});
-      if(!r.ok){ box.textContent = "Could not load profile."; box.style.display=""; return; }
-      const p = await r.json();
-      box.textContent = "network_name: "+p.network_name+"   psk: "+(p.psk||"?")+"   overlay_cidr: "+(p.overlay_cidr||"?")
-        + (p.cipher?("   cipher: "+p.cipher):"");
+      const r = await fetch("/api/net-invite?net="+encodeURIComponent(net.id), {headers:XRW});
       box.style.display="";
+      if(!r.ok){ box.textContent = "This network is not running, so there is no join code."; return; }
+      const p = await r.json();
+      box.textContent = p.admin ? p.join_code : "This network has no admin yet, so nobody can let a device in. Create the admin password first.";
     }catch(err){}
     return;
   }
@@ -1909,7 +1927,7 @@ function setNetMode(m){
 document.getElementById("netTabJoin").addEventListener("click", ()=>setNetMode("join"));
 document.getElementById("netTabCreate").addEventListener("click", ()=>setNetMode("create"));
 document.getElementById("addNetBtn").addEventListener("click", ()=>{
-  ["netName","netPsk","netNewName","netCidr"].forEach(id=>document.getElementById(id).value="");
+  ["netCode","netNewName","netCidr"].forEach(id=>document.getElementById(id).value="");
   document.getElementById("netMsg").textContent="";
   const inv = document.getElementById("netInvite"); inv.style.display="none"; inv.textContent="";
   document.getElementById("netApply").style.display="";
@@ -1920,13 +1938,13 @@ document.getElementById("netCancel").addEventListener("click", ()=>{ document.ge
 document.getElementById("netModal").addEventListener("click", (e)=>{ if(e.target.id==="netModal"){ document.getElementById("netModal").classList.remove("show"); loadNetworks(); } });
 document.getElementById("netApply").addEventListener("click", async ()=>{
   const msg = document.getElementById("netMsg");
-  const body = {mode: netMode, overlay_cidr: document.getElementById("netCidr").value.trim()};
+  const body = {mode: netMode};
   if(netMode==="join"){
-    body.network_name = document.getElementById("netName").value.trim();
-    body.psk = document.getElementById("netPsk").value.trim();
-    if(!body.network_name || !body.psk){ msg.textContent = "Network name and PSK are required to join."; return; }
+    body.join_code = document.getElementById("netCode").value.trim();
+    if(!body.join_code){ msg.textContent = "Paste the join code first."; return; }
   } else {
     body.network_name = document.getElementById("netNewName").value.trim();
+    body.overlay_cidr = document.getElementById("netCidr").value.trim();
   }
   msg.textContent = "Adding…";
   try{
@@ -1936,7 +1954,7 @@ document.getElementById("netApply").addEventListener("click", async ()=>{
     msg.textContent = "";
     if(netMode==="create"){
       const inv = document.getElementById("netInvite");
-      inv.textContent = "Share these with invitees — network_name: "+n.network_name+"   psk: "+n.psk+"   overlay_cidr: "+n.overlay_cidr;
+      inv.textContent = "Created " + n.network_name + " (" + n.overlay_cidr + "). It starts in a few seconds; its join code is then under the network's own section on this page.";
       inv.style.display="";
       document.getElementById("netApply").style.display="none";
     } else {
@@ -2183,6 +2201,7 @@ async function openCfgModal(pubkey, label){
                    "cfgSocks","cfgSocksOverlayOnly"]){
     document.getElementById(id).checked = false;
   }
+  cfgRvHealth = [];
   document.getElementById("cfgTrackersOn").checked = true;
   document.getElementById("cfgRvOn").checked = true;
   cfgRvOnWas = null;
@@ -2229,7 +2248,7 @@ async function openCfgModal(pubkey, label){
     /* Public exit: the record's value, or what the node is doing right now
        (a node switched on through its own YAML/env has no record). */
     const pxl = d.public_exit_live || null;
-    const pxOn = !!d.public_exit || !!(pxl && pxl.enabled);
+    const pxOn = !!d.public_exit || !!(pxl && (pxl.enabled || pxl.waiting));
     cfgPubExitWas = pxOn || !!d.public_exit_up_bps || !!d.public_exit_down_bps ||
                     !!d.public_exit_quota_bytes || !!d.public_exit_max_clients;
     document.getElementById("cfgPubExit").checked    = pxOn;
@@ -2240,6 +2259,7 @@ async function openCfgModal(pubkey, label){
     if(pxl){
       document.getElementById("cfgPubExitLive").textContent =
         pxl.error ? ("Not running: " + pxl.error)
+        : pxl.waiting ? ("Waiting: " + pxl.waiting + (d.public_exit ? "." : ". Save these settings to allow it."))
         : pxl.prerequisite && pxl.enabled ? ("Paused: " + pxl.prerequisite)
         : pxl.enabled ? ("Running now — " + (pxl.clients||0) + " user(s) connected.") : "";
     }
@@ -2256,6 +2276,7 @@ async function openCfgModal(pubkey, label){
     }
     document.getElementById("cfgRelayList").value  = (d.trackers||[]).join("\n");
     document.getElementById("cfgTrackersOn").checked = d.trackers_on !== false;
+    cfgRvHealth = (((d.live || {}).discovery || {}).rendezvous_health) || [];
     document.getElementById("cfgRv").value      = d.rendezvous || "";
     document.getElementById("cfgRvOn").checked  = d.rendezvous_on !== false;
     cfgRvOnWas = d.has_rendezvous_on ? (d.rendezvous_on !== false) : null;
@@ -2322,6 +2343,9 @@ async function applyCfg(){
 }
 
 let cfgIpv6Was = null;
+/* What this page knows about the rendezvous servers of the node it runs on:
+   how each behaved when it was last asked. Nothing for another node. */
+let cfgRvHealth = [];
 /* The rendezvous switch as loaded: null = no record sets it. */
 let cfgRvOnWas = null;
 
@@ -2460,7 +2484,8 @@ async function applyCfgSigned(pass, pxOn, pxMax, opts){
     const r = await fetch("/api/node-config", {method:"POST",
       headers:{...XRW,"Content-Type":"application/json"}, body:JSON.stringify(body)});
     /* Surface the server's refusal verbatim: an unlimited public relay, a
-       relay with the DHT off, a wrong password. Each needs a different fix. */
+       rendezvous server that doesn't answer, a wrong password. Each needs a
+       different fix. */
     if(!r.ok) return (await r.text()) || "Failed.";
     cfgPubExitWas = cfgPubExitWas || pxOn;
     if("ipv6" in body) cfgIpv6Was = body.ipv6;
@@ -2490,6 +2515,8 @@ function sessionByPubkey(pk){
   if(!pk) return null;
   return (lastSessions||[]).find(x => x.pubkey === pk) || null;
 }
+
+function cfgAgo(s){ return s < 90 ? "just now" : Math.round(s/60) + " minutes ago"; }
 
 /* At least one way to find peers must stay on: trackers, the DHT, or a
    rendezvous server that is switched on AND has an address. A node with every
@@ -2521,6 +2548,11 @@ function cfgSyncDiscoveryGate(){
       (dht ? "The DHT" : "The rendezvous server") + " can do this instead — " +
       "the list below is kept either way.";
   }
+  /* The address in the box is the one in use, so what we know about it holds. */
+  const seen = cfgRvHealth.find(h => h.server === document.getElementById("cfgRv").value.trim().replace(/\/+$/, ""));
+  if(rv && seen && seen.state === "ok" && tr)
+    trNote.textContent = "The rendezvous server answers, so trackers can be switched off once all your devices " +
+      "use that server. The list below is kept either way.";
   if(rv && n === 1){
     rvNote.textContent = "The rendezvous server is the only way this node can currently find peers. " +
       "Turn on trackers or the DHT before switching it off.";
@@ -2531,6 +2563,10 @@ function cfgSyncDiscoveryGate(){
     rvNote.textContent = "Finds peers through your own HTTPS discovery server — works on " +
       "networks that block BitTorrent. Switching it off keeps the address below.";
   }
+  if(rv && seen && seen.state === "error")
+    rvNote.textContent = "This node gets no usable answer from it: " + seen.problem + ". Keep trackers or the DHT on until that is fixed.";
+  else if(rv && seen && seen.state === "ok" && n > 1)
+    rvNote.textContent = "Connected: it answered " + cfgAgo(seen.seconds_ago) + ". " + rvNote.textContent;
   if(dht && n === 1){
     document.getElementById("cfgMsg").textContent =
       "The DHT is the only way this node can currently find peers, so it cannot be switched off " +

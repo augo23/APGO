@@ -240,6 +240,7 @@ func recomputeDiscovery() {
 
 	if !s.equal(prev) {
 		log.Printf("[discovery] %s", s.summary())
+		wakeRendezvous() // a new server or credential is tried at once
 	}
 	if forced != "" && forced != prevForced {
 		log.Printf("[discovery] WARNING: %s", forced)
@@ -294,6 +295,8 @@ func discoveryStatus() map[string]any {
 		"rendezvous_auth_set":   s.RendezvousAuth != "",
 		"rendezvous_auth_style": credentialStyle(s.RendezvousAuth),
 		"rendezvous_auth_user":  user,
+		"rendezvous_health":     rendezvousHealth(),
+		"rendezvous_working":    rendezvousWorking(),
 		"forced":                discoveryForcedReason(),
 		// Which switches an admin-signed record (for this node or the whole
 		// network) currently decides. A panel's local switch for one of these

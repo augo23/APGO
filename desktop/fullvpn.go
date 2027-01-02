@@ -172,24 +172,12 @@ func applyUsePublicExitsLive(on bool) string {
 // publicExitDiffers reports whether the running client's public-exit state
 // differs from on.
 func publicExitDiffers(on bool) bool {
-	code, resp, err := ctlDo("GET", "/api/public-exit", nil)
-	if err != nil || code != http.StatusOK {
-		return false
-	}
-	var st struct {
-		Enabled bool `json:"enabled"`
-	}
-	if json.Unmarshal(resp, &st) != nil {
-		return false
-	}
-	return st.Enabled != on
+	st, ok := runningPublicExit()
+	return ok && (st.Enabled || st.Waiting != "") != on
 }
 
-// applyPublicExitLive pushes the public exit node setting and its limits to
-// the running client.
-func applyPublicExitLive(c mConfig) string {
+func publicExitLimits(c mConfig) map[string]any {
 	req := map[string]any{
-		"enabled":    c.PublicExit,
 		"up":         c.PublicExitUpLimit,
 		"down":       c.PublicExitDownLimit,
 		"quota":      c.PublicExitQuota,
@@ -198,8 +186,24 @@ func applyPublicExitLive(c mConfig) string {
 	if c.PublicExitMaxClients > 0 {
 		req["max_clients"] = c.PublicExitMaxClients
 	}
+	return req
+}
+
+// pushPublicExitLimits sets only the limits. Best effort: applyPublicExitLive
+// reports what goes wrong.
+func pushPublicExitLimits(c mConfig) {
+	body, _ := json.Marshal(publicExitLimits(c))
+	_, _, _ = ctlDo("POST", "/api/public-exit", body)
+}
+
+// applyPublicExitLive pushes the public exit node setting and its limits to
+// the running client.
+func applyPublicExitLive(c mConfig) string {
+	req := publicExitLimits(c)
+	req["enabled"] = c.PublicExit
 	body, _ := json.Marshal(req)
 	code, resp, err := ctlDo("POST", "/api/public-exit", body)
+	var st publicExitLive
 	msg := strings.TrimSpace(string(resp))
 	switch {
 	case err != nil:
@@ -210,6 +214,8 @@ func applyPublicExitLive(c mConfig) string {
 		return "The public exit node will start after Disconnect and Connect (it needs the DHT and public relay, which apply on reconnect)."
 	case code != http.StatusOK:
 		return "This computer could not become a public exit node: " + msg
+	case c.PublicExit && json.Unmarshal(resp, &st) == nil && st.Waiting != "":
+		return "The public exit node is waiting: " + st.Waiting + ". It then starts by itself."
 	case c.PublicExit:
 		return "This computer is now a public exit node — any APGO user can use its internet connection, within your limits."
 	default:

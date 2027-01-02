@@ -23,7 +23,9 @@ package overlaymobile
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -120,6 +122,32 @@ func ExitsJSON() string {
 		return `{"use_exit":false,"pin":"","exits":[],"reason":""}`
 	}
 	return string(b)
+}
+
+// RendezvousStatus says in a line per server whether the rendezvous servers in
+// use answer, for the Settings screen; "" when none is in use. With trackers
+// and the DHT off they are the only way to find the network, so it has to be
+// visible before trackers are switched off.
+func RendezvousStatus() string {
+	if !Running() {
+		return ""
+	}
+	var lines []string
+	for _, h := range rendezvousHealth() {
+		line := fmt.Sprintf("%v: not asked yet", h["server"])
+		switch h["state"] {
+		case "ok":
+			ago := "just now"
+			if s, _ := h["seconds_ago"].(int); s >= 90 {
+				ago = fmt.Sprintf("%d minutes ago", (s+30)/60)
+			}
+			line = fmt.Sprintf("%v: connected, answered %s", h["server"], ago)
+		case "error":
+			line = fmt.Sprintf("%v: NOT working: %v", h["server"], h["problem"])
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
 }
 
 // NetworkStatusJSON returns this device's connectivity diagnosis:

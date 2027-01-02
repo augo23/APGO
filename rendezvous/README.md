@@ -83,8 +83,13 @@ Elsewhere:
   `rendezvous_auth`, or `RENDEZVOUS_SERVERS` and `RENDEZVOUS_AUTH`
   ([all settings](../docs/cli.md#finding-each-other)).
 
-Devices ask it as often as trackers. Trackers still run too, so devices behind a
-filter and others find each other.
+Trackers still run too, so devices behind a filter and others find each other. Once
+every device has the server, you can [do without them](../README.md#networks-that-block-bittorrent):
+`apgo set all trackers_on=off`. `apgo discovery` shows whether the server answers.
+
+It also lists the [public relays and exits](../README.md#public-nodes) among the devices that
+use it. Networks that share a server find each other's public nodes there, and nothing else
+of each other.
 
 ## Settings
 
@@ -94,7 +99,7 @@ Environment variables. The sign-in is described [below](#authentication).
 |-----|---------|---------|
 | `LISTEN_ADDR` | `:8080` | where it listens |
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | — | serve HTTPS directly (optional) |
-| `PEER_TTL_SECONDS` | `300` | how long an endpoint stays listed |
+| `PEER_TTL_SECONDS` | `300` | how long an endpoint stays listed; not less than 300, devices renew it every 4 minutes |
 | `RATE_PER_SECOND` / `RATE_BURST` | `2` / `30` | requests per client address |
 | `TRUST_PROXY_HEADERS` | automatic | see [Abuse protection](#abuse-protection) |
 

@@ -132,7 +132,6 @@ func settingsForm(c mConfig) url.Values {
 	f.Set("overlay_cidr", c.OverlayCIDR)
 	f.Set("last_octet", c.Tun.AddressCIDR)
 	f.Set("admin_key_fp", c.AdminKeyFP)
-	on("zero_trust", c.ZeroTrust)
 	on("ipv6", c.IPv6)
 	if c.UDPListenPort > 0 {
 		f.Set("port", strconv.Itoa(c.UDPListenPort))
@@ -143,7 +142,12 @@ func settingsForm(c mConfig) url.Values {
 	}
 	on("exit_node", exitOn)
 	f.Set("exit_node_was", cliOnOff(exitOn))
-	on("public_exit", c.PublicExit)
+	pxOn := c.PublicExit
+	if st, ok := runningPublicExit(); ok {
+		pxOn = pxOn || st.Enabled
+	}
+	on("public_exit", pxOn)
+	f.Set("public_exit_was", cliOnOff(pxOn))
 	f.Set("public_exit_up", c.PublicExitUpLimit)
 	f.Set("public_exit_down", c.PublicExitDownLimit)
 	f.Set("public_exit_quota", c.PublicExitQuota)

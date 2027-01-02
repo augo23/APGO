@@ -125,8 +125,11 @@ func handleDiscoveryNetwork(w http.ResponseWriter, r *http.Request) {
 		if code, b, err := ctlDo("GET", path, nil); err == nil && code == http.StatusOK {
 			var self map[string]any
 			if json.Unmarshal(b, &self) == nil {
+				live, _ := self["live"].(map[string]any)
+				disc, _ := live["discovery"].(map[string]any)
 				out["this_node"] = map[string]any{
-					"trackers_on": self["trackers_on"], "dht": self["dht"],
+					"rendezvous_health": disc["rendezvous_health"],
+					"trackers_on":       self["trackers_on"], "dht": self["dht"],
 					"rendezvous_on": self["rendezvous_on"], "rendezvous": self["rendezvous"],
 					"rendezvous_auth": self["rendezvous_auth"],
 				}
@@ -249,7 +252,7 @@ function nwGate(){
     note.style.color='#e6b400';
   } else if(t==='off' && d==='off'){
     note.textContent='Every node will find the others only through '+document.getElementById('nwRv').value.trim()+
-      '. Make sure the credentials are right before applying.';
+      '. It has to answer this node before the change is applied. Public relays and exits are then found only if they use that server too.';
     note.style.color='';
   } else { note.textContent=''; note.style.color=''; }
 }
@@ -275,7 +278,8 @@ async function loadNetDiscovery(){
     const onoff=b=>b===false?'off':'on';
     msg.textContent=(j.has_record?'Showing the current network-wide setting. ':'No network-wide discovery setting yet. ')+
       'This node right now: trackers '+onoff(self.trackers_on)+', DHT '+(self.dht?'on':'off')+
-      ', rendezvous '+(self.rendezvous_on===false?'off':(self.rendezvous?'on ('+self.rendezvous+')':'not configured'))+'.';
+      ', rendezvous '+(self.rendezvous_on===false?'off':(self.rendezvous?'on ('+self.rendezvous+')':'not configured'))+
+      (self.rendezvous_health||[]).map(h=>h.state==='ok'?', which answers':h.state==='error'?', which does NOT work: '+h.problem:'').slice(0,1).join('')+'.';
     msg.style.color='';
   }catch(e){}
   nwGate();

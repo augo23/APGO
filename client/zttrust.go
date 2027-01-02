@@ -13,9 +13,9 @@ package main
 //
 // With APGO_TRUST_BASE set (by the desktop's privileged launcher, to a folder
 // only root/SYSTEM can write), the client keeps a trust directory per network in
-// there and enrolls this computer by itself: when the config asks for zero
-// trust, or as soon as the network switches it on. The pin is written ONCE;
-// replacing it takes deleting the directory as an administrator.
+// there and enrolls this computer by itself as soon as it knows the network's
+// admin key: from the config, or once a person has confirmed it. The pin is
+// written ONCE; replacing it takes deleting the directory as an administrator.
 // APGO_TRUST_DIR names one such directory outright. The client reads its
 // anchors ONLY from there:
 //
@@ -23,18 +23,13 @@ package main
 //	<dir>/admin_public_key   optional explicit admin key
 //	<dir>/admin-pubkey       the learned admin key (written by this client)
 //	<dir>/zt-state.json      zero-trust records
-//
-//	<dir>/follow_network     optional marker, see below
+//	<dir>/zt-move.json       the move period, if there is one (ztmove.go)
 //
 // and ignores admin_key_fp in the user's config and ADMIN_PUBLIC_KEY from the
 // environment unless it matches the pin.
 //
-// A trust directory also implies zero trust's local rules: no
-// trust-on-first-use, admission enforced from the first packet. Except with the
-// marker file follow_network, which enrollment writes on a network that is
-// only being moved to zero trust: the anchors are protected all the same, but
-// when to start blocking is the network's (root-signed) decision. Without it, a
-// computer that reconnected during the trial blocked everyone at once.
+// Version 2.0.0 marked a directory made while a network was still being moved to
+// zero trust with a file named follow_network. It stands for a move period.
 //
 // If the directory is not secure (wrong owner, writable by others, a link),
 // the client fails CLOSED: it refuses every admin key until it is fixed.
@@ -77,8 +72,9 @@ func trustHas(dir, name string) bool {
 }
 
 // selectTrustDir picks this network's trust directory, enrolling the computer
-// first if the config already asks for zero trust. Call before applyAdminKeyPin.
-func selectTrustDir(network, configPin string, required bool) {
+// first if the config names the admin key. asked: the config says zero_trust,
+// as versions before this one wrote it. Call before applyAdminKeyPin.
+func selectTrustDir(network, configPin string, asked bool) {
 	ztTrustNetDir = ""
 	base := trustBase()
 	if base == "" || network == "" {
@@ -93,29 +89,26 @@ func selectTrustDir(network, configPin string, required bool) {
 	}
 	if !trustHas(dir, "admin_key_fp") {
 		// Before there was a directory per network, the base itself was one.
-		if old := normalizeAdminKeyFP(readSecureFile(filepath.Join(base, "admin_key_fp"))); old != "" && (old == pin || pin == "" && required) {
+		if old := normalizeAdminKeyFP(readSecureFile(filepath.Join(base, "admin_key_fp"))); old != "" && (old == pin || pin == "" && asked) {
 			if err := copyTrustDir(base, dir); err != nil {
 				log.Printf("[trust] could not move the trust anchors to %s: %v", dir, err)
 			}
 		}
 	}
 	if !trustHas(dir, "admin_key_fp") {
-		if !required || pin == "" {
+		if pin == "" {
 			return // nothing to protect yet; startTrustEnroller looks again later
 		}
-		if err := enrollTrustDir(dir, pin, false); err != nil {
+		if err := enrollTrustDir(dir, pin); err != nil {
 			log.Printf("[trust] could not enroll this computer: %v", err)
 			return
 		}
-	}
-	if required {
-		_ = os.Remove(filepath.Join(dir, trustFollowMarker))
 	}
 	ztTrustNetDir = dir
 }
 
 // enrollTrustDir writes the pin into a new trust directory.
-func enrollTrustDir(dir, pin string, follow bool) error {
+func enrollTrustDir(dir, pin string) error {
 	if pin = normalizeAdminKeyFP(pin); pin == "" {
 		return errors.New("no admin key fingerprint to pin")
 	}
@@ -125,10 +118,8 @@ func enrollTrustDir(dir, pin string, follow bool) error {
 	if trustHas(dir, "admin_key_fp") {
 		return nil // written once
 	}
-	if follow {
-		if err := writePlainNoFollow(filepath.Join(dir, trustFollowMarker), []byte("1\n"), 0o644); err != nil {
-			return err
-		}
+	if err := ztMoveCopy(dir); err != nil {
+		return err
 	}
 	// The pin last: it is what makes the directory count.
 	if err := writePlainNoFollow(filepath.Join(dir, "admin_key_fp"), []byte(pin+"\n"), 0o644); err != nil {
@@ -165,9 +156,13 @@ func copyTrustDir(from, to string) error {
 			return err
 		}
 	}
-	// Read and written through the state-file functions: it is encrypted.
-	if data, err := readStateFile(filepath.Join(from, "zt-state.json")); err == nil {
-		return writeFileNoFollow(filepath.Join(to, "zt-state.json"), data, 0o644)
+	// Read and written through the state-file functions: they are encrypted.
+	for _, n := range []string{"zt-state.json", ztMoveFile} {
+		if data, err := readStateFile(filepath.Join(from, n)); err == nil {
+			if err := writeFileNoFollow(filepath.Join(to, n), data, 0o644); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -189,8 +184,7 @@ func trustDirFollowsRename(newName string) {
 	}
 }
 
-// startTrustEnroller enrolls this computer once the network switches zero trust
-// on. The directory comes into force at the next start; until then the anchors
+// startTrustEnroller enrolls this computer once it has an admin key. The directory comes into force at the next start; until then the anchors
 // this process already holds in memory count.
 func startTrustEnroller(network string) {
 	base := trustBase()
@@ -208,10 +202,10 @@ func startTrustEnroller(network string) {
 }
 
 func tryTrustEnroll(base, network string) (done bool) {
-	if !ztRequired() || !adminKeySet() {
+	if !adminKeySet() {
 		return false
 	}
-	if err := enrollTrustDir(trustDirFor(base, network), adminKeyFingerprint(adminPubBytes()), !ztLocalRequired.Load()); err != nil {
+	if err := enrollTrustDir(trustDirFor(base, network), adminKeyFingerprint(adminPubBytes())); err != nil {
 		log.Printf("[trust] could not enroll this computer: %v", err)
 	}
 	return true // trying again without a restart would not change the answer
@@ -227,7 +221,6 @@ func initZTTrustDir() (pin string, inForce bool) {
 	if d == "" {
 		return "", false
 	}
-	ztLocalRequired.Store(true) // until the directory is known to say otherwise
 	if err := pathOwnedSecurely(d); err != nil {
 		log.Printf("[trust] the trust directory is NOT secure (%v) — refusing every admin key until it is fixed", err)
 		return adminKeyPinInvalid, true
@@ -252,11 +245,20 @@ func initZTTrustDir() (pin string, inForce bool) {
 		return adminKeyPinInvalid, true
 	}
 	log.Printf("[trust] trust anchors read from %s (user config and environment pins are ignored)", d)
-	if _, err := os.Lstat(filepath.Join(d, trustFollowMarker)); err == nil {
-		ztLocalRequired.Store(false)
-		log.Printf("[trust] zero trust follows what the network's admin has switched on")
-	}
 	return pin, true
+}
+
+// ztMoveFromTrustDir lets the trust directory in force say whether there is a
+// move period: only administrators can write there.
+func ztMoveFromTrustDir() {
+	d := ztTrustDir()
+	if d == "" {
+		return
+	}
+	marker := filepath.Join(d, trustFollowMarker)
+	_, err := os.Lstat(marker)
+	ztMoveStart(d, err == nil)
+	_ = os.Remove(marker)
 }
 
 // readTrustFile returns a trust-directory file's trimmed contents, but only if

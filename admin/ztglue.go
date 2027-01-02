@@ -4,7 +4,6 @@ package main
 // admin panel.
 
 import (
-	"encoding/json"
 	"net/http"
 	"path/filepath"
 )
@@ -22,11 +21,6 @@ const ztNewNetworkCertDays = 30
 
 // ztAlert has nowhere to go but the log, which the caller already wrote.
 func ztAlert(string) {}
-
-func ztGetJSON(path string, v any) bool {
-	code, body, err := ztCtl(http.MethodGet, path, nil)
-	return err == nil && code == http.StatusOK && json.Unmarshal(body, v) == nil
-}
 
 func delegateKeyFile() string {
 	if testDelegateKeyFile != "" {

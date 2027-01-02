@@ -176,7 +176,7 @@ func TestCLIStatusShowsOnlyRealProblems(t *testing.T) {
 		"OUR OWN SENDS ARE FAILING":                true,
 	} {
 		for _, approved := range []bool{true, false} {
-			f.get["/api/info"] = fmt.Sprintf(`{"overlay_ip":"10.22.55.1","self_approved":%v,"admission_required":true,"data_path_verdict":%q}`, approved, verdict)
+			f.get["/api/info"] = fmt.Sprintf(`{"overlay_ip":"10.22.55.1","self_approved":%v,"admission_required":true,"admin_trusted":true,"data_path_verdict":%q}`, approved, verdict)
 			_, out, _ := f.run("", "status")
 			if strings.Contains(out, "\n! ") != (problem && approved) {
 				t.Errorf("%q, approved %v: %s", verdict, approved, out)

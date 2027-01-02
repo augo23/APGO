@@ -119,7 +119,7 @@ func trustOfferedAdminKey(fp string) error {
 	o := adminOffers[want]
 	adminOfferMu.Unlock()
 	if o == nil {
-		return errors.New("no connected device is offering that admin key any more")
+		return errors.New("no connected device names that admin key: compare the fingerprint again, or try once more in a minute")
 	}
 	setAdminPub(o.raw, true)
 	if !adminKeySet() {

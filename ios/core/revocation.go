@@ -43,7 +43,7 @@ func canonicalRevocation(action, pubB64 string, seq, ts int64) string {
 // local kicks still work). Parsing + verification go through adminsig.go.
 var adminPub []byte
 
-// adminPubFile persists a trust-on-first-use admin key seeded from a peer, so it
+// adminPubFile persists the admin key this node learned from a peer, so it
 // survives restarts. Empty disables persistence. Set from ADMIN_PUBKEY_FILE.
 var adminPubFile string
 
@@ -83,11 +83,7 @@ func loadAdminPublicKey() {
 		}
 	}
 	if adminKeyPinned() == "" && !adminKeySet() {
-		if adminTOFUAllowed() {
-			log.Printf("[revocation] WARNING: ADMIN_TOFU=1, no admin key and no admin_key_fp pin — this node will trust the FIRST admin key a peer offers.")
-		} else {
-			log.Printf("[revocation] no admin key yet. A key a peer offers must be confirmed on this node first; joining with a join code or QR sets it up front.")
-		}
+		log.Printf("[revocation] no admin key yet. A key a peer offers must be confirmed on this node first; joining with a join code or QR sets it up front.")
 	}
 }
 
@@ -106,12 +102,11 @@ func setAdminPub(raw []byte, persist bool) {
 }
 
 // adoptSeededAdminPub handles an admin key named by a peer. It is adopted only
-// if it matches the pin, or if ADMIN_TOFU=1 allows trust-on-first-use;
-// otherwise it waits for a person to confirm it (adminoffer.go). Once a key is
+// if it matches the pin; otherwise it waits for a person to confirm it (adminoffer.go). Once a key is
 // set, by whatever route, it is locked.
 func adoptSeededAdminPub(b64, source string) {
 	if adminKeySet() {
-		return // already trust a key — first-seed / config wins
+		return // already trust a key
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 	if err != nil || !adminPubValid(raw) {
@@ -122,11 +117,7 @@ func adoptSeededAdminPub(b64, source string) {
 		return
 	}
 	setAdminPub(raw, true)
-	how := "trust-on-first-use"
-	if adminKeyPinned() != "" {
-		how = "matches pinned fingerprint"
-	}
-	log.Printf("[revocation] adopted seeded admin public key %s from peer %s (%s)", adminKeyFingerprint(raw), source, how)
+	log.Printf("[revocation] adopted seeded admin public key %s from peer %s (matches the pinned fingerprint)", adminKeyFingerprint(raw), source)
 	adminKeyLearned() // re-verify any persisted records now that we trust a key
 }
 

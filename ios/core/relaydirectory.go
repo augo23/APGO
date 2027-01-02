@@ -26,7 +26,10 @@ package overlaymobile
 //
 // Both transports run in parallel and their results are merged. A desktop
 // keeps the DHT as its primary source and gains trackers as a backup for when
-// the DHT is firewalled; a phone uses trackers only.
+// the DHT is firewalled; a phone uses trackers and its rendezvous servers.
+//
+// A rendezvous server lists public nodes as well, so that trackers can be
+// switched off (rendezvousdir.go). It knows only those that use it too.
 
 import (
 	"crypto/hmac"
@@ -64,8 +67,15 @@ func relayDirectoryPeers(trackers []string, port int) []string {
 
 // directoryPeers is relayDirectoryPeers for any public directory key (the
 // public relay and public exit directories). kind only labels the log line.
+//
+// A lookup (port 0) also asks the rendezvous servers. Being listed there needs
+// renewing far more often than on a tracker: see rendezvousrenew.go.
 func directoryPeers(kind string, key []byte, trackers []string, port int) []string {
-	if len(trackers) == 0 {
+	var servers []string
+	if port == 0 {
+		servers = activeRendezvousServers()
+	}
+	if len(trackers) == 0 && len(servers) == 0 {
 		return nil
 	}
 	peerID := buildPeerID()
@@ -76,6 +86,25 @@ func directoryPeers(kind string, key []byte, trackers []string, port int) []stri
 		seen  = map[string]bool{}
 		found []string
 	)
+	add := func(eps []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ep := range eps {
+			if !seen[ep] {
+				seen[ep] = true
+				found = append(found, ep)
+			}
+		}
+	}
+	for _, s := range servers[:min(len(servers), relayDirectoryTrackerFanout)] {
+		wg.Add(1)
+		go func(server string) {
+			defer wg.Done()
+			if eps, err := rendezvousAnnounce(server, key, "", ""); err == nil {
+				add(eps)
+			}
+		}(s)
+	}
 	asked := 0
 	for _, t := range trackers {
 		t = strings.TrimSpace(t)
@@ -106,14 +135,7 @@ func directoryPeers(kind string, key []byte, trackers []string, port int) []stri
 			if err != nil {
 				return
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			for _, ep := range parsePeersFromTracker(resp) {
-				if !seen[ep] {
-					seen[ep] = true
-					found = append(found, ep)
-				}
-			}
+			add(parsePeersFromTracker(resp))
 		}(t)
 	}
 
@@ -143,7 +165,7 @@ func directoryPeers(kind string, key []byte, trackers []string, port int) []stri
 		out = append(out, ep)
 	}
 	if len(out) > 0 {
-		log.Printf("[%s] tracker directory returned %d %s endpoint(s)", kind, len(out), kind)
+		log.Printf("[%s] the directory returned %d %s endpoint(s)", kind, len(out), kind)
 	}
 	return out
 }

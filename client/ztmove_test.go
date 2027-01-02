@@ -25,10 +25,11 @@ func TestClosedUntilPinnedAdminKeyArrives(t *testing.T) {
 	resetAdminState(t)
 	resetZTState()
 	t.Cleanup(resetZTState)
+	ztOlderNetwork()
 	_, raw := newTestAdminKey(t)
 	peer := [32]byte{7}
 	if !admissionOK(peer, "test") {
-		t.Fatal("a network without an admin key and without a pin gates nobody")
+		t.Fatal("an older network without an admin gates nobody until the move is over")
 	}
 	applyAdminKeyPin(adminKeyFingerprint(raw))
 	if admissionOK(peer, "test") {
@@ -40,40 +41,17 @@ func TestClosedUntilPinnedAdminKeyArrives(t *testing.T) {
 	}
 }
 
-// Switching zero trust off works on nodes that require it themselves, too.
-func TestSignedOffEndsLocalRequirement(t *testing.T) {
-	e := newZTTestEnv(t)
-	ztLocalRequired.Store(true)
-	if !ztActive() || ztWarnOnly() {
-		t.Fatal("a node that requires zero trust enforces before it has heard of a mode")
-	}
-	// A trial for the others does not open this one.
-	if err := e.submit(ztKindMode, e.mode(true, time.Now().Add(time.Hour))); err != nil {
-		t.Fatal(err)
-	}
-	if !ztActive() {
-		t.Fatal("the network's trial opened a node that requires zero trust")
-	}
-	if err := e.submit(ztKindMode, e.mode(false, time.Now())); err != nil {
-		t.Fatal(err)
-	}
-	if ztActive() {
-		t.Fatal("still demanding certificates after the root key switched the mode off")
-	}
-}
-
 func TestTrialNotes(t *testing.T) {
 	e := newZTTestEnv(t)
 	good, moved, stranger := [32]byte{1}, [32]byte{2}, [32]byte{3}
 	e.cert(good, "10.99.0.1", false)
 	e.cert(moved, "10.99.0.2", false)
+	ztMoveEnds.Store(0)
 	ztNoteUncertified(stranger, "ingress")
 	if n := ztTrialNotes(); len(n) != 0 {
-		t.Fatalf("notes outside a trial: %+v", n)
+		t.Fatalf("notes outside the move period: %+v", n)
 	}
-	if err := e.submit(ztKindMode, e.mode(true, time.Now().Add(time.Hour))); err != nil {
-		t.Fatal(err)
-	}
+	ztOlderNetwork()
 	for _, p := range [][32]byte{good, stranger} {
 		if !admissionOK(p, "ingress") {
 			t.Fatal("the trial blocked a device")
@@ -146,9 +124,10 @@ func TestDeviceCode(t *testing.T) {
 	}
 }
 
-// The trust directory of a network that is only being moved: anchors protected,
-// blocking left to the network. And what the node knew before is carried over.
-func TestTrustDirFollowsNetwork(t *testing.T) {
+// The trust directory version 2.0.0 made for a network that was being moved
+// (follow_network): it gets the move period, once. What the node knew before is
+// carried over.
+func TestTrustDirOfAMovingNetwork(t *testing.T) {
 	e := newZTTestEnv(t)
 	t.Cleanup(func() { ztTrustDirPath = "" })
 	base := t.TempDir()
@@ -181,9 +160,14 @@ func TestTrustDirFollowsNetwork(t *testing.T) {
 	t.Setenv("APGO_TRUST_DIR", dir)
 	resetZTState()
 	clearAdminPub()
-	applyAdminKeyPin("")
-	if ztRequired() {
-		t.Fatal("follow_network must leave zero trust to the network")
+	start := func() {
+		ztMoveStart(user, false)
+		applyAdminKeyPin("")
+		ztMoveFromTrustDir()
+	}
+	start()
+	if ztActive() {
+		t.Fatal("follow_network stands for a network that is still being moved")
 	}
 	loadAdminPublicKey()
 	if !adminSameKey(e.rootPub) {
@@ -207,11 +191,26 @@ func TestTrustDirFollowsNetwork(t *testing.T) {
 		t.Fatal("a key that is not the pinned one was carried over")
 	}
 
-	// Without the marker the node requires zero trust from its first packet.
-	_ = os.Remove(filepath.Join(dir, "follow_network"))
-	applyAdminKeyPin("")
-	if !ztRequired() {
-		t.Fatal("a trust directory without the marker must require zero trust")
+	// The marker is used up; the file in the trust directory counts from now on,
+	// whatever the user's folder says.
+	if _, err := os.Stat(filepath.Join(dir, "follow_network")); err == nil {
+		t.Fatal("the marker is still there")
+	}
+	resetZTState()
+	if start(); ztActive() {
+		t.Fatal("the move period did not survive a restart")
+	}
+	ztMoveSkip()
+	write(filepath.Join(user, ztMoveFile), `{"`+currentNetworkTag()+`":99999999999}`)
+	resetZTState()
+	if start(); !ztActive() {
+		t.Fatal("a file in the user's folder opened a device with a trust directory")
+	}
+	// A trust directory without either blocks from its first packet.
+	_ = os.Remove(filepath.Join(dir, ztMoveFile))
+	resetZTState()
+	if start(); !ztActive() {
+		t.Fatal("a trust directory without the marker must block")
 	}
 }
 
@@ -254,6 +253,31 @@ func TestGuestNetworkKeepsOwnZeroTrustState(t *testing.T) {
 	for _, kv := range cmd.Env {
 		if strings.HasPrefix(kv, "ZERO_TRUST=") || strings.HasPrefix(kv, "APGO_TRUST_") || kv == "ZT_STATE_FILE=/state/zt-state.json" {
 			t.Fatalf("the guest network inherited %s", kv)
+		}
+	}
+}
+
+// The guest networks this device was on before the update get the same period; one
+// that is added later does not.
+func TestGuestNetworksMovePeriod(t *testing.T) {
+	newZTTestEnv(t)
+	base := t.TempDir()
+	for _, n := range []string{"old", "new"} {
+		if err := os.Mkdir(filepath.Join(base, n), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ztMoveGuest(filepath.Join(base, "old"), "guest-old")
+	ztMoveGuest(filepath.Join(base, "none"), "guest-none")
+	if _, err := os.Stat(filepath.Join(base, "none")); err == nil {
+		t.Fatal("a directory was created")
+	}
+	for n, open := range map[string]bool{"old": true, "new": false} {
+		resetZTState()
+		setCurrentNetwork("guest-" + n)
+		ztMoveStart(filepath.Join(base, n), false) // as the child process does
+		if ztActive() == open {
+			t.Fatalf("%s: open = %v, want %v", n, !ztActive(), open)
 		}
 	}
 }

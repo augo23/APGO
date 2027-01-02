@@ -1,10 +1,14 @@
 package main
 
-// ztupgrade.go moves an EXISTING network to zero trust in one step, and keeps
-// certificates in line with what admins change afterwards. Shared verbatim by
-// the container admin panel (admin/) and the desktop app (desktop/).
+// ztupgrade.go gives a network its certificates in one step, and keeps them in
+// line with what admins change afterwards. Shared verbatim by the container
+// admin panel (admin/) and the desktop app (desktop/).
 //
-// What makes the move safe is that it copies the network as it works today:
+// Zero trust is always on: a node blocks every device without a certificate. The
+// one exception is a network from before that. Each of its nodes stays open for
+// two weeks after it was updated and then closes by itself (the client's
+// ztmove.go). The certificates have to be there by then, and signing them copies
+// the network as it works today:
 //
 //  1. every device that is connected and approved gets a certificate for the
 //     address it uses now, with the exit right if it is an exit now;
@@ -14,7 +18,7 @@ package main
 //     node notes what it would have blocked, and the page lists it. A device
 //     that was switched off gets its certificate when it connects.
 //
-// It can be run again at any time: it signs only what is missing.
+// A new network has no trial: it is closed from its first packet.
 
 import (
 	"encoding/json"
@@ -138,13 +142,13 @@ func ztAddressTaken(z ztRemote, ip, pub string) (ztRemoteCert, bool) {
 
 // ztSignJobs signs and publishes certificates; tags are added to those of a
 // device's current certificate.
-func ztSignJobs(password string, jobs []ztCertJob, tags []string, life time.Duration) (int, error) {
+func ztSignJobs(at ztAt, password string, jobs []ztCertJob, tags []string, life time.Duration) (int, error) {
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
 	for i, j := range jobs {
-		c, err := signDeviceCert(password, j.dev.PubKey, j.dev.OverlayIP, j.name, append(append([]string{}, j.tags...), tags...), j.exit, life)
+		c, err := signDeviceCert(at, password, j.dev.PubKey, j.dev.OverlayIP, j.name, append(append([]string{}, j.tags...), tags...), j.exit, life)
 		if err == nil {
-			err = ztSubmit("cert", c)
+			err = ztSubmit(at, "cert", c)
 		}
 		if err != nil {
 			return i, err
@@ -155,8 +159,8 @@ func ztSignJobs(password string, jobs []ztCertJob, tags []string, life time.Dura
 
 // ztPrepareSigner gives a panel that runs unattended a signing key of its own,
 // certified by the root key, so that it can renew certificates by itself.
-func ztPrepareSigner(password string) error {
-	if delegateKeyEncrypted || delegateCertified() {
+func ztPrepareSigner(at ztAt, password string) error {
+	if delegateKeyEncrypted || delegateCertifiedOn(at) {
 		return nil
 	}
 	d, have := loadDelegateRecord()
@@ -167,7 +171,7 @@ func ztPrepareSigner(password string) error {
 		}
 		d, _ = loadDelegateRecord()
 	}
-	return grantDelegation(password, d.PublicKey, d.Name, ztSelfDelegationDays)
+	return grantDelegation(at, password, d.PublicKey, d.Name, ztSelfDelegationDays)
 }
 
 // rootPasswordOK checks the root admin password before anything is changed.
@@ -184,24 +188,24 @@ func rootPasswordOK(password string) error {
 	return nil
 }
 
-// ztSwitchOn certifies every connected, approved device and then publishes the
-// mode. Nothing is blocked before grace is over; with no other device around
-// there is nothing to try out, and it starts at once.
-func ztSwitchOn(password string, grace time.Duration) (SignedZTMode, int, []ztSkipped, error) {
+// ztSetUp certifies every connected, approved device and then publishes the
+// mode. An older network blocks nobody before grace is over. A new one is closed
+// already, and there is nothing to try out.
+func ztSetUp(at ztAt, password string, grace time.Duration) (SignedZTMode, int, []ztSkipped, error) {
 	var none SignedZTMode
-	if err := ztPrepareSigner(password); err != nil {
+	if err := ztPrepareSigner(at, password); err != nil {
 		return none, 0, nil, err
 	}
-	z, err := fetchZT()
+	z, err := fetchZT(at)
 	if err != nil {
 		return none, 0, nil, err
 	}
-	devs := listDevices()
+	devs := listDevices(at)
 	jobs, skipped := ztCertWork(z, devs)
-	if _, err := ztSignJobs(password, jobs, nil, ztNewNetworkCertDays*24*time.Hour); err != nil {
+	if _, err := ztSignJobs(at, password, jobs, nil, ztDefaultCertLifetime); err != nil {
 		return none, 0, nil, err
 	}
-	if z, err = fetchZT(); err != nil {
+	if z, err = fetchZT(at); err != nil {
 		return none, 0, nil, err
 	}
 	selfOK, certified := false, 0
@@ -224,44 +228,51 @@ func ztSwitchOn(password string, grace time.Duration) (SignedZTMode, int, []ztSk
 			}
 		}
 	}
-	if others == 0 {
+	// An older network may have devices that are switched off now, also when no
+	// other is connected. A client from before zero trust was always on says
+	// neither; there a node that is alone starts a new network.
+	if z.Active || (others == 0 && !z.WarnOnly) {
 		grace = 0
 	}
-	m, err := publishZTMode(password, true, grace, ztNewNetworkCertDays)
+	now := time.Now()
+	m, err := publishZTMode(at, password, now.Add(grace), ztDefaultCertLifetime, now)
 	return m, certified, skipped, err
 }
 
-// upgradeNetwork is the "Upgrade this network" button.
-func upgradeNetwork(password string, grace time.Duration) (string, error) {
+// upgradeNetwork is the button on the Zero trust page that signs a network's
+// certificates.
+func upgradeNetwork(at ztAt, password string, grace time.Duration) (string, error) {
 	if grace <= 0 {
 		grace = ztUpgradeGrace
 	}
 	if grace > ztUpgradeGraceMax {
 		grace = ztUpgradeGraceMax
 	}
-	z, err := fetchZT()
+	z, err := fetchZT(at)
 	if err != nil {
 		return "", err
 	}
-	if z.Mode != nil && z.Mode.Enabled {
-		return "", errors.New("zero trust is already on for this network")
+	if z.ready() {
+		return "", errors.New("this network has its certificates already")
 	}
 	if err := rootPasswordOK(password); err != nil {
 		return "", err
 	}
-	if err := handOverAdminKey(); err != nil {
-		return "", err
+	if at == ztMain() {
+		if err := handOverAdminKey(); err != nil {
+			return "", err
+		}
 	}
-	m, certified, skipped, err := ztSwitchOn(password, grace)
+	m, certified, skipped, err := ztSetUp(at, password, grace)
 	if err != nil {
 		return "", err
 	}
-	// Approvals from before network binding stop travelling under zero trust.
-	inBackground(func() { resignUnboundApprovals(password, mainCtlSocket(), ztNet(), false) })
-	log.Printf("[zt] network upgraded: %d other device(s) certified, %d skipped, enforced from %s",
+	// Approvals from before network binding no longer travel.
+	inBackground(func() { resignUnboundApprovals(at, password) })
+	log.Printf("[zt] certificates signed: %d other device(s) certified, %d skipped, needed from %s",
 		certified, len(skipped), time.Unix(m.EnforceAfter, 0).Format(time.RFC3339))
 	if m.EnforceAfter <= time.Now().Unix() {
-		return "Zero trust is on: a device gets in only after you approve it here.", nil
+		return "This network is set up: a device gets in only after you approve it here.", nil
 	}
 	msg := fmt.Sprintf("Done. %d other device(s) got their certificate. Nothing is blocked until %s; until then you can see here what would be.",
 		certified, time.Unix(m.EnforceAfter, 0).Format("2006-01-02 15:04"))
@@ -271,36 +282,48 @@ func upgradeNetwork(password string, grace time.Duration) (string, error) {
 	return msg, nil
 }
 
-// setEnforceAfter starts blocking now (0) or moves the start of it.
-func setEnforceAfter(password string, in time.Duration) (string, error) {
-	z, err := fetchZT()
+// setEnforceAfter ends the trial of an older network now (0) or moves its end. A
+// node never stays open longer than its own two weeks, and one that has begun to
+// block goes on.
+func setEnforceAfter(at ztAt, password string, in time.Duration) (string, error) {
+	z, err := fetchZT(at)
 	if err != nil {
 		return "", err
 	}
-	if z.Mode == nil || !z.Mode.Enabled {
-		return "", errors.New("zero trust is not switched on yet")
+	if !z.ready() {
+		return "", errors.New("this network has no certificates yet: set it up first")
+	}
+	if in > 0 && z.Active {
+		return "", errors.New("devices without a certificate are blocked already, and that stays")
 	}
 	if in > ztUpgradeGraceMax {
 		in = ztUpgradeGraceMax
 	}
-	m, err := publishZTMode(password, true, in, int(ztLifetime(z)/(24*time.Hour)))
+	now := time.Now()
+	m, err := publishZTMode(at, password, now.Add(in), ztLifetime(z), now)
 	if err != nil {
 		return "", err
 	}
 	if in <= 0 {
-		return "Zero trust now blocks every device without a certificate.", nil
+		return "Every device without a certificate is blocked.", nil
 	}
-	return "Nothing is blocked until " + time.Unix(m.EnforceAfter, 0).Format("2006-01-02 15:04") + ".", nil
+	end := m.EnforceAfter
+	if z.MoveEnds > 0 {
+		if z, err = fetchZT(at); err == nil && z.EnforceFrom > 0 {
+			end = min(end, z.EnforceFrom) // this node's own limit comes first
+		}
+	}
+	return "Nothing is blocked until " + time.Unix(end, 0).Format("2006-01-02 15:04") + ".", nil
 }
 
 // ztWaiting lists the certificates to sign now without asking anyone again.
 //
 // During the trial: everything ztCertWork finds. Afterwards only a device an
-// admin approved since zero trust was switched on, but which was not connected
+// admin approved since the network was set up, but which was not connected
 // then. An older approval does not count any more: whether a device that stayed
 // away during the whole trial still belongs here is for a person to say.
-func ztWaiting(z ztRemote, devs []ztDevice) []ztCertJob {
-	if z.Mode == nil || !z.Mode.Enabled {
+func ztWaiting(at ztAt, z ztRemote, devs []ztDevice) []ztCertJob {
+	if !z.ready() {
 		return nil
 	}
 	if z.WarnOnly {
@@ -314,7 +337,7 @@ func ztWaiting(z ztRemote, devs []ztDevice) []ztCertJob {
 	fresh := make([]ztDevice, 0, len(devs))
 	for _, d := range devs {
 		if !d.Self && !had[d.PubKey] && d.ApprovedAt >= z.Mode.Ts {
-			d.Approved, d.Exit = true, adminExitSetting(d.PubKey)
+			d.Approved, d.Exit = true, adminExitSetting(at, d.PubKey)
 			fresh = append(fresh, d)
 		}
 	}
@@ -323,19 +346,19 @@ func ztWaiting(z ztRemote, devs []ztDevice) []ztCertJob {
 }
 
 // certifyWaiting signs them.
-func certifyWaiting(password string) (int, error) {
-	z, err := fetchZT()
+func certifyWaiting(at ztAt, password string) (int, error) {
+	z, err := fetchZT(at)
 	if err != nil {
 		return 0, err
 	}
-	jobs := ztWaiting(z, listDevices())
+	jobs := ztWaiting(at, z, listDevices(at))
 	if len(jobs) == 0 {
 		return 0, nil
 	}
-	n, err := ztSignJobs(password, jobs, nil, ztLifetime(z))
+	n, err := ztSignJobs(at, password, jobs, nil, ztLifetime(z))
 	if err == nil && z.Active {
 		for _, j := range jobs {
-			ztAssignAddress(password, j.dev)
+			ztAssignAddress(at, password, j.dev)
 		}
 	}
 	return n, err
@@ -349,70 +372,115 @@ func startZTCertifier() {
 	}
 	go func() {
 		for range time.Tick(time.Minute) {
-			if !delegateCertified() {
-				continue
-			}
-			if n, err := certifyWaiting(""); err != nil {
-				log.Printf("[zt] could not certify a waiting device: %v", err)
-			} else if n > 0 {
-				log.Printf("[zt] certified %d approved device(s) that connected", n)
+			for _, n := range ztNetworks() {
+				if !delegateCertifiedOn(n.at) {
+					continue
+				}
+				if done, err := certifyWaiting(n.at, ""); err != nil {
+					log.Printf("[zt] %scould not certify a waiting device: %v", n.label(), err)
+				} else if done > 0 {
+					log.Printf("[zt] %scertified %d approved device(s) that connected", n.label(), done)
+				}
 			}
 		}
 	}()
 }
 
 // adminExitSetting reports whether an admin made this device an exit node.
-// Under zero trust a device's own word for it is not enough.
-func adminExitSetting(pub string) bool {
+// The device's own word for it is not enough.
+func adminExitSetting(at ztAt, pub string) bool {
 	var rec SignedNodeConfig
-	return ztGetJSON("/api/node-config-record?pubkey="+url.QueryEscape(pub), &rec) &&
+	return at.get("/api/node-config-record?pubkey="+url.QueryEscape(pub), &rec) &&
 		rec.PubKey == pub && rec.ExitNode != nil && *rec.ExitNode
 }
 
 // ztAssignAddress tells a device the address its certificate names. A device
 // that is configured with another one moves to it; otherwise everything it sent
-// would be dropped for coming from the wrong address.
-func ztAssignAddress(password string, d ztDevice) {
+// would be dropped for coming from the wrong address. Only on the main network:
+// such a record names no network, so one for a guest network could be used on any
+// other. There the device follows its certificate (the client's ztaddr.go).
+func ztAssignAddress(at ztAt, password string, d ztDevice) {
+	if at != ztMain() {
+		return
+	}
 	rec, err := signProvision(password, d.PubKey, d.OverlayIP, "")
 	if err != nil {
 		log.Printf("[zt] could not assign %s its certified address: %v", d.label(), err)
 		return
 	}
 	b, _ := json.Marshal(rec)
-	if code, resp, err := ztCtl(http.MethodPost, "/api/provision-signed", b); err != nil || code != http.StatusOK {
+	if code, resp, err := at.call(http.MethodPost, "/api/provision-signed", b); err != nil || code != http.StatusOK {
 		log.Printf("[zt] could not assign %s its certified address: %v %s", d.label(), err, strings.TrimSpace(string(resp)))
 	}
 }
 
-// ztCertifyApproved issues a certificate for a device that was just approved,
-// when the network is in zero trust (where an approval alone admits nobody).
-// It returns what happened, for the person; "" means nothing to do.
-func ztCertifyApproved(password, pubB64 string) string {
-	z, err := fetchZT()
-	if err != nil || !z.Required {
-		return ""
+// ztCertifyApproved issues a certificate for a device that was just approved: the
+// approval alone admits nobody. exit makes it an exit node there; otherwise it
+// is one if an admin set that. It returns what happened, for the person.
+func ztCertifyApproved(at ztAt, password, pubB64 string, exit bool) string {
+	z, err := fetchZT(at)
+	if err != nil {
+		return "" // a client without certificates
 	}
-	for _, d := range listDevices() {
-		if d.PubKey != pubB64 || d.OverlayIP == "" {
+	dev := ztDevice{PubKey: pubB64}
+	for _, d := range listDevices(at) {
+		if d.PubKey == pubB64 {
+			dev = d
+		}
+	}
+	if dev.OverlayIP == "" {
+		// Not connected. The client knows which address it will take. (An older
+		// one does not tell, and the certificate follows when it connects.)
+		var a struct {
+			IP string `json:"address"`
+		}
+		if at.get("/api/zt-address?pubkey="+url.QueryEscape(pubB64), &a); a.IP == "" {
+			return "approved; it gets its certificate once it is connected"
+		}
+		dev.OverlayIP = a.IP
+	}
+	dev.Approved = true
+	if !z.WarnOnly {
+		dev.Exit = adminExitSetting(at, pubB64)
+	}
+	dev.Exit = dev.Exit || exit
+	jobs, skipped := ztCertWork(z, []ztDevice{dev})
+	if len(skipped) > 0 {
+		return "approved, but not certified: " + skipped[0].Why
+	}
+	if _, err := ztSignJobs(at, password, jobs, nil, ztLifetime(z)); err != nil {
+		return "approved, but its certificate was not issued: " + err.Error()
+	}
+	if z.Active {
+		ztAssignAddress(at, password, dev)
+	}
+	return "approved and certified at " + dev.OverlayIP
+}
+
+// ztVoidCert takes a device's certificate for one network away. The newest
+// certificate counts, so this signs one that ran out long ago. A revocation
+// would do more than that: it names no network.
+func ztVoidCert(at ztAt, password, pub string) error {
+	z, err := fetchZT(at)
+	if err != nil {
+		return err
+	}
+	for _, c := range z.Certs {
+		if c.PubKey != pub || !c.Valid {
 			continue
 		}
-		d.Approved = true
-		if !z.WarnOnly {
-			d.Exit = adminExitSetting(pubB64)
+		n := c.SignedDeviceCert
+		n.Net, n.Exit = at.tag(), false
+		n.NotBefore, n.NotAfter, n.Serial = 1, 2, time.Now().UnixNano()
+		adminKeyMu.Lock()
+		n.Sig, err = adminSignOn(at, password, []byte(canonicalDeviceCert(n)), false)
+		adminKeyMu.Unlock()
+		if err != nil {
+			return err
 		}
-		jobs, skipped := ztCertWork(z, []ztDevice{d})
-		if len(skipped) > 0 {
-			return "approved, but not certified: " + skipped[0].Why
-		}
-		if _, err := ztSignJobs(password, jobs, nil, ztLifetime(z)); err != nil {
-			return "approved, but its zero-trust certificate was not issued: " + err.Error()
-		}
-		if z.Active {
-			ztAssignAddress(password, d)
-		}
-		return "approved and certified at " + d.OverlayIP
+		return ztSubmit(at, "cert", n)
 	}
-	return "approved; it gets its certificate once it is connected"
+	return nil
 }
 
 // --- keeping certificates in line with other admin changes ---------------------
@@ -423,8 +491,8 @@ func ztRefuseAddress(pub, address string) string {
 	if ip == "" {
 		return ""
 	}
-	z, err := fetchZT()
-	if err != nil || !z.Required {
+	z, err := fetchZT(ztMain())
+	if err != nil {
 		return ""
 	}
 	if owner, taken := ztAddressTaken(z, ip, pub); taken {
@@ -445,8 +513,8 @@ func addressIP(address string) string {
 // certificate also says. Without this a device that got a new address lost its
 // connection, and a new exit node was not used by anyone.
 func ztFollow(password, pub string, change func(*SignedDeviceCert)) error {
-	z, err := fetchZT()
-	if err != nil || (!z.Required && len(z.Certs) == 0) {
+	z, err := fetchZT(ztMain())
+	if err != nil {
 		return nil
 	}
 	for _, c := range z.Certs {
@@ -459,7 +527,7 @@ func ztFollow(password, pub string, change func(*SignedDeviceCert)) error {
 			return nil
 		}
 		j := ztCertJob{dev: ztDevice{PubKey: pub, OverlayIP: n.OverlayIP}, name: n.Name, tags: n.Tags, exit: n.Exit}
-		_, err := ztSignJobs(password, []ztCertJob{j}, nil, ztLifetime(z))
+		_, err := ztSignJobs(ztMain(), password, []ztCertJob{j}, nil, ztLifetime(z))
 		return err
 	}
 	return nil
@@ -499,14 +567,14 @@ type ztProblem struct {
 
 // ztSummary is what the card shows. State is one of:
 //
-//	nokey       the network has no admin key: anyone with the network key gets in
-//	off         it has one, but zero trust is off
-//	unfinished  this node requires zero trust, but nobody has switched it on yet
-//	trial       on, nothing is blocked before enforce_after
-//	on          on
+//	nokey  the network has no admin key, so nobody can let a device in
+//	setup  it has one, but no certificates have been signed
+//	trial  it has certificates; nothing is blocked before enforce_after
+//	on     only devices with a certificate get in
 type ztSummary struct {
 	State        string      `json:"state"`
-	EnforceAfter int64       `json:"enforce_after"`
+	Blocks       bool        `json:"blocks"`        // this node blocks devices without a certificate
+	EnforceAfter int64       `json:"enforce_after"` // when it will, if it does not; 0: not known
 	Devices      int         `json:"devices"`
 	Certified    int         `json:"certified"`
 	Waiting      []string    `json:"waiting"`     // approved, certificate not signed yet
@@ -518,23 +586,21 @@ type ztSummary struct {
 	GraceHours   int         `json:"grace_hours"`
 }
 
-func summarizeZT(z ztRemote, devs []ztDevice, adminKnown bool) ztSummary {
-	s := ztSummary{RootHere: adminKeyAvailable(), CanRenew: !delegateKeyEncrypted,
+func summarizeZT(at ztAt, z ztRemote, devs []ztDevice, adminKnown bool) ztSummary {
+	s := ztSummary{Blocks: z.Active, EnforceAfter: z.EnforceFrom, RootHere: adminKeyAvailable(), CanRenew: !delegateKeyEncrypted,
 		GraceHours: int(ztUpgradeGrace / time.Hour), Waiting: []string{}, Problems: []ztProblem{}, Unconfirmed: []string{}}
 	switch {
-	case !adminKnown && !z.LocalRequired:
+	case !adminKnown:
 		s.State = "nokey"
-	case z.Mode != nil && z.Mode.Enabled && z.WarnOnly:
+	case !z.ready():
+		s.State = "setup"
+	case z.WarnOnly:
 		s.State = "trial"
-	case z.Mode != nil && z.Mode.Enabled:
-		s.State = "on"
-	case z.LocalRequired && z.Mode == nil:
-		s.State = "unfinished"
 	default:
-		s.State = "off"
+		s.State = "on"
 	}
-	if z.Mode != nil {
-		s.EnforceAfter = z.Mode.EnforceAfter
+	if s.EnforceAfter == 0 && z.ready() {
+		s.EnforceAfter = z.Mode.EnforceAfter // an older client does not say
 	}
 	valid, names, holds := map[string]bool{}, map[string]string{}, map[string]bool{}
 	for _, c := range z.Certs {
@@ -544,7 +610,7 @@ func summarizeZT(z ztRemote, devs []ztDevice, adminKnown bool) ztSummary {
 	for _, k := range z.ModeHolders {
 		holds[k] = true
 	}
-	jobs := ztWaiting(z, devs)
+	jobs := ztWaiting(at, z, devs)
 	waiting := map[string]bool{}
 	for _, j := range jobs {
 		waiting[j.dev.PubKey] = true
@@ -582,7 +648,7 @@ func summarizeZT(z ztRemote, devs []ztDevice, adminKnown bool) ztSummary {
 		}
 	}
 	if d, ok := loadDelegateRecord(); ok && !d.Encrypted {
-		s.RenewsItself = delegateCertified()
+		s.RenewsItself = delegateCertifiedOn(at)
 	}
 	return s
 }

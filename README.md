@@ -3,7 +3,7 @@
 **Website: [https://www.apgoverlay.com](https://www.apgoverlay.com)**
 **i2p Website: [http://apgoverlay.i2p](http://apgoverlay.i2p)**
 
-**APGO is a quantum-resistant zero-trust network overlay.** It is self-organizing, peer-to-peer and end-to-end encrypted, and written in Go. Knowing the network key is not enough to get in: on a new network each device needs a certificate signed by your admin key before any other device accepts its traffic ([zero trust](docs/zero-trust.md)). Nodes discover each other through public BitTorrent trackers (and LAN broadcast), punch through NAT with STUN-assisted UDP hole punching, and establish end-to-end encrypted tunnels using the Noise XX protocol. Each node exposes a Linux TUN interface (ovl0), so any IP traffic—SSH, HTTP, ping, anything—flows over the overlay as if the machines shared a private LAN.
+**APGO is a quantum-resistant zero-trust network overlay.** It is self-organizing, peer-to-peer and end-to-end encrypted, and written in Go. Knowing the network key is not enough to get in: each device needs a certificate signed by your admin key before any other device accepts its traffic ([zero trust](docs/zero-trust.md)). Nodes discover each other through public BitTorrent trackers (and LAN broadcast), punch through NAT with STUN-assisted UDP hole punching, and establish end-to-end encrypted tunnels using the Noise XX protocol. Each node exposes a Linux TUN interface (ovl0), so any IP traffic—SSH, HTTP, ping, anything—flows over the overlay as if the machines shared a private LAN.
 
 **No central server. No VPN provider. No port forwarding. No static IP.** Just two or more machines, anywhere on the internet, that find each other and talk privately. The transport is dual-stack and NAT-adaptive: it connects directly over IPv6 where available, auto-opens a router port via NAT-PMP/PCP on IPv4, and falls back to STUN hole punching and peer relay — so it self-heals across home routers, phone hotspots, and CGNAT.
 
@@ -190,13 +190,49 @@ Every device picks the best path to each other one by itself, in this order:
   for every destination.
 - **A relay.** If nothing else works, another device of your network passes the
   packets on. It cannot read them.
+- **A public relay**, if you allow it: a [stranger's device](#public-nodes) does the
+  same, for when none of yours can be reached from both sides.
 
 `apgo peers` shows which one is in use. The only case that cannot fix itself is when
 *every* device is behind a NAT without IPv6 and no router opens a port. Then forward
-UDP port 6969 to one device, and the others connect through it.
+UDP port 6969 to one device, and the others connect through it, or allow public relays.
 
 Between two NATs that both use random ports, `NAT_SPRAY=1` tries many ports at once.
 It is off by default, because the relay already carries such pairs.
+
+### Public nodes
+
+Anyone who runs APGO can help other people's networks, and use such help. A public node
+does not become part of the network it helps, and the other way round.
+
+**A public relay** passes on encrypted packets between two devices of one network that
+cannot reach each other. It has no key and can read nothing. It sees the internet addresses
+of both, and how much they send. Certificates work through it as on any other path, so it
+lets nobody into a network.
+
+- Use them: `apgo set all use_public_relays=on`, or `apgo discovery use_public_relays=on`
+  for one device. App and dashboard: *Use public relays when a direct path fails*.
+- Be one: `apgo discovery public_relay=on up=20mbit down=20mbit quota=200GB`, or *Be a
+  public relay*. It needs a device that strangers can reach: a server, or UDP port 6969
+  forwarded to it.
+
+**A public exit node** sends the internet traffic of any APGO user out through its own
+connection, for people who have no exit node of their own.
+
+- Use them: *Use public exit nodes* next to Full VPN, or `USE_PUBLIC_EXITS=1`. Your own
+  exit nodes come first. `apgo vpn on public` uses only public ones. Whoever runs one can
+  see which sites you visit, like any VPN provider.
+- Be one: `apgo discovery dht=on public_relay=on up=20mbit`, then
+  `apgo public-exit on up=20mbit quota=200GB`, or *Public exit node* in the settings. It
+  starts once an admin of its own network allows it: `apgo set DEVICE public_exit=on`.
+  Phones cannot be one.
+- Strangers reach public internet addresses only: never the device, its local network or
+  your APGO network. Outgoing mail (port 25) is blocked. Number of users, connections and
+  bandwidth are [limited](docs/cli.md#exit-nodes-and-relays). **What they do appears to come
+  from your internet address**, so turn it on only where you may share the connection.
+
+Public nodes are found through trackers, the DHT and rendezvous servers, whichever a device
+uses. A rendezvous server knows only the public nodes that use that server too.
 
 ## Networks that block BitTorrent
 
@@ -210,6 +246,14 @@ apgo set all rendezvous=https://rv.example.com rendezvous_auth=
 
 This gives the server to every device, and asks for its sign-in. In the app and on the dashboard it is *Discovery for every node*. A device that cannot find the network yet gets it with the join code, or with `apgo rendezvous https://rv.example.com`.
 
+**Without public trackers.** Once every device has the server, trackers are no longer needed:
+
+```bash
+apgo set all trackers_on=off
+```
+
+Or for one device: `apgo discovery trackers=off`. In the apps and on the dashboard it is a switch under *Discovery*. `apgo discovery` shows whether the server answers. If it would be the only way left to find your devices, the change is made only when it does.
+
 **A device with a fixed address.** Without a server, name a device that can be reached from the internet in the configuration file of the blocked one:
 
 ```yaml
@@ -220,15 +264,13 @@ Once connected to it, the device learns about all others.
 
 ## Send your internet traffic through another device
 
-By default APGO only carries traffic *between* your devices. It can also be a full VPN: all your internet traffic then leaves from one of them, for example from home while you are on a hotel Wi-Fi. That device is an **exit node**. There are two kinds:
-
-- an **internal exit node** serves only the devices of its own network;
-- a **public exit node** serves any APGO user, for public internet addresses only ([more](#public-exit-nodes)).
+By default APGO only carries traffic *between* your devices. It can also be a full VPN: all your internet traffic then leaves from one of them, for example from home while you are on a hotel Wi-Fi. That device is an **exit node** (the settings call it *internal exit node*). It serves only the devices of its own network.
 
 **Make a device an exit node.**
 
 - App: Settings → *Internal exit node*. Dashboard: the settings of that device.
-- Command line: `apgo exit-node on` on that device. On a zero-trust network an admin allows it as well: `apgo set DEVICE exit_node=on`.
+- Command line: `apgo exit-node on` on that device.
+- An admin has to allow it too: `apgo set DEVICE exit_node=on`, or the settings of that device on the dashboard of a device that manages the network.
 - On a server, set `EXIT_NODE=1` in `.env`, so that it is still one after a restart.
 
 Linux, macOS and Windows set up the forwarding themselves. [OpenWrt](openwrt/README.md#internal-exit-node) and [pfSense](pfsense/README.md#internal-exit-node-full-vpn-outproxy-for-your-network) need a firewall rule. Phones can use an exit node, but not be one. A laptop is one only while it is awake.
@@ -249,44 +291,6 @@ Without a choice, APGO measures all of them, takes the fastest, checks again eve
 
 An exit node sees your internet traffic like any VPN provider would, so choose one you trust. It carries IPv4. While Full VPN is on, a Mac or a phone holds IPv6 back. Windows still sends it out directly: turn IPv6 off there if that matters to you.
 
-### Public exit nodes
-
-A computer or server that is already a **public relay** (DHT on, public relay on)
-can also offer itself as a **public exit node**: any APGO user whose own network has
-no internal exit online can send internet traffic out through it. Phones can use
-public exits but cannot be one. A zero-trust network, which every new one is, does
-not allow it: use a network of its own for such a server, without zero trust.
-
-- **Turn it on.** App: Settings → *Public exit node*. Dashboard: the settings of a
-  device, or Settings → *Exit node* for the server itself. Command line:
-  `apgo discovery dht=on public_relay=on up=20mbit down=20mbit`, then
-  `apgo public-exit on up=20mbit down=20mbit quota=200GB`. It has its own limits,
-  separate from the relay's and the internal exit's, and one for each user
-  ([all of them](docs/cli.md#exit-nodes-and-relays)).
-- **Use one.** Turn on *Use public exit nodes* next to Full VPN, or set
-  `USE_PUBLIC_EXITS=1`. Your own network's exit nodes still come first; a public one
-  is used only when none of them is online for a few seconds. `apgo vpn on public`
-  uses only public ones.
-- **What users can reach.** Public internet addresses only. The exit refuses
-  (in its own packet filter, and again in the kernel firewall) anything aimed at
-  itself, its LAN, the overlay, private/reserved/multicast ranges, and IPv6;
-  only TCP, UDP and ICMP echo are carried, outgoing SMTP (port 25) is refused
-  (`public_exit_block_ports`), and every user's source address is rewritten to a
-  pool address (198.18.0.0/15, or 100.127.0.0/16 if that is in use) so nobody
-  can spoof another user or the host.
-- **How it is protected.** Each user gets a fresh Noise XX session with an
-  ML-KEM-768 hybrid key, replay protection, and its own identity key that is not
-  the node key (the exit never learns which network a user belongs to, and users
-  never touch the exit's own overlay). Handshakes are rate-limited and padded
-  against amplification; users, flows, new flows per second and bandwidth are all
-  capped; idle sessions end after 3 minutes and every session after 6 hours.
-  The service stops by itself if the DHT or the public relay is turned off.
-- **Think before enabling it.** Everything public users do online appears to
-  come from **your IP address**. Only enable it on a connection you are allowed
-  to share. A user of a public exit should likewise assume the exit's operator
-  can see which sites they visit (the traffic itself is still end-to-end TLS
-  wherever the site uses it).
-
 ## Managing the network
 
 ### The dashboard
@@ -305,7 +309,7 @@ It shows connected devices, exit nodes and the log, and changes everything the c
 
 The admin key signs each of these actions, and every device checks the signature, so no single device can forge one. It is an ML-DSA-65 key, which quantum computers cannot break, and it is stored encrypted with your password (PBKDF2 and AES-256-GCM). It is unlocked in memory for the moment it signs.
 
-**Back it up.** On a new network it exists only on the device that made the network. Copy `~/.apgo` from a Mac or PC, or the key folder from a server:
+**Back it up.** It exists only on the device that made the network. Copy `~/.apgo` from a Mac or PC, or the key folder from a server:
 
 ```bash
 sudo podman cp overlay-admin:/adminkey apgo-backup      # or: docker
@@ -315,16 +319,11 @@ To manage the network from a second device or a phone, make it an *admin device*
 
 ### Who gets in
 
-**A new network is [zero trust](docs/zero-trust.md) from its first packet.** A device gets in only with a certificate, which you sign by approving it. Knowing the network key is not enough. You can also say [who may reach what](docs/zero-trust.md#access-rules).
+**APGO is always [zero trust](docs/zero-trust.md)**, and nothing switches that off. A device gets in only with a certificate, which you sign by approving it. Knowing the network key is not enough. You can also say [who may reach what](docs/zero-trust.md#access-rules).
 
-**An older network** is moved over with **Upgrade this network** on the *Zero trust* page, or `apgo zt upgrade`. This certifies the devices you have, and [blocks nothing during a trial period](docs/zero-trust.md#upgrading-an-existing-network).
+**A network from before that** has 14 days to move after a device is updated, so that the update cuts nothing off. Open the *Zero trust* page and click **Sign the certificates**, or run `apgo zt upgrade`: this certifies the devices you have. After that time each device blocks the ones without a certificate, [whether you did or not](docs/zero-trust.md#an-older-network).
 
-**Without zero trust** it works like this:
-
-- Every device that knows the network key gets in until you approve the first one. From then on, a device that is not approved is connected but reaches nothing. `ADMISSION_ENFORCE=1` blocks from the start.
-- The encrypted admin key is copied to every approved device, so you can manage the network from any of them with the password. Use a long one: whoever can read a device's disk could try to guess it.
-
-**Locking out** works the same on both. `apgo revoke` ends the device's connections, and every other device refuses it from then on, also through relays. If it could still know the network key, change that too: `apgo rotate-key` gives all other devices a new one.
+**Locking out:** `apgo revoke` ends the device's connections, and every other device refuses it from then on, also through relays. If it could still know the network key, change that too: `apgo rotate-key` gives all other devices a new one.
 
 ### Which admin key a device trusts
 
@@ -352,7 +351,7 @@ Most of this is already in place on a new network. What is left is up to you.
 
 **1. Protect the admin key and its password.** They decide who is on the network. Use a long password, and [back the key up](#two-passwords): neither can be recovered.
 
-**2. Treat a join code like a password.** It contains the network key. On a zero-trust network it lets nobody in on its own, but it does let its holder find your devices. Send it over a channel you trust, and compare the *device code* before you approve a device.
+**2. Treat a join code like a password.** It contains the network key. It lets nobody in on its own, but it does let its holder find your devices. Send it over a channel you trust, and compare the *device code* before you approve a device.
 
 **3. Give the network a name that nobody else uses**, such as `blue-heron-42`. Devices find each other under a hash of the name. If someone else picked the same one, your devices and theirs keep finding each other, and see each other's public addresses. Neither can join the other.
 
@@ -375,10 +374,10 @@ sudo iptables -A INPUT -i ovl0 -j DROP
 
 **What others can still see:**
 
-- Trackers and STUN servers learn your public IP address, and trackers the hash of the network's name. They never see traffic. To avoid public trackers, run [your own discovery server](#networks-that-block-bittorrent) and switch trackers off (`apgo set all trackers_on=off`). `tracker_mode: passive` keeps the trackers and does not list this device on them.
+- Trackers and STUN servers learn your public IP address, and trackers the hash of the network's name. They never see traffic. To avoid public trackers, run [your own discovery server](#networks-that-block-bittorrent) and switch trackers off (`apgo set all trackers_on=off`). Your devices then send them nothing for this network. `tracker_mode: passive` keeps the trackers and does not list this device on them.
 - On your local network, a device announces itself with a short unencrypted message (the hash of the network's name, and its port). It contains no secret, but shows that APGO is running there.
 - Each session has its own keys, so a key stolen later does not open recorded traffic.
-- On a network *without* zero trust, whoever has the network key can join until you approve the first device. [Move it over](docs/zero-trust.md#upgrading-an-existing-network) if you have one.
+- Whoever has the network key can see which of your devices are online, but not their names or addresses on the network, and can reach none of them.
 
 ## Copying
 

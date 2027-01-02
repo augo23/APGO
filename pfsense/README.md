@@ -60,14 +60,15 @@ manage the network run on the device with the dashboard.
 Set `exit_node: true` in `client.yaml`, and add the NAT rule once in the web
 interface, because pfSense manages its firewall itself: Firewall → NAT → Outbound →
 Hybrid mode, and a rule that translates source = your `overlay_cidr` (for example
-`10.22.55.0/24`) to the WAN address. On a zero-trust network an admin allows it too:
+`10.22.55.0/24`) to the WAN address. An admin has to allow it too:
 `apgo set pfsense-router exit_node=on`. Then `apgo vpn on pfsense-router` on another
 device, or *Full VPN* in its app, uses it.
 
 ## Public exit node
 
-A public exit shares your WAN with **any APGO user** (public internet only). It is not
-possible on a zero-trust network.
+A public exit shares your WAN with **any APGO user** (public internet only). It starts once
+an admin of your network allows it: `apgo set pfsense-router public_exit=on`.
+
 pfSense manages pf itself, so the client cannot install the rules; add them
 once, then set `public_exit_manual_nat: true` (plus `dht: true`,
 `public_relay: true`, `public_exit: true`). The client refuses to start the

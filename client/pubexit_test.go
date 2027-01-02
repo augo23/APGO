@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -530,4 +531,68 @@ func TestInternalExitPreferredOverPublic(t *testing.T) {
 	if r.cli.wanted(now.Add(time.Hour), true, false) {
 		t.Fatal("public exit used although not allowed")
 	}
+}
+
+// Under zero trust the network's admin decides whether a device serves
+// strangers. Until then it waits; it starts by itself once it may, and stops as
+// soon as it may not any more.
+func TestPublicExitNeedsTheAdmin(t *testing.T) {
+	exitTestSetup(t)
+	e := newZTTestEnv(t)
+	e.enable()
+	oldDHT, oldRelay, oldSrv := gDHT, gPublicRelay, gPubExit
+	t.Cleanup(func() { gDHT, gPublicRelay, gPubExit = oldDHT, oldRelay, oldSrv })
+	gDHT, gPublicRelay = &dhtState{}, &publicRelay{}
+	gDHT.enabled.Store(true)
+	gPublicRelay.enabled.Store(true)
+	static, _ := pxNewStatic()
+	_, pool, _ := net.ParseCIDR("198.18.0.0/16")
+	s := &pxServer{limits: newBandwidthLimiter(0, 0, 0, 30, ""), static: static, pool: pool, natReady: true,
+		sessions: map[uint32]*pxSrvSession{}, pending: map[uint32]*pxPending{}, perSource: map[string]int{}}
+	gPubExit = s
+	self := selfPubB64()
+	check := func(running bool, waiting, when string) {
+		t.Helper()
+		if st := publicExitStatus(); st.Enabled != running || !strings.Contains(st.Waiting, waiting) || (waiting == "") != (st.Waiting == "") {
+			t.Fatalf("%s: running=%v waiting=%q, want %v and %q", when, st.Enabled, st.Waiting, running, waiting)
+		}
+	}
+	allow := func(on bool) { nodeConfigs[self] = SignedNodeConfig{PubKey: self, PublicExit: &on} }
+
+	if err := s.SetEnabled(true); err != nil {
+		t.Fatalf("waiting for the admin is not an error: %v", err)
+	}
+	check(false, "approve", "switched on by a device without a certificate")
+	allow(true)
+	s.sweep(time.Now())
+	check(false, "approve", "allowed, but no certificate")
+
+	delete(nodeConfigs, self)
+	cert := certFor(gKP.pub, "10.99.0.7", nil, true)
+	cert.Sig = e.rootSign(canonicalDeviceCert(cert))
+	if err := e.submit(ztKindCert, cert); err != nil {
+		t.Fatal(err)
+	}
+	s.sweep(time.Now())
+	check(false, "allow", "approved, even as an internal exit, but not as a public one")
+
+	allow(true)
+	s.sweep(time.Now())
+	check(true, "", "allowed")
+
+	s.sessions[7] = &pxSrvSession{ch: &pxChannel{sid: 7}, created: time.Now()}
+	s.sessions[7].lastSeen.Store(time.Now().UnixNano())
+	allow(false)
+	s.sweep(time.Now())
+	check(false, "allow", "permission withdrawn")
+	if len(s.sessions) != 0 {
+		t.Fatal("strangers still connected after the permission was withdrawn")
+	}
+	allow(true)
+	s.sweep(time.Now())
+	check(true, "", "allowed again")
+
+	_ = s.SetEnabled(false)
+	s.sweep(time.Now())
+	check(false, "", "switched off on the device")
 }

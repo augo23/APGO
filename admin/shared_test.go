@@ -18,6 +18,12 @@ func TestSharedFilesIdentical(t *testing.T) {
 		{"cli.go", "../desktop/cli.go"},
 		{"clipanel.go", "../desktop/clipanel.go"},
 		{"approvalbind.go", "../desktop/approvalbind.go"},
+		{"ztnets.go", "../desktop/ztnets.go"},
+		{"ztnets_test.go", "../desktop/ztnets_test.go"},
+		{"ztsign.go", "../desktop/ztsign.go"},
+		{"ztupgrade.go", "../desktop/ztupgrade.go"},
+		{"ztdefault.go", "../desktop/ztdefault.go"},
+		{"securestart.go", "../desktop/securestart.go"},
 		{"approvalbind_test.go", "../desktop/approvalbind_test.go"},
 	} {
 		a, err := os.ReadFile(pair[0])

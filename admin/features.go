@@ -52,45 +52,31 @@ func handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "No admin key exists yet. Create one on the Admin key page.", http.StatusBadRequest)
 		return
 	}
-	other := otherNetwork(req.Net)
-	if req.Password == "" && passwordNeeded(other) {
-		http.Error(w, "admin password required", http.StatusUnauthorized)
-		return
-	}
-	// Bound to the network it is for (approvalbind.go).
-	sock, sockErr := netSocketByID(req.Net)
-	if sockErr != nil {
-		http.Error(w, sockErr.Error(), http.StatusBadRequest)
-		return
-	}
-	netTag := networkTagOn(sock)
-	rec, err := signApprovalBound(req.Password, req.PubKey, req.Action, netTag, other)
-	if err == errWrongPassword {
-		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
-		return
-	}
+	at, err := ztAtID(req.Net)
 	if err != nil {
-		http.Error(w, "signing failed: "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Password == "" && passwordNeededOn(at, false) {
+		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
 	if akf, ok := currentAdminKeyFile(); ok {
 		distributeSealedKey(akf)
 	}
-	recBytes, _ := json.Marshal(rec)
-	code, resp, err := ctlPostOn(sock, "/api/approve-signed", recBytes)
-	// The key is unlocked now: migrate this network's older, unbound
-	// approvals so they can no longer be replayed elsewhere.
-	inBackground(func() { resignUnboundApprovals(req.Password, sock, netTag, other) })
-	if err == nil && code == http.StatusOK && req.Action == "approve" && other {
-		approveOnOther(req.Password, sock, "")
+	msg, err := ztApprove(at, req.Password, req.PubKey, req.Action, false)
+	if err == errWrongPassword {
+		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
+		return
 	}
-	if err == nil && code == http.StatusOK && req.Action == "approve" && !other {
-		if msg := ztCertifyApproved(req.Password, req.PubKey); msg != "" {
-			log.Printf("[zt] device %s: %s", req.PubKey, msg)
-			resp, _ = json.Marshal(map[string]any{"ok": true, "message": msg})
-		}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
 	}
-	proxyJSON(w, code, resp, err)
+	if msg != "" {
+		log.Printf("[zt] device %s: %s", req.PubKey, msg)
+	}
+	ztJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
 }
 
 // --- network rotation (name + PSK) ---------------------------------------
@@ -406,8 +392,9 @@ func networkPage(current string, pq, ipv6 bool) string {
     <input id="rvOn" type="checkbox" style="width:auto" onchange="localGate()"> Use rendezvous servers
   </label>
   <p id="rvNote" class="sub" style="margin:4px 0 8px 24px"></p>
+  <p id="rvHealth" class="sub" style="margin:4px 0 8px 24px;white-space:pre-line" aria-live="polite"></p>
   <label>Server URLs</label>
-  <textarea id="rvServers" rows="3" spellcheck="false" placeholder="https://rv.example.com" oninput="localGate()"></textarea>
+  <textarea id="rvServers" rows="2" spellcheck="false" style="width:100%;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:11px 12px;font-family:ui-monospace,Menlo,monospace;font-size:13px;outline:none" placeholder="https://rv.example.com" oninput="localGate()"></textarea>
   <label for="rvKind">Sign in with</label>
   <select id="rvKind" onchange="rvShowKind()">
     <option value="basic">Username and password</option>
@@ -435,7 +422,8 @@ func networkPage(current string, pq, ipv6 bool) string {
     <input id="dcUseRelays" type="checkbox" style="width:auto"> Use public relays when a direct path fails
   </label>
   <p class="sub" style="margin:4px 0 14px 24px">Last-resort reachability: two nodes that cannot
-  punch through their NATs meet through a volunteer relay found in the DHT. The relay forwards
+  punch through their NATs meet through a volunteer relay, which can belong to any network. It is
+  found through the DHT, trackers or your rendezvous server, whichever are on. The relay forwards
   ciphertext only &mdash; it holds no key and can read nothing.</p>
 
   <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0">
@@ -443,7 +431,9 @@ func networkPage(current string, pq, ipv6 bool) string {
   </label>
   <p class="sub" style="margin:4px 0 8px 24px">Offers this node as one of those relays, to anyone
   &mdash; not only your own network. It spends your bandwidth on strangers' encrypted traffic, so
-  at least one limit below is required, and the DHT must be on or nobody can find it.</p>
+  at least one limit below is required. Others find it through the DHT, trackers and rendezvous
+  servers, whichever are on here; with only a rendezvous server, just the networks that use the
+  same one.</p>
   <div id="dcLimits" style="display:none;margin-left:24px">
     <label for="dcUp">Upload limit <span class="lc">&mdash; e.g. 5mbit, blank = none</span></label>
     <input id="dcUp" type="text" spellcheck="false" autocapitalize="off" placeholder="5mbit">
@@ -526,10 +516,9 @@ func networkPage(current string, pq, ipv6 bool) string {
   <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
 
   <h1>Zero trust</h1>
-  <p class="sub">Admit devices by short-lived admin-signed certificates instead of trusting every
-  holder of the pre-shared key: turn it on for the network, issue and revoke device certificates,
-  and set access rules.</p>
-  <p class="sub"><a href="/zero-trust">Zero trust settings →</a></p>
+  <p class="sub">A device gets in only with a certificate, which it gets when you approve it. See which
+  devices have one, renew them, let other devices manage the network, and set access rules.</p>
+  <p class="sub"><a href="/zero-trust">Certificates and access rules →</a></p>
 
   <hr style="border:0;border-top:1px solid var(--line);margin:26px 0">
 
@@ -679,13 +668,19 @@ function localGate(){
   dht.disabled = dht.checked && n===1;
   rv.disabled = rv.checked && url && n===1;
   const as = rvState.admin_set || {};
-  const by = ' — set by an admin-signed setting, which wins over this switch (change it under Discovery for every node, or in this node\'s sheet on the dashboard).';
+  const by = ' set by an admin-signed setting, which wins over the one here (change it under Discovery for every node, or in this node\'s sheet on the dashboard).';
   document.getElementById('dcTrackersNote').textContent =
     (tr.checked && n===1) ? 'Trackers are the only way this node can currently find peers — turn on the DHT or a rendezvous server first.'
-    : 'The default way to find peers. Switch it off to stop publishing this node\'s address to public trackers once the DHT or a rendezvous server is doing the job — the tracker list is kept either way.' + (as.trackers_on ? by : '');
+    : ((rv.checked && url && rvState.rendezvous_working)
+        ? 'Your rendezvous server answers, so trackers can be switched off once all your devices use that server. This node\'s address is then no longer published on public trackers; the tracker list is kept.'
+        : 'The default way to find peers. Switch it off to stop publishing this node\'s address to public trackers once the DHT or a rendezvous server is doing the job — the tracker list is kept either way.') + (as.trackers_on ? ' This switch is'+by : '');
   document.getElementById('rvNote').textContent =
     (rv.checked && url && n===1) ? 'The rendezvous server is the only way this node can currently find peers — turn on trackers or the DHT first.'
     : (rvState.forced ? 'Note: '+rvState.forced+'.' : (as.rendezvous_on ? 'Switched'+by : ''));
+  // How each server behaved when this node last asked it.
+  document.getElementById('rvHealth').textContent = (rv.checked ? (rvState.rendezvous_health||[]) : []).map(h =>
+    h.server + ': ' + (h.state==='ok' ? 'connected, answered '+(h.seconds_ago<90 ? 'just now' : Math.round(h.seconds_ago/60)+' minutes ago')
+      : h.state==='error' ? 'NOT working: '+h.problem : 'not asked yet')).join('\n');
 }
 function rvShowKind(){
   const tok = document.getElementById('rvKind').value === 'token';
@@ -880,9 +875,9 @@ async function saveDiscovery(){
     const r=await fetch('/api/discovery',{method:'POST',
       headers:{'Content-Type':'application/json','X-Requested-With':'overlay-admin'}, body});
     const t=await r.text();
-    // The client refuses two combinations on purpose — a public relay with no
-    // limit, and one with the DHT off — and its message names the fix, so show
-    // it rather than a generic failure.
+    // The client refuses two things on purpose — a public relay with no limit,
+    // and relying on a rendezvous server that doesn't answer — and its message
+    // names the fix, so show it rather than a generic failure.
     msg.textContent = r.ok ? 'Saved — restart this node to apply the transport changes.' : ('Failed: '+t.trim());
     msg.style.color = r.ok ? '#38c172' : '#e6b400';
     if(r.ok) loadDiscovery();
@@ -917,7 +912,7 @@ async function loadPublicExit(){
     if(!r.ok) return;
     const d=await r.json();
     const live=d.public_exit_live||{};
-    const on=!!d.public_exit || !!live.enabled;
+    const on=!!d.public_exit || !!live.enabled || !!live.waiting;
     pxWas = on || !!d.public_exit_up_bps || !!d.public_exit_down_bps || !!d.public_exit_quota_bytes || !!d.public_exit_max_clients;
     document.getElementById('pxOn').checked=on;
     document.getElementById('pxUp').value=pxMbps(d.public_exit_up_bps);
@@ -926,6 +921,7 @@ async function loadPublicExit(){
     document.getElementById('pxMax').value=d.public_exit_max_clients>0?d.public_exit_max_clients:'';
     const lv=document.getElementById('pxLive');
     lv.textContent = live.error ? ('Not running: '+live.error)
+      : live.waiting ? ('Waiting: '+live.waiting+(d.public_exit?'.':'. Save to allow it.'))
       : (live.enabled && live.prerequisite) ? ('Paused: '+live.prerequisite)
       : live.enabled ? ('Running — '+(live.clients||0)+' user(s) connected right now.') : '';
     pxSync();
@@ -1219,20 +1215,9 @@ func handleAPINodeConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Refuse an unlimited public relay at the point of signing, not only on the
-	// target. Catching it here means the admin gets a sentence explaining the
-	// problem while the form is still open, rather than a record that every
-	// node silently declines to apply.
-	// A blank budget is allowed: the target applies an automatic one (80% of
-	// its own estimated capacity). Only the DHT dependency is still a hard
-	// requirement, because a relay nobody can discover is simply broken.
-	if c.PublicRelay != nil && *c.PublicRelay {
-		if c.DHT != nil && !*c.DHT {
-			http.Error(w, "the public relay advertises itself through the DHT — enable the DHT too, "+
-				"or nobody can find this relay", http.StatusBadRequest)
-			return
-		}
-	}
+	// A public relay with a blank budget is allowed: the target applies an
+	// automatic one (80% of its own estimated capacity). It needs no particular
+	// discovery method: it is listed wherever the node itself looks.
 
 	rec, err := signNodeConfig(req.Password, c)
 	if err == errWrongPassword {

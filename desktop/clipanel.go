@@ -69,6 +69,10 @@ var errCLINoKey = errors.New("this device does not manage the network: it holds 
 // sign makes a dashboard request that signs something. The password is asked for
 // once, and again if it was wrong.
 func (c *cliRun) sign(path string, body map[string]any, rootOnly bool) (cliObj, error) {
+	at, err := ztAtID(c.net)
+	if err != nil {
+		return nil, err
+	}
 	if !canSignAdmin() {
 		return nil, errCLINoKey
 	}
@@ -76,9 +80,9 @@ func (c *cliRun) sign(path string, body map[string]any, rootOnly bool) (cliObj, 
 		return nil, errors.New("this needs the main admin key: use the device the network was created on")
 	}
 	for try := 1; ; try++ {
-		if c.password == "" && passwordNeeded(rootOnly) {
+		if c.password == "" && passwordNeededOn(at, rootOnly) {
 			what := "Network admin password"
-			if !rootOnly && delegateCertified() {
+			if !rootOnly && delegateCertifiedOn(at) {
 				what = "Password of this admin device"
 			}
 			pw, err := c.secret(what)
@@ -135,8 +139,7 @@ func cliPanelCommands() []cliCommand {
 Take a name nobody else is likely to use, such as blue-heron-42: devices find
 each other under a hash of it.
 Asks for a network admin password: whoever has it decides who is on the network.
-It cannot be recovered. The network is zero trust from the start, so every other
-device waits until you approve it.
+It cannot be recovered. Every other device waits until you approve it.
   --name NAME              how this device is called on the network
   --cidr 10.22.55.0/24     the addresses to use`, cliCreate},
 
@@ -162,14 +165,19 @@ For when the key got into the wrong hands. Devices that are connected now move
 over by themselves. One that is off keeps the old key and has to join again.
   --name NAME    also change the name of the network`, cliRotate},
 
-		{"Trust", "zt", "[COMMAND]", "zero trust: who gets in, and what they may reach", "json yes hours= days= name=", `
+		{"Trust", "zt", "[COMMAND]", "zero trust: who gets in, and what they may reach", "json yes hours= days= name= net=", `
+Only devices with a certificate get in, on every network; approving a device
+gives it one. A network from before that stays open for two weeks after the
+update, so that you can give its devices theirs.
   apgo zt                       state, certificates, what needs attention
-  apgo zt upgrade [--hours 24]  switch it on; nothing is blocked until then
-  apgo zt certify               certify approved devices that have no certificate
+  apgo zt upgrade [--hours 24]  give an older network its certificates; until then
+                                nothing is blocked
+  apgo zt extend [--hours 72]   more time, while nothing is blocked yet
   apgo zt enforce               start blocking now
-  apgo zt extend [--hours 72]   start blocking later, or stop for that long
+  apgo zt certify               certify approved devices that have no certificate
   apgo zt renew                 renew the certificates
   apgo zt auto-renew            let this server renew them by itself
+  apgo zt lifetime DAYS         how long new certificates last
   apgo zt tag DEVICE [TAG...]   the tags of a device, for the access rules
   apgo zt rules                 show the access rules
   apgo zt rules FILE            publish them (- reads standard input), one a line:
@@ -178,8 +186,8 @@ over by themselves. One that is off keeps the old key and has to join again.
   apgo zt make-admin            make this device one of them
   apgo zt add-admin KEY --name NAME [--days 365]
   apgo zt remove-admin NAME
-  apgo zt off                   switch it off`, cliZT},
-		{"Trust", "key", "[create|password|adopt]", "the network admin key", "yes no-zero-trust", `
+  --net NAME    on one of your guest networks`, cliZT},
+		{"Trust", "key", "[create|password|adopt]", "the network admin key", "yes", `
   apgo key             its fingerprint, and whether this device holds it
   apgo key create      make one for a network that has none
   apgo key password    change the network admin password
@@ -220,7 +228,7 @@ func cliCreate(c *cliRun, args []string) error {
 		return err
 	}
 	for end := time.Now().Add(time.Minute); ; time.Sleep(cliPoll) {
-		if z, err := fetchZT(); err == nil && z.Mode != nil {
+		if z, err := fetchZT(ztMain()); err == nil && z.ready() {
 			break
 		}
 		if time.Now().After(end) {
@@ -255,7 +263,7 @@ func cliJoinCode(c *cliRun, args []string) error {
 		return err
 	}
 	if jp.AdminKeyFP == "" {
-		fmt.Fprintln(c.err, "Note: this network has no admin key, so whoever has this code gets in. Make one first: apgo key create")
+		fmt.Fprintln(c.err, "Note: this network has no admin yet, so nobody can let the new device in. Make one first: apgo key create")
 	}
 	if !c.on("qr") {
 		c.sayf("%s", encodeJoinCode(payload))
@@ -350,7 +358,7 @@ func cliApprove(c *cliRun, args []string) error {
 func (c *cliRun) each(l []cliDevice, path, action, done string) error {
 	for _, d := range l {
 		body := map[string]any{"pubkey": d.PubKey, "action": action, "net": c.net, "remote": d.Remote}
-		o, err := c.sign(path, body, c.net != "")
+		o, err := c.sign(path, body, false)
 		if err != nil {
 			return fmt.Errorf("%s: %w", d.label(), err)
 		}
@@ -669,10 +677,14 @@ func (c *cliRun) share(args []string, action, done string) error {
 		}
 		name = n.NetworkName
 	}
-	if _, err := c.sign("/api/share", map[string]any{"pubkey": d.PubKey, "network_name": name, "action": action, "exit_node": c.on("exit-node")}, true); err != nil {
+	o, err := c.sign("/api/share", map[string]any{"pubkey": d.PubKey, "network_name": name, "action": action, "exit_node": c.on("exit-node")}, true)
+	if err != nil {
 		return err
 	}
 	c.sayf(done, d.label(), cliSafe(name))
+	if m := o.str("message"); m != "" {
+		c.sayf("  %s", cliSafe(m))
+	}
 	return nil
 }
 
@@ -788,11 +800,7 @@ func cliKey(c *cliRun, args []string) error {
 			return err
 		}
 		c.sayf("Admin key created. Its fingerprint is\n  %s", adminKeyFingerprintB64(pub))
-		if c.on("no-zero-trust") {
-			c.sayf("Zero trust is off, as you chose. To switch it on later: apgo zt upgrade")
-			return nil
-		}
-		c.sayf("%s", newNetworkZTMessage(pw))
+		c.sayf("%s", newAdminMessage(pw))
 		return nil
 	case "password":
 		if !adminKeyAvailable() {
@@ -872,15 +880,16 @@ func cliZT(c *cliRun, args []string) error {
 	if _, err := c.ready(); err != nil {
 		return err
 	}
+	page := "/api/zt-admin?net=" + c.net
 	if c.on("json") && len(args) == 0 {
 		var v json.RawMessage
-		if err := c.panelGet("/api/zt-admin", &v); err != nil {
+		if err := c.panelGet(page, &v); err != nil {
 			return err
 		}
 		return c.printJSON(v)
 	}
 	var s cliZTState
-	if err := c.panelGet("/api/zt-admin", &s); err != nil {
+	if err := c.panelGet(page, &s); err != nil {
 		return err
 	}
 	if len(args) == 0 {
@@ -896,6 +905,7 @@ func cliZT(c *cliRun, args []string) error {
 		return err
 	}
 	act := func(rootOnly bool, body map[string]any) error {
+		body["net"] = c.net
 		o, err := c.sign("/api/zt-admin", body, rootOnly)
 		if err == nil {
 			c.sayf("%s", cliSafe(o.str("message")))
@@ -904,7 +914,7 @@ func cliZT(c *cliRun, args []string) error {
 	}
 	what, rest := args[0], args[1:]
 	switch what {
-	case "rules", "tag", "add-admin", "remove-admin":
+	case "rules", "tag", "add-admin", "remove-admin", "lifetime":
 	default:
 		if len(rest) > 0 {
 			return cliUsage(fmt.Sprintf("apgo zt %s takes nothing after it. See: apgo help zt", what))
@@ -915,11 +925,13 @@ func cliZT(c *cliRun, args []string) error {
 		c.ztStatus(s)
 		return nil
 	case "upgrade":
-		for _, p := range s.Summary.Problems {
-			c.sayf("Look at this device first, it gets no certificate: %s: %s", cliSafe(p.Name), cliSafe(p.Why))
-		}
-		if err := c.confirm("From then on only devices with a certificate get in. Go on?"); err != nil {
-			return err
+		if s.Summary.State == "setup" && !s.Summary.Blocks {
+			for _, p := range s.Summary.Problems {
+				c.sayf("Look at this device first, it gets no certificate: %s: %s", cliSafe(p.Name), cliSafe(p.Why))
+			}
+			if err := c.confirm("From then on only devices with a certificate get in. Go on?"); err != nil {
+				return err
+			}
 		}
 		return act(true, map[string]any{"action": "upgrade", "grace_hours": hours})
 	case "certify":
@@ -933,17 +945,18 @@ func cliZT(c *cliRun, args []string) error {
 		if hours == 0 {
 			hours = 72
 		}
-		if s.Summary.State == "on" {
-			if err := c.confirm(fmt.Sprintf("Devices without a certificate are blocked now. Let them in again for %d hours?", hours)); err != nil {
-				return err
-			}
-		}
 		return act(true, map[string]any{"action": "extend", "grace_hours": hours})
 	case "off":
-		if err := c.confirm("Switch zero trust off? Then the network key is enough to connect."); err != nil {
-			return err
+		return errors.New("zero trust cannot be switched off. To let a device in: apgo approve")
+	case "lifetime":
+		if len(rest) != 1 {
+			return cliUsage("write it as: apgo zt lifetime DAYS")
 		}
-		return act(true, map[string]any{"action": "mode", "enabled": false})
+		n, err := strconv.Atoi(rest[0])
+		if err != nil {
+			return cliUsage(fmt.Sprintf("%q is not a number of days", rest[0]))
+		}
+		return act(true, map[string]any{"action": "lifetime", "lifetime_days": n})
 	case "renew":
 		return act(false, map[string]any{"action": "renew"})
 	case "auto-renew":
@@ -1047,13 +1060,7 @@ func (c *cliRun) readFile(name string) (string, error) {
 
 func (c *cliRun) ztStatus(s cliZTState) {
 	g := s.Summary
-	c.sayf("%s", map[string]string{
-		"nokey":      "Open: this network has no admin, so any device with the network key gets in. Make one: apgo key create",
-		"off":        "Off: any device with the network key can connect. To switch it on without cutting anyone off: apgo zt upgrade",
-		"unfinished": "One step left: this device blocks everyone, because no certificate is signed yet. Finish with: apgo zt upgrade",
-		"trial":      "On, but nothing is blocked until " + time.Unix(g.EnforceAfter, 0).Format("2006-01-02 15:04") + ".",
-		"on":         "On: only devices with a certificate get in.",
-	}[g.State])
+	c.sayf("%s", ztStateText(g))
 	if g.State == "nokey" {
 		return
 	}
@@ -1118,6 +1125,27 @@ func (c *cliRun) ztStatus(s cliZTState) {
 	}
 }
 
+// ztStateText says where a network stands, and what to do next.
+func ztStateText(g ztSummary) string {
+	when := "after the next update"
+	if g.EnforceAfter > 0 {
+		when = "on " + time.Unix(g.EnforceAfter, 0).Format("2006-01-02 15:04")
+	}
+	switch {
+	case g.State == "on":
+		return "Only devices with a certificate get in."
+	case g.State == "trial":
+		return "The devices have their certificates. Those without one are blocked from " + strings.TrimPrefix(when, "on ") + " on."
+	case g.State == "nokey" && g.Blocks:
+		return "This network has no admin yet, so nobody can let a device in. Make one: apgo key create"
+	case g.State == "nokey":
+		return "This network is from before zero trust and has no admin. It closes " + when + ", and then nobody can let a device in. Make one: apgo key create"
+	case g.Blocks:
+		return "One step left: this device blocks everyone, because no certificate is signed yet. Finish with: apgo zt upgrade"
+	}
+	return "This network is from before zero trust. It closes " + when + ", and then only devices with a certificate get in. Give them theirs: apgo zt upgrade"
+}
+
 // ztTag signs a device's certificate again with other tags.
 func (c *cliRun) ztTag(s cliZTState, args []string, act func(bool, map[string]any) error) error {
 	if len(args) == 0 {
@@ -1136,7 +1164,11 @@ func (c *cliRun) ztTag(s cliZTState, args []string, act func(bool, map[string]an
 }
 
 func (c *cliRun) ztMakeAdmin(s cliZTState, days int, act func(bool, map[string]any) error) error {
-	if delegateCertified() {
+	at, err := ztAtID(c.net)
+	if err != nil {
+		return err
+	}
+	if delegateCertifiedOn(at) {
 		return errors.New("this device is an admin device already")
 	}
 	if s.Delegate != "" {
@@ -1159,7 +1191,7 @@ func (c *cliRun) ztMakeAdmin(s cliZTState, days int, act func(bool, map[string]a
 	if err := cliAnswer(code, resp, err, nil); err != nil {
 		return err
 	}
-	if err := c.panelGet("/api/zt-admin", &s); err != nil {
+	if err := c.panelGet("/api/zt-admin?net="+c.net, &s); err != nil {
 		return err
 	}
 	return c.ztMakeAdmin(s, days, act)

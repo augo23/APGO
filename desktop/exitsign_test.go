@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -90,7 +91,7 @@ func TestExitNodeSettingIsSignedByAdmin(t *testing.T) {
 	self := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	fc := startFakeSigningClient(t, akf, self)
 
-	if err := publishExitNodeSetting(true, ""); err != errExitPasswordNeeded {
+	if err := publishExitNodeSetting(true, ""); !errors.Is(err, errExitPasswordNeeded) {
 		t.Fatalf("no password: want errExitPasswordNeeded, got %v", err)
 	}
 	if err := publishExitNodeSetting(true, "wrong password"); err == nil || !strings.Contains(err.Error(), "incorrect admin password") {
@@ -117,5 +118,35 @@ func TestExitNodeSettingIsSignedByAdmin(t *testing.T) {
 	sig, _ := base64.StdEncoding.DecodeString(rec.Sig)
 	if !adminSig.Verify(pk, []byte(canonicalNodeConfig(rec)), sig, nil) {
 		t.Fatal("the published record does not verify against the admin key")
+	}
+}
+
+// Public exit node is signed the same way, and on its own: it must not switch
+// the internal exit node on or off.
+func TestPublicExitSettingIsSignedByAdmin(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const pw = "correct horse battery staple"
+	akf, _ := sealedTestAdminKey(t, pw)
+	self := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	fc := startFakeSigningClient(t, akf, self)
+	if err := publishPublicExitSetting(true, ""); !errors.Is(err, errExitPasswordNeeded) {
+		t.Fatalf("no password: got %v", err)
+	}
+	if err := publishPublicExitSetting(true, "wrong password"); err == nil || len(fc.posted) != 0 {
+		t.Fatalf("published with a wrong password (%v)", err)
+	}
+	if err := publishPublicExitSetting(true, pw); err != nil {
+		t.Fatal(err)
+	}
+	if rec := fc.posted[0]; len(fc.posted) != 1 || rec.PubKey != self || rec.PublicExit == nil || !*rec.PublicExit || rec.ExitNode != nil {
+		t.Fatalf("want public_exit=true alone for this computer, got %+v", rec)
+	}
+	for _, h := range []struct {
+		canSign, waiting bool
+		want, not        string
+	}{{false, true, "admin has to allow it", "password"}, {true, false, "margin-left:24px\" hidden>", "has to allow"}, {true, true, "margin-left:24px\">", "hidden"}} {
+		if got := publicExitSignHTML(h.canSign, h.waiting); !strings.Contains(got, h.want) || strings.Contains(strings.SplitN(got, "<script>", 2)[0], h.not) {
+			t.Errorf("canSign=%v waiting=%v: %s", h.canSign, h.waiting, got)
+		}
 	}
 }

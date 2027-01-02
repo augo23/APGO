@@ -154,10 +154,9 @@ func resolvePeerIP(pub [32]byte) string {
 // network config + policy. This is the primary delivery path — the keepalive
 // loop only re-floods this set on a slow (~5 min) safety cadence, so a fresh or
 // reconnecting peer converges instantly without steady per-tick bandwidth.
-// mayReceiveAdminSecrets reports whether a peer may be sent the sealed admin
-// key or a rotated network config: it is approved, or this node isn't
-// enforcing admission (same rule as the data plane — a network that has an
-// admin key but has never approved anyone keeps working as before).
+// mayReceiveAdminSecrets reports whether a peer may be sent a rotated network
+// config: it is admitted, or this node isn't blocking anyone yet (same rule as
+// the data plane).
 func mayReceiveAdminSecrets(pub [32]byte) bool {
 	return admitted(pub) || !admissionEnforced()
 }
@@ -217,8 +216,8 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 			_ = sendPacket(GlobalConn, raddr, s, f)
 		}
 	}
-	// The admin PUBLIC key is public; the sealed (password-encrypted) private
-	// key and rotated network configs go only to ADMITTED peers.
+	// The admin PUBLIC key is public; a rotated network config goes only to
+	// ADMITTED peers.
 	peerAdmitted := mayReceiveAdminSecrets(s.peerStatic)
 	send(buildPathReport(raddr)) // is there a machine in between? (forwarder.go)
 	send(buildAdminSeed())
@@ -227,9 +226,6 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	peerKey := s.peerStatic
 	for _, f := range ztFramesFor(&peerKey) {
 		send(f)
-	}
-	if peerAdmitted {
-		send(buildSealedKeyFrame())
 	}
 	send(buildNameAnnounce())
 	// Our post-quantum state, now that the keepalive loop only re-sends it on
@@ -1116,7 +1112,7 @@ func startControlServer(socketPath string) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			// Pin for the network admin key (adminpin.go).
 			"admin_key_fp": trustedAdminKeyFP(),
-			"zero_trust":         ztRequired(),
+			"zero_trust":         adminKeySet(),
 			"network_name":       gNetworkName,
 			"psk":                gPSKString,
 			"overlay_cidr":       overlayCIDR,
@@ -1291,9 +1287,10 @@ func startControlServer(socketPath string) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "changed": true})
 	})
 
-	// Store/serve the password-encrypted admin key blob. The admin panel POSTs it
-	// on create/password-change (distributing it network-wide); any node's admin
-	// panel GETs it to sign with the admin password.
+	// Store/serve the password-encrypted admin key blob. This node's admin panel
+	// POSTs it on create and password change and GETs it to sign with the admin
+	// password. It never leaves the node: another panel signs with a key of its
+	// own, which the admin certifies (ztcore.go).
 	mux.HandleFunc("/api/admin-key-sealed", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -1316,9 +1313,6 @@ func startControlServer(socketPath string) {
 					"or not matching admin_key_fp", http.StatusConflict)
 				return
 			}
-			// Push it to ADMITTED peers immediately (keepalive gossip keeps
-			// re-flooding). Unapproved devices never receive the sealed key.
-			sendToAdmittedPeers(buildSealedKeyFrame())
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		default:
 			http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)

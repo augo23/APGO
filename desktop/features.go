@@ -38,46 +38,31 @@ func handleAdminApprove(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "No network admin key exists yet. Create one in Settings.", http.StatusBadRequest)
 		return
 	}
-	other := otherNetwork(req.Net)
-	if req.Password == "" && passwordNeeded(other) {
-		http.Error(w, "admin password required", http.StatusUnauthorized)
-		return
-	}
-	// Bound to the network it is for (approvalbind.go).
-	sock, sockErr := netSocketByID(req.Net)
-	if sockErr != nil {
-		http.Error(w, sockErr.Error(), http.StatusBadRequest)
-		return
-	}
-	netTag := networkTagOn(sock)
-	rec, err := signApprovalBound(req.Password, req.PubKey, req.Action, netTag, other)
-	if err == errWrongPassword {
-		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
-		return
-	}
+	at, err := ztAtID(req.Net)
 	if err != nil {
-		http.Error(w, "signing failed: "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Password == "" && passwordNeededOn(at, false) {
+		http.Error(w, "admin password required", http.StatusUnauthorized)
 		return
 	}
 	if pub := adminPublicKeyB64(); pub != "" {
 		pushAdminPubKey(pub)
 	}
-	recBytes, _ := json.Marshal(rec)
-	code, resp, err := ctlDoOn(sock, "POST", "/api/approve-signed", recBytes)
-	// The key is unlocked now: migrate this network's older, unbound
-	// approvals so they can no longer be replayed elsewhere.
-	inBackground(func() { resignUnboundApprovals(req.Password, sock, netTag, other) })
-	// Zero trust: an approval admits nobody by itself; certify the device too.
-	if err == nil && code == http.StatusOK && req.Action == "approve" && other {
-		approveOnOther(req.Password, sock, "")
+	msg, err := ztApprove(at, req.Password, req.PubKey, req.Action, false)
+	if err == errWrongPassword {
+		http.Error(w, "incorrect admin password", http.StatusUnauthorized)
+		return
 	}
-	if err == nil && code == http.StatusOK && req.Action == "approve" && !other {
-		if msg := ztCertifyApproved(req.Password, req.PubKey); msg != "" {
-			log.Printf("[zt] device %s: %s", req.PubKey, msg)
-			resp, _ = json.Marshal(map[string]any{"ok": true, "message": msg})
-		}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
 	}
-	writeCtlReply(w, code, resp, err)
+	if msg != "" {
+		log.Printf("[zt] device %s: %s", req.PubKey, msg)
+	}
+	ztJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
 }
 
 func handleAdminNetwork(w http.ResponseWriter, r *http.Request) {
@@ -519,20 +504,9 @@ func handleAdminNodeConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Refuse an unlimited public relay at the point of signing, not only on the
-	// target. Catching it here means the admin gets a sentence explaining the
-	// problem while the form is still open, rather than a record that every
-	// node silently declines to apply.
-	// A blank budget is allowed: the target applies an automatic one (80% of
-	// its own estimated capacity). Only the DHT dependency is still a hard
-	// requirement, because a relay nobody can discover is simply broken.
-	if c.PublicRelay != nil && *c.PublicRelay {
-		if c.DHT != nil && !*c.DHT {
-			http.Error(w, "the public relay advertises itself through the DHT — enable the DHT too, "+
-				"or nobody can find this relay", http.StatusBadRequest)
-			return
-		}
-	}
+	// A public relay with a blank budget is allowed: the target applies an
+	// automatic one (80% of its own estimated capacity). It needs no particular
+	// discovery method: it is listed wherever the node itself looks.
 
 	rec, err := signNodeConfig(req.Password, c)
 	if err == errWrongPassword {

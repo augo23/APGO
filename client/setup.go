@@ -200,10 +200,6 @@ func runSetupServerAndWait(sock string) {
 			http.Error(w, "that is not an admin key fingerprint", http.StatusBadRequest)
 			return
 		}
-		if s.ZeroTrust && s.AdminKeyFP == "" {
-			http.Error(w, "zero trust needs the network's admin key fingerprint", http.StatusBadRequest)
-			return
-		}
 		s.NetworkName = strings.TrimSpace(s.NetworkName)
 		s.PSK = strings.TrimSpace(s.PSK)
 		if s.NetworkName == "" {

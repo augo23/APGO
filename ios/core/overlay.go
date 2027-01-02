@@ -1845,8 +1845,7 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 		handleZTGossip(body[1:])
 		return
 	case 'P':
-		// Peer seeds the network admin public key (trust-on-first-use). Adopted
-		// only if we don't already trust one.
+		// Peer names the network's admin public key (adminpin.go, adminoffer.go).
 		adoptSeededAdminPub(string(body[1:]), adminSourceLabel(raddr))
 		return
 	case 'N':
@@ -1856,15 +1855,7 @@ func dispatchControl(body []byte, raddr *net.UDPAddr) {
 		}
 		return
 	case 'Q':
-		// Peer seeds the password-encrypted admin key blob (superseded by epoch).
-		// Never under zero trust, even before it is enforced.
-		if ztRequired() {
-			return
-		}
-		if storeSealedAdminKey(body[1:], true) {
-			log.Printf("[adminkey] sealed admin key received from peer %s", adminSourceLabel(raddr))
-		}
-		return
+		return // the password-sealed admin key, from an earlier version: not taken from a peer
 	case 'V':
 		// Admin-signed provision (IP/name assignment), gossiped across the mesh.
 		handleProvision(body[1:])

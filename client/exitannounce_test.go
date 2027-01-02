@@ -10,6 +10,7 @@ import (
 // no internet. New builds send a payload byte; old one-byte frames are
 // accepted too.
 func TestExitAnnounceReachesHandler(t *testing.T) {
+	olderNetwork(t)
 	self, peer := testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	oldAm := amExit

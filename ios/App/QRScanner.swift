@@ -19,8 +19,8 @@ struct JoinCode: Decodable {
     // Fingerprint pin for the network admin key. With it the core refuses any
     // other admin key a peer tries to seed (ios/core/adminpin.go).
     var admin_key_fp: String?
-    // The network runs zero trust (needs admin_key_fp): no admin key is ever
-    // learned from a peer, and devices need an admin-signed certificate.
+    // The network was never open to devices without a certificate (needs
+    // admin_key_fp).
     var zero_trust: Bool?
 
     /// Parse a scanned string into a JoinCode (must look like an APGO join code).

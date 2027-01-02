@@ -783,7 +783,7 @@ func publicExitLiveFor(pubB64 string) map[string]any {
 		return nil
 	}
 	st := publicExitStatus()
-	return map[string]any{"enabled": st.Enabled, "error": st.Error, "prerequisite": st.Prerequisite,
+	return map[string]any{"enabled": st.Enabled, "error": st.Error, "prerequisite": st.Prerequisite, "waiting": st.Waiting,
 		"clients": st.Clients}
 }
 

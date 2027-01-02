@@ -3,11 +3,11 @@ package main
 // approvalbind.go signs approvals bound to the network they are for, and
 // migrates a network's older, unbound approvals (the client's netbind.go).
 //
-// One admin key can govern several isolated networks (secondary networks
-// inherit it), so an approval that does not name its network could be
-// replayed from one into another. Each approval now carries the target
-// network's tag, which the client reports in /api/info. A client too old to
-// report one gets the old, unbound form, which it can verify.
+// One admin key can govern several isolated networks (guest networks inherit
+// it), so an approval that does not name its network could be replayed from one
+// into another. Each approval now carries the target network's tag, which the
+// client reports in /api/info. A client too old to report one gets the old,
+// unbound form, which it can verify.
 //
 // The client keeps accepting unbound approvals until every one it holds has
 // been re-signed. So after the operator approves a device (the admin key is
@@ -19,15 +19,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 )
-
-// otherNetwork: net, as the panels name networks, is not the main one. Only the
-// root key signs for those: a delegate key is certified for the main network.
-func otherNetwork(net string) bool { return net != "" && net != "main" }
 
 // netIDFor is the id of another network, as in the name of its control socket
 // (the client's multinet.go).
@@ -40,22 +38,10 @@ func canonicalApprovalNet(net, action, pubB64 string, seq, ts int64) string {
 	return fmt.Sprintf("OVLYAPPROVE2|%s|%s|%s|%d|%d", net, action, pubB64, seq, ts)
 }
 
-// networkTagOn is the network tag the client on sock reports, or "".
-func networkTagOn(sock string) string {
-	code, body, err := ctlOn(sock, http.MethodGet, "/api/info", nil)
-	if err != nil || code != http.StatusOK {
-		return ""
-	}
-	var m struct {
-		Tag string `json:"network_tag"`
-	}
-	_ = json.Unmarshal(body, &m)
-	return m.Tag
-}
-
-// signApprovalBound signs an approval for the network tagged net ("" = the
-// old unbound form). rootOnly: see otherNetwork.
-func signApprovalBound(password, targetPubB64, action, net string, rootOnly bool) (SignedApproval, error) {
+// signApprovalBound signs an approval for the network at. A client too old for
+// network tags gets the old, unbound form.
+func signApprovalBound(at ztAt, password, targetPubB64, action string) (SignedApproval, error) {
+	net := at.tag()
 	adminKeyMu.Lock()
 	defer adminKeyMu.Unlock()
 	seq := time.Now().UnixNano()
@@ -64,28 +50,38 @@ func signApprovalBound(password, targetPubB64, action, net string, rootOnly bool
 	if net != "" {
 		msg = canonicalApprovalNet(net, action, targetPubB64, seq, ts)
 	}
-	sig, err := adminSignB64(password, []byte(msg), rootOnly)
+	sig, err := adminSignOn(at, password, []byte(msg), false)
 	if err != nil {
 		return SignedApproval{}, err
 	}
 	return SignedApproval{Action: action, PubKey: targetPubB64, Seq: seq, Ts: ts, Sig: sig, Net: net}, nil
 }
 
-// resignUnboundApprovals re-signs, bound to net, every approval the client
-// on sock still holds without a network tag.
-func resignUnboundApprovals(password, sock, net string, rootOnly bool) {
-	if net == "" {
-		return // the client predates network binding
+// approveOn signs an approval and hands it to the network's client.
+func approveOn(at ztAt, password, pub, action string) error {
+	rec, err := signApprovalBound(at, password, pub, action)
+	if err != nil {
+		return err
 	}
-	code, body, err := ctlOn(sock, http.MethodGet, "/api/approvals-unbound", nil)
-	if err != nil || code != http.StatusOK {
-		return
+	blob, _ := json.Marshal(rec)
+	code, resp, err := at.call(http.MethodPost, "/api/approve-signed", blob)
+	if err == nil && code != http.StatusOK {
+		err = fmt.Errorf("the client refused the approval: %s", strings.TrimSpace(string(resp)))
+	}
+	return err
+}
+
+// resignUnboundApprovals re-signs, bound to its network, every approval the
+// client still holds without a network tag.
+func resignUnboundApprovals(at ztAt, password string) {
+	if at.tag() == "" {
+		return // the client predates network binding
 	}
 	var list []struct {
 		PubKey string `json:"pubkey"`
 		Action string `json:"action"`
 	}
-	if json.Unmarshal(body, &list) != nil || len(list) == 0 {
+	if !at.get("/api/approvals-unbound", &list) || len(list) == 0 {
 		return
 	}
 	done := 0
@@ -93,65 +89,90 @@ func resignUnboundApprovals(password, sock, net string, rootOnly bool) {
 		if a.Action != "approve" && a.Action != "deny" {
 			continue
 		}
-		rec, err := signApprovalBound(password, a.PubKey, a.Action, net, rootOnly)
-		if err != nil {
+		if err := approveOn(at, password, a.PubKey, a.Action); err != nil {
 			log.Printf("[admission] re-signing approvals for network binding stopped: %v", err)
 			break
 		}
-		blob, _ := json.Marshal(rec)
-		if c, _, err := ctlOn(sock, http.MethodPost, "/api/approve-signed", blob); err == nil && c == http.StatusOK {
-			done++
-		}
+		done++
 	}
 	log.Printf("[admission] re-signed %d of %d older approval(s) so they are bound to this network", done, len(list))
 }
 
-// approveOnOther approves this device on another network of it, and the device
-// pub ("" = no other). The first approval closes a network to every device that
-// has none, so the one that manages it must not be left out. pub, which an admin
-// is sharing to the network, is not a reason to close it to devices that are
-// connected there and were let in without an approval.
-func approveOnOther(password, sock, pub string) {
-	var self struct {
-		Tag      string `json:"network_tag"`
-		Pub      string `json:"public_key"`
-		Approved bool   `json:"self_approved"`
+var errNetworkNotHere = errors.New("that network does not run on this device")
+
+// ztApprove lets the device pub into a network, or takes that back ("deny"). exit
+// makes it an exit node there. It returns what happened, for the person.
+//
+// A device gets in with a certificate, so approving signs one and denying voids
+// it. The approval itself is still signed: it tells the other admin devices that
+// a person let this device in, and an older network that is moving goes by it.
+func ztApprove(at ztAt, password, pub, action string, exit bool) (string, error) {
+	self, ok := at.info()
+	if !ok || self.PubKey == "" {
+		return "", errNetworkNotHere
 	}
-	code, body, err := ctlOn(sock, http.MethodGet, "/api/info", nil)
-	if err != nil || code != http.StatusOK || json.Unmarshal(body, &self) != nil || self.Tag == "" || self.Pub == "" {
-		return // it does not run, or its client is too old
+	if action == "deny" {
+		if err := approveOn(at, password, pub, action); err != nil {
+			return "", err
+		}
+		return "", ztVoidCert(at, password, pub)
 	}
-	if pub != "" && !self.Approved {
-		var peers []struct {
-			Pub      string `json:"pubkey"`
-			Approved bool   `json:"approved"`
+	z, zerr := fetchZT(at)
+	// While an older network is moving, the first approval closes it to every
+	// device that has none (the client's approvals.go). Letting one device in is
+	// no reason to cut off those that are connected there without. Its
+	// certificate is enough.
+	alone := true
+	if zerr == nil && z.WarnOnly && !self.Approved {
+		for _, d := range listDevices(at) {
+			alone = alone && (d.Self || d.Approved || d.PubKey == pub)
 		}
-		code, body, err := ctlOn(sock, http.MethodGet, "/api/sessions", nil)
-		if err != nil || code != http.StatusOK || json.Unmarshal(body, &peers) != nil {
-			return
+	}
+	if alone {
+		if err := approveOn(at, password, pub, action); err != nil {
+			return "", err
 		}
-		for _, p := range peers {
-			if !p.Approved && p.Pub != pub {
-				return
+		if !self.Approved {
+			// The one that manages the network must not be left out.
+			if err := approveOn(at, password, self.PubKey, action); err != nil {
+				return "", err
 			}
 		}
 	}
-	var l []string
-	if !self.Approved {
-		l = append(l, self.Pub)
+	if zerr != nil {
+		return "", nil // a client without certificates
 	}
-	if pub != "" {
-		l = append(l, pub)
-	}
-	for _, p := range l {
-		rec, err := signApprovalBound(password, p, "approve", self.Tag, true)
-		if err != nil {
-			log.Printf("[admission] could not approve a device on another network: %v", err)
-			return
+	// The first device let in also sets the network up, if that was not done
+	// yet. A network of this device's own that is still moving is left alone: how
+	// long its trial lasts is for the person to say, on the Zero trust page.
+	if !z.ready() && (z.Active || at != ztMain()) {
+		if err := rootPasswordOK(password); err != nil {
+			return "approved, but this network has no certificates yet: open Zero trust to sign them", nil
 		}
-		blob, _ := json.Marshal(rec)
-		if code, body, err := ctlOn(sock, http.MethodPost, "/api/approve-signed", blob); err != nil || code != http.StatusOK {
-			log.Printf("[admission] could not approve a device on another network: %v %s", err, body)
+		if _, _, _, err := ztSetUp(at, password, ztUpgradeGraceMax); err != nil {
+			return "approved, but this network has no certificates yet: " + err.Error(), nil
 		}
 	}
+	// The key is unlocked now: bind this network's older approvals to it, so they
+	// can no longer be replayed elsewhere.
+	inBackground(func() { resignUnboundApprovals(at, password) })
+	return ztCertifyApproved(at, password, pub, exit), nil
+}
+
+// ztFollowShare gives a device that was just shared into a guest network its
+// certificate there, before it has ever connected, or takes it back.
+func ztFollowShare(password, pub, network, action string, exit bool) string {
+	at, err := ztAtID(netIDFor(network))
+	if err != nil {
+		return err.Error()
+	}
+	do, what := "approve", "it cannot connect there yet: "
+	if action != "share" {
+		do, what = "deny", "it left, but it still has its certificate there: "
+	}
+	msg, err := ztApprove(at, password, pub, do, exit)
+	if err != nil {
+		return what + err.Error()
+	}
+	return msg
 }

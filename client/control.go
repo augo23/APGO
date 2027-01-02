@@ -242,10 +242,9 @@ func resolvePeerIP(pub [32]byte) string {
 // network config + policy. This is the primary delivery path — the keepalive
 // loop only re-floods this set on a slow (~5 min) safety cadence, so a fresh or
 // reconnecting peer converges instantly without steady per-tick bandwidth.
-// mayReceiveAdminSecrets reports whether a peer may be sent the sealed admin
-// key or a rotated network config: it is approved, or this node isn't
-// enforcing admission (same rule as the data plane — a network that has an
-// admin key but has never approved anyone keeps working as before).
+// mayReceiveAdminSecrets reports whether a peer may be sent a rotated network
+// config: it is admitted, or this node isn't blocking anyone yet (same rule as
+// the data plane).
 func mayReceiveAdminSecrets(pub [32]byte) bool {
 	return admitted(pub) || !admissionEnforced()
 }
@@ -305,11 +304,9 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 			_ = sendPacket(GlobalConn, raddr, s, f)
 		}
 	}
-	// The admin PUBLIC key is public; everyone may have it. The sealed
-	// (password-encrypted) private key and the rotated network config go only
-	// to ADMITTED peers: a pending device must not get an offline shot at the
-	// admin password, and a rotation must actually shut unapproved devices
-	// out (netconfig.go).
+	// The admin PUBLIC key is public; everyone may have it. The rotated network
+	// config goes only to ADMITTED peers: a rotation must actually shut
+	// unapproved devices out (netconfig.go).
 	peerAdmitted := mayReceiveAdminSecrets(s.peerStatic)
 	send(buildPathReport(raddr)) // is there a machine in between? (forwarder.go)
 	send(buildAdminSeed())
@@ -319,9 +316,6 @@ func syncAdminStateTo(raddr *net.UDPAddr) {
 	peerKey := s.peerStatic
 	for _, f := range ztFramesFor(&peerKey) {
 		send(f)
-	}
-	if peerAdmitted {
-		send(buildSealedKeyFrame())
 	}
 	send(buildNameAnnounce())
 	// Our live post-quantum state. This belongs in the on-connect sync and
@@ -1300,13 +1294,19 @@ func startControlServer(socketPath string) {
 			// Admin keys peers offer while this node trusts none; a person
 			// confirms one with /api/trust-admin-key (adminoffer.go).
 			"admin_key_offers": pendingAdminOffers(),
+			// zero_trust: devices without a certificate are blocked. False only in
+			// the move period of an older network (ztmove.go), which ends at
+			// zt_enforce_after. zero_trust_required is for panels of earlier
+			// versions, which knew networks without zero trust.
 			"zero_trust":          ztActive(),
-			"zero_trust_required": ztRequired(),
+			"zero_trust_required": true,
+			"zt_move_ends":        ztMoveEnds.Load(),
 			"self_cert_valid":     ztCertValid(gKP.pub),
-			// When the network starts blocking (Unix seconds; 0 = zero trust is
-			// not switched on), and how many connected devices it would block.
+			// When this device starts blocking (Unix seconds), and how many
+			// connected devices it blocks or would block.
 			"zt_enforce_after": ztEnforceAfter(),
 			"zt_uncertified":   ztUncertifiedPeers(),
+			"zt_ready":         ztReady(), // an admin has set the network's certificates up
 			"trust_dir":        ztTrustDir() != "",
 			// The device code a person compares before approving a device.
 			"device_code": peerKeyCode(gKP.pub[:]),
@@ -1677,6 +1677,10 @@ func startControlServer(socketPath string) {
 			http.Error(w, "invalid signature", http.StatusBadRequest)
 			return
 		}
+		if why := signedRendezvousProblem(c); why != "" {
+			http.Error(w, "not applied: "+why, http.StatusConflict)
+			return
+		}
 		adoptNodeConfig(c)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
@@ -1759,11 +1763,12 @@ func startControlServer(socketPath string) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			// Pin for the network admin key. A device that joins with it
 			// refuses any other admin key a peer tries to seed (adminpin.go);
-			// without it, the first key it hears wins.
+			// without it, a person has to
+			// confirm the key a peer offers.
 			"admin_key_fp": trustedAdminKeyFP(),
-			// A device joining a zero-trust network applies its rules from
-			// the first packet (no trust-on-first-use) — ztcore.go.
-			"zero_trust":   ztRequired(),
+			// For devices of earlier versions, which are open unless told. They
+			// refuse it without the fingerprint of an admin key.
+			"zero_trust":   adminKeySet(),
 			"network_name": gNetworkName,
 			"psk":          gPSKString,
 			"overlay_cidr": overlayCIDR,
@@ -2028,9 +2033,20 @@ func startControlServer(socketPath string) {
 		}
 	})
 
-	// Store/serve the password-encrypted admin key blob. The admin panel POSTs it
-	// on create/password-change (distributing it network-wide); any node's admin
-	// panel GETs it to sign with the admin password.
+	// The address to certify a device for that may not be connected yet.
+	mux.HandleFunc("/api/zt-address", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := base64.StdEncoding.DecodeString(r.URL.Query().Get("pubkey"))
+		if err != nil || len(raw) != 32 {
+			http.Error(w, "bad pubkey", http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"address": ztAddressFor([32]byte(raw))})
+	})
+
+	// Store/serve the password-encrypted admin key blob. This node's admin panel
+	// POSTs it on create and password change and GETs it to sign with the admin
+	// password. It never leaves the node: another panel signs with a key of its
+	// own, which the admin certifies (ztcore.go).
 	mux.HandleFunc("/api/admin-key-sealed", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -2053,9 +2069,6 @@ func startControlServer(socketPath string) {
 					"or not matching admin_key_fp", http.StatusConflict)
 				return
 			}
-			// Push it to ADMITTED peers immediately (keepalive gossip keeps
-			// re-flooding). Unapproved devices never receive the sealed key.
-			sendToAdmittedPeers(buildSealedKeyFrame())
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		default:
 			http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)
@@ -2119,14 +2132,7 @@ func startControlServer(socketPath string) {
 			}
 		}
 		setAdminPub(raw, true)
-		// Seed it to every established peer right away.
-		if frame := buildAdminSeed(); frame != nil {
-			for _, addr := range GlobalSessions.EstablishedAddrs() {
-				if s := GlobalSessions.GetByAddr(addr); s != nil && s.Established() {
-					_ = sendPacket(GlobalConn, addr, s, frame)
-				}
-			}
-		}
+		seedAdminKey()
 		log.Printf("[admin] admin public key set locally and seeded to peers")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
@@ -2226,6 +2232,10 @@ func startControlServer(socketPath string) {
 			http.Error(w, "not saved: "+why+". Turn on trackers or the DHT first (Discovery & relays).", http.StatusConflict)
 			return
 		}
+		if why := localRendezvousProblem(proposed); why != "" {
+			http.Error(w, "not saved: "+why, http.StatusConflict)
+			return
+		}
 		if err := saveNodeRendezvous(servers, auth, req.Enabled); err != nil {
 			http.Error(w, "no persistent settings path configured on this node (set NODE_SETTINGS_FILE)", http.StatusBadRequest)
 			return
@@ -2286,11 +2296,6 @@ func startControlServer(socketPath string) {
 				http.StatusBadRequest)
 			return
 		}
-		if req.PublicRelay && !req.DHT {
-			http.Error(w, "the public relay advertises itself through the DHT — enable the DHT too, or nobody can find this relay",
-				http.StatusBadRequest)
-			return
-		}
 		// Refuse, rather than accept a save that the at-least-one-discovery-
 		// method rule would undo (discovery.go).
 		proposed := loadNodeSettings()
@@ -2300,6 +2305,10 @@ func startControlServer(socketPath string) {
 		}
 		if empty, why := discoveryWouldBeEmpty(proposed); empty {
 			http.Error(w, "not saved: "+why+". Keep trackers or the DHT on, or switch on a rendezvous server first.", http.StatusConflict)
+			return
+		}
+		if why := localRendezvousProblem(proposed); why != "" {
+			http.Error(w, "not saved: "+why, http.StatusConflict)
 			return
 		}
 		if req.TrackersOn != nil {

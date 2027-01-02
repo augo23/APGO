@@ -34,6 +34,7 @@ var networkScopedStateFiles = []string{
 	"admin-key-sealed.json",
 	"zt-state.json",
 	"delegate.key",
+	ztMoveFile,
 }
 
 // legacyStateMigrated marks that the pre-per-network files were moved out of
@@ -47,6 +48,18 @@ const legacyStateMigrated = ".netstate-migrated"
 func networkStateID(name, psk string) string {
 	h := sha256.Sum256([]byte("apgo-netstate-v1\x00" + name + "\x00" + psk))
 	return hex.EncodeToString(h[:12])
+}
+
+// networkStateKnown reports whether this device was on the network before this
+// start (ztmove.go). Call it before networkStateDir, which creates the directory.
+func networkStateKnown(base, name, psk string) bool {
+	if _, err := os.Lstat(filepath.Join(base, "net-"+networkStateID(name, psk))); err == nil {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(base, legacyStateMigrated)); err == nil {
+		return false
+	}
+	return ztOlderState(base) // from before there was a directory per network
 }
 
 // networkStateDir returns (and creates) the network's admin-state directory

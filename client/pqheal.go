@@ -40,6 +40,13 @@ package main
 // frame ('j'), which makes the offerer do the same. Actions are rate-limited
 // per peer. A peer can only ever reset the layer it shares with us, over its
 // own authenticated Noise session.
+//
+// SWITCHED OFF
+//
+// A node with post-quantum switched off that restarts is in the same position,
+// and has to act too: peers stop wrapping as soon as they hear that it is off
+// (setPeerPQ), but version 2.0.0 and older never do. They only take a new key. So
+// this node makes one with them, and uses it to read, not to wrap.
 
 import (
 	"log"
@@ -124,7 +131,8 @@ func pqHealUnopenable(peer [32]byte, raddr *net.UDPAddr) {
 	// Our own offer is in flight: the responder has already switched to the
 	// new key and its frames cannot open until its reply reaches us. Normal.
 	// (If the reply never comes, the keepalive tick re-sends the offer.)
-	if p := pqGet(peer); p != nil && p.aead == nil && p.priv != nil {
+	// Switched off, there is no such tick, and the repair below sends it again.
+	if p := pqGet(peer); pqEnabled && p != nil && p.aead == nil && p.priv != nil {
 		return
 	}
 	pqHealSignal(peer, raddr, "cannot open its post-quantum frames")
@@ -140,7 +148,7 @@ func pqHealClassical(peer [32]byte, raddr *net.UDPAddr, pt []byte) {
 }
 
 func pqHealSignal(peer [32]byte, raddr *net.UDPAddr, why string) {
-	if !pqEnabled || peer == ([32]byte{}) {
+	if peer == ([32]byte{}) {
 		return
 	}
 	now := time.Now()
@@ -177,8 +185,10 @@ func pqHealKick(peer [32]byte, raddr *net.UDPAddr) {
 		return
 	}
 	var frame []byte
-	if pqInitiator(peer) {
+	if pqInitiator(peer) && pqEnabled {
 		frame = buildPQOffer(peer)
+	} else if pqInitiator(peer) {
+		frame = pqOfferFrame(peer)
 	} else {
 		// One payload byte (version): control frames shorter than two
 		// bytes are discarded by handleControl.

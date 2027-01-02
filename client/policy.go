@@ -101,7 +101,10 @@ func recomputeSelfPolicy() {
 		}
 	}
 	if found && best.Epoch > currentPolicyEpoch {
-		pqEnabled = best.PostQuantum
+		if best.PostQuantum != pqEnabled {
+			pqEnabled = best.PostQuantum
+			go pqSwitched()
+		}
 		currentPolicyEpoch = best.Epoch
 		target := "network-wide"
 		if best.PubKey != "" {
@@ -216,6 +219,39 @@ func setPeerPQ(pub [32]byte, on bool) {
 	peerPQMu.Lock()
 	peerPQ[pub] = on
 	peerPQMu.Unlock()
+	if !on {
+		// It does not wrap what it sends, and after a restart it has no key to
+		// open what we wrap. Without this it would hear nothing from us again.
+		pqDropKey(pub)
+	}
+}
+
+// peerPQOff: the peer said that its post-quantum layer is switched off.
+func peerPQOff(pub [32]byte) bool {
+	peerPQMu.Lock()
+	defer peerPQMu.Unlock()
+	on, known := peerPQ[pub]
+	return known && !on
+}
+
+// pqSwitched tells every peer at once that this node's post-quantum layer was
+// switched on or off. Switched on, the keys from before are void: a peer dropped
+// its half when it heard "off". Switched off, they are kept for a little longer,
+// to read what peers wrapped before they heard it.
+func pqSwitched() {
+	if GlobalSessions == nil || GlobalConn == nil {
+		return
+	}
+	for _, addr := range GlobalSessions.EstablishedAddrs() {
+		s := GlobalSessions.GetByAddr(addr)
+		if s == nil || !s.Established() {
+			continue
+		}
+		if pqEnabled {
+			pqForget(s.peerStatic)
+		}
+		_ = sendPacket(GlobalConn, addr, s, buildPQStatus())
+	}
 }
 
 func peerPQByPub(pub [32]byte) bool {

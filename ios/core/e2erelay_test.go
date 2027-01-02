@@ -381,6 +381,7 @@ func TestE2EPQRekeyResetAndLimits(t *testing.T) {
 }
 
 func TestIPBindingDerivedOwnershipMobile(t *testing.T) {
+	olderNetwork(t)
 	oldCIDR, oldNet := overlayCIDR, overlayNet
 	t.Cleanup(func() { overlayCIDR, overlayNet = oldCIDR, oldNet; ipBindings = newIPBindingTable() })
 	overlayCIDR = "10.22.0.0/16"

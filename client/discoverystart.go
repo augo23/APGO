@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"strings"
-	"time"
 )
 
 // Defaults chosen to be a visibly modest donation rather than a blank cheque:
@@ -149,27 +148,7 @@ func startDiscoveryAndRelay(cfg *ClientConfig, conn *net.UDPConn, port int, kp k
 	// --- server half: BE a relay. Off unless asked for.
 	pr := startPublicRelay(conn, limits, cfg.RelayMaxCircuits, cfg.RelayMaxPerIP, perCircuit)
 	pr.SetEnabled(publicRelay)
-	if publicRelay {
-		go func() {
-			// Advertise in both directories on a slow loop.
-			//
-			// The DHT half still waits for a routing table — announcing into
-			// an empty table publishes nothing and merely looks, in the logs,
-			// like the relay is working when it is not. The TRACKER half has
-			// no such precondition and must not inherit one: it is the only
-			// directory the mobile cores can read (they carry no DHT), so
-			// gating it on DHT readiness would leave phones unable to find
-			// any relay on exactly the networks where the DHT is blocked.
-			time.Sleep(30 * time.Second)
-			for {
-				dhtReady := gDHT != nil && gDHT.enabled.Load() && gDHT.table.Count() >= dhtK
-				if dhtReady || trackersEnabled() {
-					pr.Advertise(port)
-				}
-				time.Sleep(dhtJitter(relayAdvertisePeriod))
-			}
-		}()
-	}
+	go pr.advertiseLoop(port)
 
 	log.Printf("[discovery] dht=%v public_relay=%v use_relays=%v up=%s down=%s quota=%s/%dd",
 		dhtOn, publicRelay, useRelays, formatRate(up), formatRate(down), formatRate(quota), days)

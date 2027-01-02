@@ -10,6 +10,7 @@ import (
 )
 
 func TestDerivedAddressOwnership(t *testing.T) {
+	olderNetwork(t)
 	self, a, b := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	aIP := testDerivedIP(t, a.pub)
@@ -31,6 +32,7 @@ func TestDerivedAddressOwnership(t *testing.T) {
 }
 
 func TestProvisionOverridesDerivation(t *testing.T) {
+	olderNetwork(t)
 	self, a, b := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	aIP := testDerivedIP(t, a.pub)
@@ -49,6 +51,7 @@ func TestProvisionOverridesDerivation(t *testing.T) {
 }
 
 func TestTOFUBindingForPinnedAddresses(t *testing.T) {
+	olderNetwork(t)
 	self, a, b := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	ipBindingModeSetting = ipBindingDefault
@@ -82,6 +85,7 @@ func TestTOFUBindingForPinnedAddresses(t *testing.T) {
 }
 
 func TestStrictModeRejectsUnprovable(t *testing.T) {
+	olderNetwork(t)
 	self, a := testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	ipBindingModeSetting = ipBindingStrict
@@ -98,6 +102,7 @@ func TestStrictModeRejectsUnprovable(t *testing.T) {
 }
 
 func TestSourceAllowedFromExitOnly(t *testing.T) {
+	olderNetwork(t)
 	self, a, exit := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	useExitFlag.Store(true)
@@ -125,6 +130,7 @@ func TestSourceAllowedFromExitOnly(t *testing.T) {
 // Ingress: announces, keepalives and data from a key that does not own the
 // address are ignored and never create a route.
 func TestIngressRejectsForeignAddressClaims(t *testing.T) {
+	olderNetwork(t)
 	self, m, victim := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	mAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40100}
@@ -155,6 +161,7 @@ func TestIngressRejectsForeignAddressClaims(t *testing.T) {
 // A key that moves to a new address (collision hop) releases the old one, so
 // the node that legitimately stays there is not locked out.
 func TestHopReleasesOldAddress(t *testing.T) {
+	olderNetwork(t)
 	self, a, b := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	ipBindingModeSetting = ipBindingDefault // lets two keys "share" an address in the test
@@ -182,6 +189,7 @@ func TestModeParsing(t *testing.T) {
 }
 
 func TestClaimPrecedence(t *testing.T) {
+	olderNetwork(t)
 	self, a, owner := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	ipBindingModeSetting = ipBindingDefault
@@ -239,6 +247,7 @@ func TestClaimPrecedence(t *testing.T) {
 // container with a config-pinned address, both connected DIRECTLY, on a
 // network with an admin key. Both must pass traffic in the default mode.
 func TestHoppedPhoneAndPinnedPodAccepted(t *testing.T) {
+	olderNetwork(t)
 	self, phone, pod := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	ipBindingModeSetting = ipBindingDefault
@@ -340,6 +349,7 @@ func TestNodeKeyWithWhitespaceBytesReloads(t *testing.T) {
 // when it is the only claim, but never in strict mode and never against a
 // holder or a competing claim.
 func TestOwnerOfPinnedFirstContact(t *testing.T) {
+	olderNetwork(t)
 	self, b, other := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	ipBindingModeSetting = ipBindingDefault
@@ -376,6 +386,7 @@ func TestOwnerOfPinnedFirstContact(t *testing.T) {
 // address's owner: traffic for it has to be sealed for the real holder, not
 // handed to the relay in the clear, which can only drop it.
 func TestDerivingAnAddressIsNotOwningIt(t *testing.T) {
+	olderNetwork(t)
 	self, relay, holder := testKeypair(t), testKeypair(t), testKeypair(t)
 	testNode(t, self, nil)
 	ipBindingModeSetting = ipBindingDefault

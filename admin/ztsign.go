@@ -14,11 +14,15 @@ package main
 //     key in a file only its owner can read, so it can renew certificates
 //     unattended; the desktop encrypts its key with a passphrase chosen for
 //     that device.
-//   - signing of delegations, the zero-trust mode switch, access rules and
+//   - signing of delegations, the zero-trust mode (its start date and the
+//     certificates' lifetime; nothing switches zero trust off), access rules and
 //     device certificates, and the routing of every OTHER admin signature
 //     through adminSignB64, which prefers the delegate key.
 //   - automatic certificate renewal (when the delegate key needs no passphrase).
 //   - the /zero-trust page and its API.
+//
+// Every record is for one network. A node on several networks runs a client for
+// each (the client's multinet.go), and ztAt says which one is meant.
 
 import (
 	"crypto/rand"
@@ -363,14 +367,11 @@ type ztRemoteDelegation struct {
 	Valid bool   `json:"valid"`
 }
 
-// ztNet is the network tag records signed here carry (the client's
-// netbind.go): they are valid only on the network the local client is on.
-func ztNet() string { return networkTagOn(mainCtlSocket()) }
-
 type ztRemote struct {
-	Active      bool                 `json:"active"`
-	Required    bool                 `json:"required"`
-	WarnOnly    bool                 `json:"warn_only"`
+	Active      bool                 `json:"active"`        // this node blocks devices without a certificate
+	WarnOnly    bool                 `json:"warn_only"`     // it does not yet: an older network that is moving
+	EnforceFrom int64                `json:"enforce_after"` // when it starts to
+	MoveEnds    int64                `json:"move_ends"`     // its own limit for that, whatever the admin sets
 	TrustDir    bool                 `json:"trust_dir"`
 	Mode        *SignedZTMode        `json:"mode"`
 	ACL         *SignedACL           `json:"acl"`
@@ -379,8 +380,6 @@ type ztRemote struct {
 	SelfPubKey  string               `json:"self_pubkey"`
 	Drops       uint64               `json:"drops"`
 
-	// LocalRequired: this node enforces zero trust on its own account.
-	LocalRequired bool `json:"local_required"`
 	// Trial lists what this node would have blocked so far (client/ztacl.go).
 	Trial []struct {
 		PubKey string `json:"pubkey"`
@@ -391,9 +390,14 @@ type ztRemote struct {
 	ModeHolders []string `json:"mode_holders"`
 }
 
-func fetchZT() (ztRemote, error) {
+// ready reports whether an admin has set the network up: certificates are signed
+// and every node knows from when on they are needed. (An older client can still
+// hold a mode that says "off".)
+func (z ztRemote) ready() bool { return z.Mode != nil && z.Mode.Enabled }
+
+func fetchZT(at ztAt) (ztRemote, error) {
 	var z ztRemote
-	code, body, err := ztCtl("GET", "/api/zt", nil)
+	code, body, err := at.call("GET", "/api/zt", nil)
 	if err != nil {
 		return z, fmt.Errorf("could not reach the local client: %w", err)
 	}
@@ -403,12 +407,12 @@ func fetchZT() (ztRemote, error) {
 	return z, json.Unmarshal(body, &z)
 }
 
-func ztSubmit(kind string, rec any) error {
+func ztSubmit(at ztAt, kind string, rec any) error {
 	b, err := json.Marshal(map[string]any{"kind": kind, "record": rec})
 	if err != nil {
 		return err
 	}
-	code, resp, err := ztCtl("POST", "/api/zt", b)
+	code, resp, err := at.call("POST", "/api/zt", b)
 	if err != nil {
 		return fmt.Errorf("could not reach the local client: %w", err)
 	}
@@ -429,9 +433,13 @@ func delegateFPHex(pubB64 string) string {
 }
 
 // ztCertifiedCache remembers, briefly, whether this device's delegate key is
-// certified — handlers ask on every request.
+// certified on a network — handlers ask on every request.
 type certifiedCache struct {
-	mu sync.Mutex
+	mu   sync.Mutex
+	seen map[ztAt]certifiedAnswer
+}
+
+type certifiedAnswer struct {
 	at time.Time
 	ok bool
 }
@@ -440,35 +448,35 @@ var ztCertifiedCache certifiedCache
 
 func (c *certifiedCache) invalidate() {
 	c.mu.Lock()
-	c.at = time.Time{}
+	c.seen = nil
 	c.mu.Unlock()
 }
 
 // delegateCertified reports whether this device holds a delegate key that the
 // network's root admin key currently certifies.
-func delegateCertified() bool {
+func delegateCertified() bool { return delegateCertifiedOn(ztMain()) }
+
+// delegateCertifiedOn is that for one network: each certifies it separately.
+func delegateCertifiedOn(at ztAt) bool {
 	ztCertifiedCache.mu.Lock()
 	defer ztCertifiedCache.mu.Unlock()
-	if time.Since(ztCertifiedCache.at) < 10*time.Second {
-		return ztCertifiedCache.ok
+	if a := ztCertifiedCache.seen[at]; time.Since(a.at) < 10*time.Second {
+		return a.ok
 	}
-	ztCertifiedCache.at = time.Now()
-	ztCertifiedCache.ok = false
-	d, ok := loadDelegateRecord()
-	if !ok {
-		return false
-	}
-	z, err := fetchZT()
-	if err != nil {
-		return false
-	}
-	fp := delegateFPHex(d.PublicKey)
-	for _, del := range z.Delegations {
-		if del.FP == fp && del.Valid {
-			ztCertifiedCache.ok = true
+	a := certifiedAnswer{at: time.Now()}
+	if d, ok := loadDelegateRecord(); ok {
+		if z, err := fetchZT(at); err == nil {
+			fp := delegateFPHex(d.PublicKey)
+			for _, del := range z.Delegations {
+				a.ok = a.ok || (del.FP == fp && del.Valid)
+			}
 		}
 	}
-	return ztCertifiedCache.ok
+	if ztCertifiedCache.seen == nil {
+		ztCertifiedCache.seen = map[ztAt]certifiedAnswer{}
+	}
+	ztCertifiedCache.seen[at] = a
+	return a.ok
 }
 
 // canSignAdmin reports whether this device can produce admin signatures at
@@ -518,7 +526,12 @@ func delegateSignB64(passphrase string, msg []byte) (string, error) {
 // nothing for an unencrypted one); otherwise — or if that passphrase does not
 // open it — the root key, unsealed by password. The caller holds adminKeyMu.
 func adminSignB64(password string, msg []byte, rootOnly bool) (string, error) {
-	if !rootOnly && delegateCertified() {
+	return adminSignOn(ztMain(), password, msg, rootOnly)
+}
+
+// adminSignOn is adminSignB64 for a record that is for the network at.
+func adminSignOn(at ztAt, password string, msg []byte, rootOnly bool) (string, error) {
+	if !rootOnly && delegateCertifiedOn(at) {
 		sig, err := delegateSignB64(password, msg)
 		if err == nil {
 			ztRenewSoon(password)
@@ -546,11 +559,13 @@ func adminSignB64(password string, msg []byte, rootOnly bool) (string, error) {
 
 // passwordNeeded reports whether a request with no password can still sign:
 // only with an unencrypted, certified delegate key.
-func passwordNeeded(rootOnly bool) bool {
+func passwordNeeded(rootOnly bool) bool { return passwordNeededOn(ztMain(), rootOnly) }
+
+func passwordNeededOn(at ztAt, rootOnly bool) bool {
 	if rootOnly {
 		return true
 	}
-	if d, ok := loadDelegateRecord(); ok && !d.Encrypted && delegateCertified() {
+	if d, ok := loadDelegateRecord(); ok && !d.Encrypted && delegateCertifiedOn(at) {
 		return false
 	}
 	return true
@@ -564,7 +579,7 @@ func ztLifetime(z ztRemote) time.Duration {
 }
 
 // signDeviceCert signs a certificate. The caller holds adminKeyMu.
-func signDeviceCert(password, pubB64, ip, name string, tags []string, exit bool, lifetime time.Duration) (SignedDeviceCert, error) {
+func signDeviceCert(at ztAt, password, pubB64, ip, name string, tags []string, exit bool, lifetime time.Duration) (SignedDeviceCert, error) {
 	raw, err := base64.StdEncoding.DecodeString(pubB64)
 	if err != nil || len(raw) != 32 {
 		return SignedDeviceCert{}, errors.New("bad device key")
@@ -573,10 +588,10 @@ func signDeviceCert(password, pubB64, ip, name string, tags []string, exit bool,
 		return SignedDeviceCert{}, fmt.Errorf("bad overlay address %q", ip)
 	}
 	now := time.Now()
-	c := SignedDeviceCert{Net: ztNet(), PubKey: pubB64, OverlayIP: net.ParseIP(ip).To4().String(), Name: name,
+	c := SignedDeviceCert{Net: at.tag(), PubKey: pubB64, OverlayIP: net.ParseIP(ip).To4().String(), Name: name,
 		Tags: normalizeTags(tags), Exit: exit, NotBefore: now.Add(-5 * time.Minute).Unix(),
 		NotAfter: now.Add(lifetime).Unix(), Serial: now.UnixNano()}
-	c.Sig, err = adminSignB64(password, []byte(canonicalDeviceCert(c)), false)
+	c.Sig, err = adminSignOn(at, password, []byte(canonicalDeviceCert(c)), false)
 	return c, err
 }
 
@@ -590,40 +605,36 @@ type ztDevice struct {
 	Code      string `json:"code"` // the device code, to compare with what the device shows
 	Exit      bool   `json:"exit"` // acts as an exit now
 	Relayed   bool   `json:"relayed"`
-	// ApprovedAt is when an admin approved it. Under zero trust Approved means
-	// that it has a valid certificate.
+	// ApprovedAt is when an admin approved it. Approved means that it has a
+	// valid certificate, except on a network that is still moving.
 	ApprovedAt int64 `json:"approved_at"`
 	// Claimed is the name a device that is not approved gave itself.
 	Claimed string `json:"claimed_name"`
 }
 
 // listDevices returns this node and every peer it has a session with.
-func listDevices() []ztDevice {
+func listDevices(at ztAt) []ztDevice {
 	out := map[string]ztDevice{}
-	if code, body, err := ztCtl("GET", "/api/info", nil); err == nil && code == 200 {
-		var m struct {
-			PubKey    string `json:"public_key"`
-			OverlayIP string `json:"overlay_ip"`
-			Name      string `json:"friendly_name"`
-			Code      string `json:"device_code"`
-			Exit      bool   `json:"exit_node"`
-		}
-		if json.Unmarshal(body, &m) == nil && m.PubKey != "" {
-			out[m.PubKey] = ztDevice{PubKey: m.PubKey, OverlayIP: m.OverlayIP, Name: m.Name, Approved: true, Self: true,
-				Code: m.Code, Exit: m.Exit}
-		}
+	var m struct {
+		PubKey    string `json:"public_key"`
+		OverlayIP string `json:"overlay_ip"`
+		Name      string `json:"friendly_name"`
+		Code      string `json:"device_code"`
+		Exit      bool   `json:"exit_node"`
 	}
-	if code, body, err := ztCtl("GET", "/api/sessions", nil); err == nil && code == 200 {
-		var ss []ztDevice
-		if json.Unmarshal(body, &ss) == nil {
-			for _, s := range ss {
-				if s.PubKey == "" {
-					continue
-				}
-				if _, have := out[s.PubKey]; !have {
-					s.Self = false
-					out[s.PubKey] = s
-				}
+	if at.get("/api/info", &m) && m.PubKey != "" {
+		out[m.PubKey] = ztDevice{PubKey: m.PubKey, OverlayIP: m.OverlayIP, Name: m.Name, Approved: true, Self: true,
+			Code: m.Code, Exit: m.Exit}
+	}
+	var ss []ztDevice
+	if at.get("/api/sessions", &ss) {
+		for _, s := range ss {
+			if s.PubKey == "" {
+				continue
+			}
+			if _, have := out[s.PubKey]; !have {
+				s.Self = false
+				out[s.PubKey] = s
 			}
 		}
 	}
@@ -637,8 +648,8 @@ func listDevices() []ztDevice {
 
 // renewCerts re-issues every certificate past half its life (and not revoked
 // or long expired), keeping its address, name, tags and exit right.
-func renewCerts(password string) (int, error) {
-	z, err := fetchZT()
+func renewCerts(at ztAt, password string) (int, error) {
+	z, err := fetchZT(at)
 	if err != nil {
 		return 0, err
 	}
@@ -657,11 +668,11 @@ func renewCerts(password string) (int, error) {
 		if now-c.NotAfter > int64(life/time.Second) {
 			continue
 		}
-		nc, err := signDeviceCert(password, c.PubKey, c.OverlayIP, c.Name, c.Tags, c.Exit, life)
+		nc, err := signDeviceCert(at, password, c.PubKey, c.OverlayIP, c.Name, c.Tags, c.Exit, life)
 		if err != nil {
 			return n, err
 		}
-		if err := ztSubmit("cert", nc); err != nil {
+		if err := ztSubmit(at, "cert", nc); err != nil {
 			return n, err
 		}
 		n++
@@ -678,21 +689,29 @@ func startZTRenewer() {
 		defer t.Stop()
 		for range t.C {
 			ztWarnExpiry()
-			d, ok := loadDelegateRecord()
-			if !ok || d.Encrypted || !delegateCertified() {
-				continue
-			}
-			z, err := fetchZT()
-			if err != nil || !z.Required {
-				continue
-			}
-			if n, err := renewCerts(""); err != nil {
-				log.Printf("[zt] certificate renewal failed after %d: %v", n, err)
-			} else if n > 0 {
-				log.Printf("[zt] renewed %d device certificate(s)", n)
+			if d, ok := loadDelegateRecord(); ok && !d.Encrypted {
+				ztRenewAll("")
 			}
 		}
 	}()
+}
+
+// ztRenewAll renews what is due on every network this panel manages. Without a
+// password that is where its own key is certified.
+func ztRenewAll(password string) {
+	for _, n := range ztNetworks() {
+		if password == "" && !delegateCertifiedOn(n.at) {
+			continue
+		}
+		if z, err := fetchZT(n.at); err != nil || !z.ready() {
+			continue
+		}
+		if done, err := renewCerts(n.at, password); err != nil {
+			log.Printf("[zt] %scertificate renewal failed after %d: %v", n.label(), done, err)
+		} else if done > 0 {
+			log.Printf("[zt] %srenewed %d device certificate(s)", n.label(), done)
+		}
+	}
 }
 
 // --- HTTP -----------------------------------------------------------------------
@@ -706,7 +725,12 @@ func ztJSON(w http.ResponseWriter, code int, v any) {
 // handleZTStatus serves GET /api/zt-admin: the network's state plus this
 // device's signing ability and the devices it can certify.
 func handleZTStatus(w http.ResponseWriter, r *http.Request) {
-	z, err := fetchZT()
+	at, err := ztAtID(r.URL.Query().Get("net"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	z, err := fetchZT(at)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -716,19 +740,22 @@ func handleZTStatus(w http.ResponseWriter, r *http.Request) {
 	if z.ACL != nil {
 		acl = aclText(z.ACL.Rules)
 	}
-	devs := listDevices()
+	devs := listDevices(at)
+	i, _ := at.info()
+	adminKnown := i.AdminFP != "" || (at == ztMain() && adminKeyAvailable())
 	ztJSON(w, http.StatusOK, map[string]any{
+		"networks":           ztNetworks(),
 		"zt":                 z,
 		"acl_text":           acl,
 		"devices":            devs,
-		"summary":            summarizeZT(z, devs, networkTrustedAdminFP() != "" || adminKeyAvailable()),
+		"summary":            summarizeZT(at, z, devs, adminKnown),
 		"root_here":          adminKeyAvailable(),
 		"delegate":           haveD,
 		"delegate_pub":       d.PublicKey,
 		"delegate_fp":        delegateFPHex(d.PublicKey),
 		"delegate_name":      d.Name,
 		"delegate_encrypted": d.Encrypted,
-		"delegate_certified": haveD && delegateCertified(),
+		"delegate_certified": haveD && delegateCertifiedOn(at),
 		"encrypts_delegate":  delegateKeyEncrypted,
 		"default_lifetime_d": int(ztLifetime(z) / (24 * time.Hour)),
 	})
@@ -756,10 +783,9 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 		Tags        []string `json:"tags"`
 		Exit        bool     `json:"exit"`
 		Rules       string   `json:"rules"`
-		Enabled     bool     `json:"enabled"`
-		DelayMin    int      `json:"delay_minutes"`
 		LifetimeD   int      `json:"lifetime_days"`
 		GraceHours  int      `json:"grace_hours"`
+		Net         string   `json:"net"` // "" / "main" or a guest network's id
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	if json.Unmarshal(body, &req) != nil {
@@ -774,6 +800,11 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), code)
 	}
 	ok := func(msg string) { ztJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg}) }
+	at, err := ztAtID(req.Net)
+	if err != nil {
+		fail(err)
+		return
+	}
 
 	switch req.Action {
 	case "create-delegate":
@@ -792,13 +823,13 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 			ok("Delegate key created. Certify it from a device that holds the root admin key: " + pub)
 			return
 		}
-		if err := grantDelegation(req.Password, pub, name, req.Days); err != nil {
+		if err := grantDelegation(at, req.Password, pub, name, req.Days); err != nil {
 			fail(err)
 			return
 		}
 		ok("This device is now a certified admin device.")
 	case "grant":
-		if err := grantDelegation(req.Password, strings.TrimSpace(req.DelegatePub), req.Name, req.Days); err != nil {
+		if err := grantDelegation(at, req.Password, strings.TrimSpace(req.DelegatePub), req.Name, req.Days); err != nil {
 			fail(err)
 			return
 		}
@@ -806,22 +837,22 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 	case "revoke-delegate":
 		adminKeyMu.Lock()
 		now := time.Now()
-		d := SignedDelegation{Net: ztNet(), Action: "revoke", DelegatePub: strings.TrimSpace(req.DelegatePub), Name: req.Name,
+		d := SignedDelegation{Net: at.tag(), Action: "revoke", DelegatePub: strings.TrimSpace(req.DelegatePub), Name: req.Name,
 			NotBefore: now.Unix(), NotAfter: now.Unix(), Serial: now.UnixNano()}
-		sig, err := adminSignB64(req.Password, []byte(canonicalDelegation(d)), true)
+		sig, err := adminSignOn(at, req.Password, []byte(canonicalDelegation(d)), true)
 		adminKeyMu.Unlock()
 		if err != nil {
 			fail(err)
 			return
 		}
 		d.Sig = sig
-		if err := ztSubmit("delegation", d); err != nil {
+		if err := ztSubmit(at, "delegation", d); err != nil {
 			fail(err)
 			return
 		}
 		ok("Admin device revoked. Everything it signed stops counting.")
 	case "issue":
-		z, err := fetchZT()
+		z, err := fetchZT(at)
 		if err != nil {
 			fail(err)
 			return
@@ -831,13 +862,13 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		adminKeyMu.Lock()
-		c, err := signDeviceCert(req.Password, req.PubKey, req.IP, req.Name, req.Tags, req.Exit, ztLifetime(z))
+		c, err := signDeviceCert(at, req.Password, req.PubKey, req.IP, req.Name, req.Tags, req.Exit, ztLifetime(z))
 		adminKeyMu.Unlock()
 		if err != nil {
 			fail(err)
 			return
 		}
-		if err := ztSubmit("cert", c); err != nil {
+		if err := ztSubmit(at, "cert", c); err != nil {
 			fail(err)
 			return
 		}
@@ -845,27 +876,27 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 	case "certify-all":
 		// Certify this node and every APPROVED peer that has no valid
 		// certificate yet, as it works now (ztCertWork).
-		z, err := fetchZT()
+		z, err := fetchZT(at)
 		if err != nil {
 			fail(err)
 			return
 		}
-		jobs, skipped := ztCertWork(z, listDevices())
-		n, err := ztSignJobs(req.Password, jobs, req.Tags, ztLifetime(z))
+		jobs, skipped := ztCertWork(z, listDevices(at))
+		n, err := ztSignJobs(at, req.Password, jobs, req.Tags, ztLifetime(z))
 		if err != nil {
 			fail(err)
 			return
 		}
 		ok(fmt.Sprintf("Issued %d certificate(s); skipped %d device(s).", n, len(skipped)))
 	case "upgrade":
-		msg, err := upgradeNetwork(req.Password, time.Duration(req.GraceHours)*time.Hour)
+		msg, err := upgradeNetwork(at, req.Password, time.Duration(req.GraceHours)*time.Hour)
 		if err != nil {
 			fail(err)
 			return
 		}
 		ok(msg)
 	case "certify-waiting":
-		n, err := certifyWaiting(req.Password)
+		n, err := certifyWaiting(at, req.Password)
 		if err != nil {
 			fail(err)
 			return
@@ -878,7 +909,7 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 				in = ztUpgradeGrace
 			}
 		}
-		msg, err := setEnforceAfter(req.Password, in)
+		msg, err := setEnforceAfter(at, req.Password, in)
 		if err != nil {
 			fail(err)
 			return
@@ -889,13 +920,13 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 			fail(errors.New("a desktop does not renew by itself: its admin key stays behind a password"))
 			return
 		}
-		if err := ztPrepareSigner(req.Password); err != nil {
+		if err := ztPrepareSigner(at, req.Password); err != nil {
 			fail(err)
 			return
 		}
 		ok("This panel now renews certificates by itself.")
 	case "renew":
-		n, err := renewCerts(req.Password)
+		n, err := renewCerts(at, req.Password)
 		if err != nil {
 			fail(err)
 			return
@@ -908,63 +939,69 @@ func handleZTAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := time.Now()
-		a := SignedACL{Net: ztNet(), Rules: rules, Epoch: now.UnixNano(), Ts: now.Unix()}
+		a := SignedACL{Net: at.tag(), Rules: rules, Epoch: now.UnixNano(), Ts: now.Unix()}
 		adminKeyMu.Lock()
-		a.Sig, err = adminSignB64(req.Password, []byte(canonicalACL(a)), false)
+		a.Sig, err = adminSignOn(at, req.Password, []byte(canonicalACL(a)), false)
 		adminKeyMu.Unlock()
 		if err != nil {
 			fail(err)
 			return
 		}
-		if err := ztSubmit("acl", a); err != nil {
+		if err := ztSubmit(at, "acl", a); err != nil {
 			fail(err)
 			return
 		}
 		if len(rules) == 0 {
-			ok("Access rules published: EMPTY — with zero trust on, devices can no longer reach each other except to reply.")
+			ok("Access rules published: EMPTY — devices can no longer reach each other except to reply.")
 			return
 		}
 		ok(fmt.Sprintf("Published %d access rule(s).", len(rules)))
-	case "mode":
-		life := req.LifetimeD
-		if life <= 0 {
-			life = ztNewNetworkCertDays
-		}
-		if req.DelayMin < 0 {
-			req.DelayMin = 0
-		}
-		m, err := publishZTMode(req.Password, req.Enabled, time.Duration(req.DelayMin)*time.Minute, life)
-		if err != nil {
+	case "lifetime":
+		if err := setCertLifetime(at, req.Password, req.LifetimeD); err != nil {
 			fail(err)
 			return
 		}
-		if !m.Enabled {
-			ok("Zero-trust mode switched off.")
-			return
-		}
-		ok("Zero-trust mode on; enforced from " + time.Unix(m.EnforceAfter, 0).Format("2006-01-02 15:04") + ".")
+		ok(fmt.Sprintf("Certificates signed from now on last %d days.", req.LifetimeD))
 	default:
 		http.Error(w, "unknown action", http.StatusBadRequest)
 	}
 }
 
 // publishZTMode signs the network-wide mode with the root key and publishes it.
-func publishZTMode(password string, enabled bool, delay time.Duration, lifetimeDays int) (SignedZTMode, error) {
-	now := time.Now()
-	m := SignedZTMode{Net: ztNet(), Enabled: enabled, EnforceAfter: now.Add(delay).Unix(),
-		CertLifetime: int64(lifetimeDays) * 86400, Epoch: now.UnixNano(), Ts: now.Unix()}
+// There is no other mode than on: nodes refuse a record that says "off". ts is
+// since when an approval is recent enough to stand for itself (ztWaiting).
+func publishZTMode(at ztAt, password string, enforceAfter time.Time, certLifetime time.Duration, ts time.Time) (SignedZTMode, error) {
+	m := SignedZTMode{Net: at.tag(), Enabled: true, EnforceAfter: enforceAfter.Unix(),
+		CertLifetime: int64(certLifetime / time.Second), Epoch: time.Now().UnixNano(), Ts: ts.Unix()}
 	adminKeyMu.Lock()
-	sig, err := adminSignB64(password, []byte(canonicalZTMode(m)), true)
+	sig, err := adminSignOn(at, password, []byte(canonicalZTMode(m)), true)
 	adminKeyMu.Unlock()
 	if err != nil {
 		return m, err
 	}
 	m.Sig = sig
-	return m, ztSubmit("mode", m)
+	return m, ztSubmit(at, "mode", m)
+}
+
+// setCertLifetime changes how long the certificates signed from now on last. The
+// date from which nodes block stays as it is.
+func setCertLifetime(at ztAt, password string, days int) error {
+	if days < 1 || days > 366 {
+		return errors.New("certificates can last from 1 to 366 days")
+	}
+	z, err := fetchZT(at)
+	if err != nil {
+		return err
+	}
+	if !z.ready() {
+		return errors.New("this network has no certificates yet: set it up first")
+	}
+	_, err = publishZTMode(at, password, time.Unix(z.Mode.EnforceAfter, 0), time.Duration(days)*24*time.Hour, time.Unix(z.Mode.Ts, 0))
+	return err
 }
 
 // grantDelegation certifies a delegate key with the root key.
-func grantDelegation(password, pubB64, name string, days int) error {
+func grantDelegation(at ztAt, password, pubB64, name string, days int) error {
 	raw, err := base64.StdEncoding.DecodeString(pubB64)
 	if err != nil || len(raw) != adminSig.PublicKeySize() {
 		return errors.New("that is not an admin device key (paste the whole key shown on the device)")
@@ -976,17 +1013,17 @@ func grantDelegation(password, pubB64, name string, days int) error {
 		name = "admin device"
 	}
 	now := time.Now()
-	d := SignedDelegation{Net: ztNet(), Action: "grant", DelegatePub: pubB64, Name: strings.TrimSpace(name),
+	d := SignedDelegation{Net: at.tag(), Action: "grant", DelegatePub: pubB64, Name: strings.TrimSpace(name),
 		NotBefore: now.Add(-5 * time.Minute).Unix(), NotAfter: now.Add(time.Duration(days) * 24 * time.Hour).Unix(),
 		Serial: now.UnixNano()}
 	adminKeyMu.Lock()
-	sig, err := adminSignB64(password, []byte(canonicalDelegation(d)), true)
+	sig, err := adminSignOn(at, password, []byte(canonicalDelegation(d)), true)
 	adminKeyMu.Unlock()
 	if err != nil {
 		return err
 	}
 	d.Sig = sig
-	return ztSubmit("delegation", d)
+	return ztSubmit(at, "delegation", d)
 }
 
 // handleZTPage serves the /zero-trust page.
@@ -1021,7 +1058,8 @@ summary{cursor:pointer;color:var(--mut);margin:18px 0 6px} ul{margin:6px 0 12px;
 </style></head><body><main>
 <p class="sub"><a href="{{BACK}}" style="color:var(--acc)">← Back</a></p>
 <h1>Zero trust</h1>
-<p class="sub">With zero trust, knowing the network key is not enough: a device gets in only with a certificate, and it gets one when an admin approves it.</p>
+<p class="sub">Knowing the network key is not enough: a device gets in only with a certificate, and it gets one when an admin approves it.</p>
+<div class="row" id="netrow" style="display:none"><label for="net">Network</label> <select id="net"></select></div>
 <div id="msg"></div>
 
 <div class="card"><div id="guide">Loading…</div>
@@ -1052,11 +1090,10 @@ summary{cursor:pointer;color:var(--mut);margin:18px 0 6px} ul{margin:6px 0 12px;
 <textarea id="acl" rows="8" placeholder="tag:phone -> tag:server tcp 22,443&#10;* -> * icmp *&#10;tag:laptop -> internet * *"></textarea>
 <div class="row"><button onclick="act({action:'acl',rules:v('acl')})">Publish access rules</button></div></div>
 
-<div class="card"><h2>4. Switch zero trust on</h2>
-<p class="sub">Needs the ROOT admin password. Until the enforce time, nodes only log what they would drop — watch for devices without certificates first. Nodes then stop trusting peer-offered admin keys and stop sharing the sealed admin key.</p>
-<div class="row">Enforce in <input id="delay" type="number" value="60" style="width:80px"> minutes, certificates last <input id="life" type="number" value="30" style="width:70px"> days
-<button onclick="act({action:'mode',enabled:true,delay_minutes:+v('delay'),lifetime_days:+v('life')})">Switch on</button>
-<button class="bad" onclick="if(confirm('Switch zero trust OFF for the whole network?'))act({action:'mode',enabled:false})">Switch off</button></div></div>
+<div class="card" id="lifecard"><h2>4. How long certificates last</h2>
+<p class="sub">Needs the ROOT admin password. It counts for certificates signed from now on. They are renewed at half this time, so a device that manages the network must not be off for longer than that.</p>
+<div class="row"><input id="life" type="number" min="1" max="366" value="30" style="width:80px"> days
+<button onclick="act({action:'lifetime',lifetime_days:+v('life')})">Save</button></div></div>
 </details>
 
 <script>
@@ -1064,11 +1101,12 @@ const v=id=>document.getElementById(id).value;
 const tags=s=>s.split(/[ ,]+/).filter(Boolean);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function say(t,bad){const m=document.getElementById('msg');m.textContent=t;m.style.display='block';m.style.background=bad?'var(--bad)':'var(--ok)';m.style.color='#fff';scrollTo(0,0)}
-async function act(body){body.password=v('pw');
+let curNet=new URLSearchParams(location.search).get('net')||'main';
+async function act(body){body.password=v('pw');body.net=curNet;
   const r=await fetch('/api/zt-admin',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'overlay-admin'},body:JSON.stringify(body)});
   const t=await r.text();let j={};try{j=JSON.parse(t)}catch(e){}
   if(!r.ok){say(t.trim()||('HTTP '+r.status),true);return}say(j.message||'Done');load()}
-function when(s){return s?new Date(s*1000).toLocaleString():''}
+function when(s){return s?new Date(s*1000).toLocaleString():'the next update'}
 function left(sec){if(sec<0)return '<span class="pill badc">expired</span>';const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600);return d?d+'d '+h+'h':h+'h'}
 const list=(a,f)=>a.length?'<ul>'+a.map(x=>'<li>'+f(x)+'</li>').join('')+'</ul>':'';
 const names=a=>a.map(esc).join(', ');
@@ -1082,15 +1120,15 @@ function guide(s){
   const certBtn=g.waiting.length&&!g.renews_itself?'<button onclick="act({action:\'certify-waiting\'})">Certify '+g.waiting.length+' device(s)</button>':'';
   const renewBtn=g.can_renew&&!g.renews_itself?'<button class="sec" onclick="act({action:\'auto-renew\'})">Let this panel renew certificates</button>':'';
   if(g.state==='nokey'){
-    h='<p class="big">'+pill('badc','open')+' Any device with the network key gets in</p><p>This network has no admin yet, so nobody can approve or refuse a device. Create the network admin password first; zero trust is switched on in the same step.</p>';
+    h=g.blocks?'<p class="big">'+pill('warn','no admin yet')+' Nobody can let a device in</p><p>Create the network admin password. After that a device gets in when you approve it.</p>':
+      '<p class="big">'+pill('badc','open until '+when(g.enforce_after))+' This network has no admin</p><p>It is from before zero trust, so for now any device with the network key still gets in. Then it closes, and without an admin nobody can let a device in. Create the network admin password: the devices connected now get their certificates in the same step.</p>';
     b='<a href="{{KEYPAGE}}"><button>Create the admin password</button></a>';
-  }else if(g.state==='off'||g.state==='unfinished'){
-    const fin=g.state==='unfinished';
-    h=fin?'<p class="big">'+pill('warn','one step left')+' Finish setting up this network</p><p>This device already blocks everyone, because no certificates have been signed yet. Enter the admin password to sign them.</p>':
-      '<p class="big">'+pill('off','off')+' Upgrade this network to zero trust</p><p>Today a device that has the network key is hard to keep out. After the upgrade it also needs a certificate that only you can give it.</p><p>Nothing is cut off when you click. The '+Math.max(g.devices-g.problems.length,1)+' approved device(s) connected now get a certificate for the address they use today, and stay exit nodes if they are one. For the next <select id="grace"><option value="24">24 hours</option><option value="72">3 days</option><option value="168">7 days</option></select> nothing is blocked, and this page lists what would be. A device that is switched off now gets its certificate when it connects in that time'+(g.can_renew?'':', once you click <b>Certify</b> here')+'.</p>';
-    h+=problems('Look at these first. They will not get a certificate:');
+  }else if(g.state==='setup'){
+    h=g.blocks?'<p class="big">'+pill('warn','one step left')+' Finish setting up this network</p><p>This device already blocks everyone, because no certificates have been signed yet. Enter the admin password to sign them.</p>':
+      '<p class="big">'+pill('warn','open until '+when(g.enforce_after))+' Give your devices their certificates</p><p>This network is from before zero trust. For now a device with the network key still gets in. After that date every device needs a certificate that only you can give it, and one without is cut off.</p><p>Nothing is cut off when you click. The '+Math.max(g.devices-g.problems.length,1)+' approved device(s) connected now get a certificate for the address they use today, and stay exit nodes if they are one. For the next <select id="grace"><option value="24">24 hours</option><option value="72">3 days</option><option value="168">7 days</option></select> nothing is blocked, and this page lists what would be. A device that is switched off now gets its certificate when it connects in that time'+(g.can_renew?'':', once you click <b>Certify</b> here')+'.</p>';
+    if(!g.blocks)h+=problems('Look at these first. They will not get a certificate:');
     if(!g.root_here){h+='<p>'+pill('warn','not from here')+' This needs the main admin key, which is not on this device. Open the admin panel of the device where the network was created.</p>'}
-    else b='<button onclick="act({action:\'upgrade\',grace_hours:+((document.getElementById(\'grace\')||{}).value||24)})">'+(fin?'Finish setup':'Upgrade this network')+'</button>';
+    else b='<button onclick="act({action:\'upgrade\',grace_hours:+((document.getElementById(\'grace\')||{}).value||24)})">'+(g.blocks?'Finish setup':'Sign the certificates')+'</button>';
   }else if(g.state==='trial'){
     h='<p class="big">'+pill('warn','trial')+' Nothing is blocked until '+when(g.enforce_after)+'</p><p>'+g.certified+' of '+g.devices+' connected device(s) have a certificate.</p>';
     h+=problems('These would be cut off:');
@@ -1099,7 +1137,7 @@ function guide(s){
     if(!g.problems.length&&!g.waiting.length)h+='<p>'+pill('on','ready')+' Every connected device keeps working when blocking starts.</p>';
     h+=renew;
     b=certBtn+renewBtn+
-      (g.root_here?'<button class="sec" onclick="if(confirm(\'Block every device without a certificate from now on?\'))act({action:\'enforce-now\'})">Start blocking now</button><button class="sec" onclick="act({action:\'extend\',grace_hours:72})">3 more days</button><button class="sec" onclick="if(confirm(\'Switch zero trust off again?\'))act({action:\'mode\',enabled:false})">Switch off</button>':'');
+      (g.root_here?'<button class="sec" onclick="if(confirm(\'Block every device without a certificate from now on?\'))act({action:\'enforce-now\'})">Start blocking now</button><button class="sec" onclick="act({action:\'extend\',grace_hours:72})">3 more days</button>':'');
   }else{
     h='<p class="big">'+pill('on','on')+' Only devices with a certificate get in</p><p>'+g.certified+' of '+g.devices+' connected device(s) have a certificate. To let a new device in, show it the join QR and approve it on the dashboard.</p>';
     h+=problems('Not let in:');
@@ -1114,9 +1152,10 @@ function guide(s){
   document.getElementById('pwrow').style.display=pw&&b||document.getElementById('adv').open?'':'none';
 }
 async function load(){
-  const r=await fetch('/api/zt-admin');if(!r.ok){document.getElementById('guide').textContent=await r.text();return}
-  const s=await r.json(),z=s.zt;guide(s);
-  let st=z.active?'<span class="pill on">enforced</span>':z.warn_only?'<span class="pill warn">on — warn only until '+when(z.mode.enforce_after)+'</span>':z.required?'<span class="pill warn">required locally</span>':'<span class="pill off">off</span>';
+  const at=curNet,r=await fetch('/api/zt-admin?net='+encodeURIComponent(at));if(at!==curNet)return;
+  if(!r.ok){document.getElementById('guide').textContent=await r.text();return}
+  const s=await r.json(),z=s.zt;nets(s.networks||[]);guide(s);
+  let st=z.active?'<span class="pill on">devices without a certificate are blocked</span>':'<span class="pill warn">nothing is blocked until '+when(s.summary.enforce_after)+'</span>';
   st+=' &nbsp; '+z.certs.filter(c=>c.valid).length+' valid certificate(s), '+z.delegations.filter(d=>d.valid).length+' admin device(s)';
   st+=z.acl?' &nbsp; '+z.acl.rules.length+' access rule(s)':' &nbsp; no access rules (certified devices may talk freely)';
   if(z.active)st+=' &nbsp; '+z.drops+' packet(s) dropped here';
@@ -1143,8 +1182,16 @@ async function load(){
     rows+='<tr><td>'+esc(name)+(d.self?' <span class="pill">this node</span>':'')+'<br><span class="mono">'+esc(d.code||k.slice(0,16)+'…')+'</span></td><td><input id="ip'+i+'" value="'+esc(ip)+'" style="width:110px"></td><td><input id="tg'+i+'" value="'+esc(tg)+'" style="width:130px"></td><td><input id="ex'+i+'" type="checkbox" '+(c&&c.exit?'checked':'')+'></td><td>'+cs+'</td><td><button onclick="issue('+i+')">'+(c?'Reissue':'Issue')+'</button></td></tr>'});
   document.getElementById('devs').innerHTML=rows;
   if(!document.getElementById('acl').dataset.touched)document.getElementById('acl').value=s.acl_text;
-  document.getElementById('life').value=s.default_lifetime_d||30;
+  const lf=document.getElementById('life');if(document.activeElement!==lf)lf.value=s.default_lifetime_d||30;
+  document.getElementById('lifecard').style.display=z.mode?'':'none';
 }
+// The networks this panel signs for, if there are guest networks among them.
+function nets(l){const n=document.getElementById('net');
+  if(document.activeElement===n)return;
+  n.innerHTML=l.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name||x.id)+(x.id==='main'?'':' (guest network)')+'</option>').join('');
+  n.value=curNet;
+  document.getElementById('netrow').style.display=l.length>1?'':'none'}
+document.getElementById('net').addEventListener('change',e=>{curNet=e.target.value;e.target.blur();delete document.getElementById('acl').dataset.touched;document.getElementById('guide').textContent='Loading…';load()});
 function issue(i){const r=window.zRows[i];act({action:'issue',pubkey:r.pubkey,name:r.name,ip:v('ip'+i),tags:tags(v('tg'+i)),exit:document.getElementById('ex'+i).checked})}
 function revokeDel(i){const d=window.zDels[i];if(confirm('Revoke this admin device? Everything it signed stops counting.'))act({action:'revoke-delegate',delegate_pub:d.delegate_pub,name:d.name})}
 document.getElementById('acl').addEventListener('input',e=>e.target.dataset.touched=1);

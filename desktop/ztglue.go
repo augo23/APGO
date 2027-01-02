@@ -3,7 +3,6 @@ package main
 // ztglue.go adapts the shared zero-trust signer (ztsign.go) to the desktop app.
 
 import (
-	"encoding/json"
 	"net/http"
 	"path/filepath"
 )
@@ -18,11 +17,6 @@ const delegateKeyEncrypted = true
 const ztNewNetworkCertDays = 90
 
 func ztAlert(msg string) { notify(msg) }
-
-func ztGetJSON(path string, v any) bool {
-	code, body, err := ztCtl(http.MethodGet, path, nil)
-	return err == nil && code == http.StatusOK && json.Unmarshal(body, v) == nil
-}
 
 func delegateKeyFile() string {
 	if testDelegateKeyFile != "" {

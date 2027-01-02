@@ -45,7 +45,6 @@ func resetAdminState(t *testing.T) {
 		clearAdminOffers()
 	}
 	clear()
-	t.Setenv("ADMIN_TOFU", "")
 	t.Setenv("REVOCATIONS_FILE", "")
 	t.Cleanup(clear)
 }
@@ -109,30 +108,18 @@ func TestSeededAdminKeyRespectsPin(t *testing.T) {
 	}
 }
 
-// By default a key a peer names is only noted: nobody but a person at this node,
-// a join code or configuration decides who its admin is.
-func TestSeededAdminKeyIsNotTrustedByDefault(t *testing.T) {
-	for _, v := range []string{"", "0", "nonsense"} {
-		resetAdminState(t)
-		t.Setenv("ADMIN_TOFU", v)
-		priv, k := newTestAdminKey(t)
-		adoptSeededAdminPub(base64.StdEncoding.EncodeToString(k), "test")
-		if storeSealedAdminKey(makeBlob(t, priv, k, time.Now().UnixNano(), true, "x"), false) || adminKeySet() {
-			t.Fatalf("ADMIN_TOFU=%q: an unpinned node trusted a key a peer offered", v)
-		}
-		if o := pendingAdminOffers(); len(o) != 1 || o[0].Fingerprint != adminKeyFingerprint(k) {
-			t.Fatalf("ADMIN_TOFU=%q: offers = %+v, want the one offered key", v, o)
-		}
-	}
-}
-
-func TestSeededAdminKeyTOFUOptIn(t *testing.T) {
+// A key a peer names is only noted: nobody but a person at this node, a join code
+// or configuration decides who its admin is.
+func TestSeededAdminKeyIsNotTrusted(t *testing.T) {
 	resetAdminState(t)
-	t.Setenv("ADMIN_TOFU", "1")
-	_, k := newTestAdminKey(t)
+	t.Setenv("ADMIN_TOFU", "1") // a setting of earlier versions: it does nothing
+	priv, k := newTestAdminKey(t)
 	adoptSeededAdminPub(base64.StdEncoding.EncodeToString(k), "test")
-	if !adminSameKey(k) {
-		t.Fatal("ADMIN_TOFU=1 should keep trust-on-first-use")
+	if storeSealedAdminKeyForce(makeBlob(t, priv, k, time.Now().UnixNano(), true, "x"), false, false) || adminKeySet() {
+		t.Fatal("an unpinned node trusted a key a peer offered")
+	}
+	if o := pendingAdminOffers(); len(o) != 1 || o[0].Fingerprint != adminKeyFingerprint(k) {
+		t.Fatalf("offers = %+v, want the one offered key", o)
 	}
 }
 
@@ -211,6 +198,7 @@ func TestLocalAdminKeyCreationWithoutTOFU(t *testing.T) {
 // A node upgraded to this version keeps the admin key it already had, even if
 // only the sealed blob is left on its disk.
 func TestStoredSealedBlobStillLoads(t *testing.T) {
+	olderNetwork(t)
 	resetAdminState(t)
 	priv, k := newTestAdminKey(t)
 	f := filepath.Join(t.TempDir(), "sealed.json")
@@ -231,10 +219,10 @@ func TestSealedBlobRespectsPin(t *testing.T) {
 	roguePriv, rogue := newTestAdminKey(t)
 	applyAdminKeyPin(adminKeyFingerprint(real))
 	now := time.Now().UnixNano()
-	if storeSealedAdminKey(makeBlob(t, roguePriv, rogue, now, true, "rogue"), false) || adminKeySet() {
+	if storeSealedAdminKeyForce(makeBlob(t, roguePriv, rogue, now, true, "rogue"), false, false) || adminKeySet() {
 		t.Fatal("pinned node adopted a rogue key from a sealed blob")
 	}
-	if !storeSealedAdminKey(makeBlob(t, realPriv, real, now, true, "real"), false) || !adminSameKey(real) {
+	if !storeSealedAdminKeyForce(makeBlob(t, realPriv, real, now, true, "real"), false, false) || !adminSameKey(real) {
 		t.Fatal("pinned node refused the matching sealed blob")
 	}
 }
@@ -243,39 +231,39 @@ func TestSealedBlobRespectsPin(t *testing.T) {
 // real one, and a signed blob must replace an unsigned legacy one.
 func TestSealedBlobSupersession(t *testing.T) {
 	resetAdminState(t)
-	t.Setenv("ADMIN_TOFU", "1") // about which blob wins, not about who is trusted
 	priv, raw := newTestAdminKey(t)
+	setAdminPubBytes(raw) // about which blob wins, not about who is trusted
 	now := time.Now().UnixNano()
 
 	// Legacy network: an unsigned blob is accepted when nothing is held.
-	if !storeSealedAdminKey(makeBlob(t, nil, raw, now-10, false, "legacy"), false) {
+	if !storeSealedAdminKeyForce(makeBlob(t, nil, raw, now-10, false, "legacy"), false, false) {
 		t.Fatal("first unsigned blob refused")
 	}
 	// A garbage unsigned blob with a newer epoch must NOT replace it.
-	if storeSealedAdminKey(makeBlob(t, nil, raw, now, false, "garbage"), false) {
+	if storeSealedAdminKeyForce(makeBlob(t, nil, raw, now, false, "garbage"), false, false) {
 		t.Fatal("unsigned blob replaced the held blob via gossip")
 	}
 	// A signed blob replaces the unsigned one even at an older epoch.
-	if !storeSealedAdminKey(makeBlob(t, priv, raw, now-20, true, "signed-1"), false) {
+	if !storeSealedAdminKeyForce(makeBlob(t, priv, raw, now-20, true, "signed-1"), false, false) {
 		t.Fatal("signed blob did not supersede the unsigned legacy blob")
 	}
 	if s, signed := heldSealed(); s != "signed-1" || !signed {
 		t.Fatalf("held = %q signed=%v", s, signed)
 	}
 	// Unsigned never replaces signed — not even from the local socket.
-	if storeSealedAdminKey(makeBlob(t, nil, raw, now, false, "garbage"), false) ||
+	if storeSealedAdminKeyForce(makeBlob(t, nil, raw, now, false, "garbage"), false, false) ||
 		storeSealedAdminKeyForce(makeBlob(t, nil, raw, now, false, "garbage"), false, true) {
 		t.Fatal("unsigned blob replaced a signed one")
 	}
 	// Older signed replays are refused; newer signed blobs (password change) win.
-	if storeSealedAdminKey(makeBlob(t, priv, raw, now-30, true, "old"), false) {
+	if storeSealedAdminKeyForce(makeBlob(t, priv, raw, now-30, true, "old"), false, false) {
 		t.Fatal("older signed blob accepted")
 	}
-	if !storeSealedAdminKey(makeBlob(t, priv, raw, now, true, "signed-2"), false) {
+	if !storeSealedAdminKeyForce(makeBlob(t, priv, raw, now, true, "signed-2"), false, false) {
 		t.Fatal("newer signed blob refused")
 	}
 	// A far-future epoch (which could never be superseded) is refused.
-	if storeSealedAdminKey(makeBlob(t, priv, raw, math.MaxInt64, true, "wedge"), false) {
+	if storeSealedAdminKeyForce(makeBlob(t, priv, raw, math.MaxInt64, true, "wedge"), false, false) {
 		t.Fatal("far-future epoch accepted")
 	}
 	// A tampered signed blob is refused.
@@ -283,7 +271,7 @@ func TestSealedBlobSupersession(t *testing.T) {
 	_ = json.Unmarshal(makeBlob(t, priv, raw, now+1, true, "orig"), &f)
 	f.Sealed = "tampered"
 	tb, _ := json.Marshal(f)
-	if storeSealedAdminKey(tb, false) {
+	if storeSealedAdminKeyForce(tb, false, false) {
 		t.Fatal("tampered blob accepted")
 	}
 	if s, _ := heldSealed(); s != "signed-2" {
@@ -305,7 +293,7 @@ func TestSealedBlobKeySwitch(t *testing.T) {
 		t.Fatal("local operator could not replace a stale bare admin key")
 	}
 	// Now a live blob for b is held: neither gossip nor the socket may switch.
-	if storeSealedAdminKey(makeBlob(t, aPriv, a, now+1, true, "a"), false) {
+	if storeSealedAdminKeyForce(makeBlob(t, aPriv, a, now+1, true, "a"), false, false) {
 		t.Fatal("gossip switched the admin key")
 	}
 	if storeSealedAdminKeyForce(makeBlob(t, aPriv, a, now+1, true, "a"), false, true) {

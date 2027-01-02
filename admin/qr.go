@@ -170,18 +170,15 @@ func qrPage(dataURI, network, security, code, msg string) string {
 }
 
 // joinSecurityNote says what a device that scans the QR will do about the
-// admin key and zero trust, so the admin can see it before handing it out.
+// admin key, so the admin can see it before handing it out.
 func joinSecurityNote(jp joinPayload) string {
 	fp := jp.AdminKeyFP
 	if len(fp) > 23 {
 		fp = fp[:23] + "\u2026"
 	}
 	switch {
-	case jp.ZeroTrust:
-		return "Zero trust: on. A device that scans this pins the admin key (" + fp +
-			") and requires zero trust from its first connection. It is admitted once an admin approves it, which also certifies it."
 	case jp.AdminKeyFP != "":
-		return "Admin key pinned (" + fp + "). Zero trust is off on this network; devices that join switch to it on their own when the network does."
+		return "A device that scans this trusts only this network's admin key (" + fp + "). It gets in once you approve it."
 	default:
 		return "This network has no admin key yet. Create it first (Admin key page): devices that join before then trust no admin until someone confirms the key on each of them."
 	}

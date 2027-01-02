@@ -90,8 +90,24 @@ func TestSettingsDiscoverySwitches(t *testing.T) {
 	f.Set("rendezvous", "https://rv.example.net")
 	f.Set("rendezvous_user", "u")
 	f.Set("rendezvous_pass", "p")
+	oldProbe := probeRendezvousServer
+	defer func() { probeRendezvousServer = oldProbe }()
+	answer, asked := probeFail("Connection refused."), ""
+	probeRendezvousServer = func(server, cred string) rendezvousProbeResult { asked = server + " " + cred; return answer }
+	if err := post(f); err == nil || !strings.Contains(err.Error(), "Connection refused.") || asked != "https://rv.example.net u:p" {
+		t.Fatalf("trackers went off although the server (%s) does not answer: %v", asked, err)
+	}
+	if got := loadConfig(); got.TrackersEnabled != nil && !*got.TrackersEnabled {
+		t.Fatal("refused, but saved")
+	}
+	answer = probeOK("Working.", 0)
 	if err := post(f); err != nil {
 		t.Fatalf("rendezvous-only save refused: %v", err)
+	}
+	// Once it is so, other changes are saved without asking again.
+	asked = ""
+	if err := post(f); err != nil || asked != "" {
+		t.Fatalf("asked %q again without a change: %v", asked, err)
 	}
 	got := loadConfig()
 	if got.TrackersEnabled == nil || *got.TrackersEnabled || got.RendezvousEnabled == nil || !*got.RendezvousEnabled {

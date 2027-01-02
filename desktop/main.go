@@ -557,9 +557,9 @@ type mConfig struct {
 	// AdminKeyFP pins the network admin key (from the join QR). Kept here so
 	// saving Settings does not drop it from the client's config.
 	AdminKeyFP string `yaml:"admin_key_fp,omitempty"`
-	// ZeroTrust: this computer is on a zero-trust network. The client applies
-	// zero-trust rules from its first packet, and Connect enrolls it in the
-	// root-owned trust directory (trustdir.go).
+	// ZeroTrust: this computer has not been on the network before zero trust, so
+	// the client does not move it there over two weeks (the client's ztmove.go)
+	// but blocks devices without a certificate from its first packet.
 	ZeroTrust bool `yaml:"zero_trust,omitempty"`
 }
 
